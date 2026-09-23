@@ -136,12 +136,16 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .interpolation_rules import (
+    AGGREGATES,
     GAP_REASONS,
     GapReasonCounts,
     anchor_rows_from_frame_index,
     check_reference_vertex_count,
     check_vertex_ids_in_range,
     classify_gaps,
+    aggregate_by_key,
+    depths_at_vertices,
+    require_depths_within,
     require_on_surface,
     validate_anchors,
 )
@@ -166,7 +170,6 @@ TIME_COL = "time_nerve"  # dense time column: required in the merged CSV, named 
 ROW_COL = "row"
 MEASURED_COL = "is_measured"
 
-AGGREGATES = ("min", "max", "mean")
 CONTACT_MODES = ("auto", "single", "multi")
 SOURCE_COMMIT = "e4c2649"  # Haonan's branch tip the algorithm was imported from
 PRODUCED_BY = "postprocessing.contact_interpolation.interpolate_depth_field"
@@ -211,10 +214,6 @@ _OUTPUT_ARROW_SCHEMA = pa.schema([
     pa.field(MEASURED_COL, pa.bool_()),
 ])
 
-# A blended depth (1 - t) * a + t * b can round one ULP past [a, b]; the bound
-# check allows this much (1 pm) and no more.
-DEPTH_BOUND_TOLERANCE_MM = 1e-9
-
 # CLI defaults only; the pure functions take every parameter explicitly.
 DEFAULT_AGGREGATE = "min"  # deepest; see the module docstring
 # Plan contact-interpolation-import, Success Criteria (same bound as the contact tool).
@@ -224,46 +223,6 @@ BLOCK_TAG = re.compile(r"block-order-?(\d+)")
 
 
 # ------------------------------------------------------------- aggregation
-
-def aggregate_by_key(
-    keys: np.ndarray, depths: np.ndarray, how: str,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Reduce ``depths`` to one value per distinct key, order-independently.
-
-    The values of each key are sorted before the reduction, so the result is a
-    function of the multiset of ``(key, depth)`` pairs only: permuting the input
-    gives the same output bit for bit, ``mean`` included.
-
-    Args:
-        keys: int64 keys (a vertex id, or any integer encoding of one).
-        depths: float64 depths, same length.
-        how: ``'min'``, ``'max'`` or ``'mean'`` (sum / count).
-
-    Returns:
-        ``(unique_keys, values)``, sorted by key.
-    """
-    if how not in AGGREGATES:
-        raise ValueError(f"aggregate {how!r} not in {AGGREGATES}")
-    keys = np.asarray(keys, dtype=np.int64)
-    depths = np.asarray(depths, dtype=np.float64)
-    if keys.ndim != 1 or keys.shape != depths.shape:
-        raise ValueError(f"keys {keys.shape} and depths {depths.shape} must be 1-D and equal length")
-    if keys.size == 0:
-        return keys.copy(), depths.copy()
-
-    # By key, then value, then sign bit (so -0.0 and 0.0 have a fixed order too).
-    order = np.lexsort((np.signbit(depths), depths, keys))
-    keys, depths = keys[order], depths[order]
-    starts = np.flatnonzero(np.r_[True, keys[1:] != keys[:-1]])
-    if how == "min":
-        values = np.minimum.reduceat(depths, starts)
-    elif how == "max":
-        values = np.maximum.reduceat(depths, starts)
-    else:
-        counts = np.diff(np.r_[starts, keys.size])
-        values = np.add.reduceat(depths, starts) / counts
-    return keys[starts], values
-
 
 def aggregate_duplicates(
     frames: np.ndarray, vertex_ids: np.ndarray, depths: np.ndarray, how: str,
@@ -289,16 +248,6 @@ def _anchor_slices(
     lo = np.searchsorted(frames_sorted, anchor_frames, side="left")
     hi = np.searchsorted(frames_sorted, anchor_frames, side="right")
     return lo, hi
-
-
-def _depth_at(ids: np.ndarray, anchor_ids: np.ndarray, anchor_depths: np.ndarray, what: str) -> np.ndarray:
-    """Depths of ``ids`` looked up in an anchor's sorted, unique ``anchor_ids``."""
-    at = np.searchsorted(anchor_ids, ids)
-    found = at < len(anchor_ids)
-    found[found] = anchor_ids[at[found]] == ids[found]
-    if not found.all():
-        raise RuntimeError(f"{what}: vertex {int(ids[~found][0])} is not one of the anchor's contacts")
-    return anchor_depths[at]
 
 
 def interpolate_depth_table(
@@ -441,8 +390,8 @@ def interpolate_depth_table(
             # The anchors' ids are sorted and unique, so each path end has one depth.
             path_start = np.array([p[0] for p in morph.paths], dtype=np.int64)
             path_end = np.array([p[-1] for p in morph.paths], dtype=np.int64)
-            d_start = _depth_at(path_start, start_ids, start_depths, f"{where}, path start")
-            d_end = _depth_at(path_end, end_ids, end_depths, f"{where}, path end")
+            d_start = depths_at_vertices(path_start, start_ids, start_depths, f"{where}, path start")
+            d_end = depths_at_vertices(path_end, end_ids, end_depths, f"{where}, path end")
 
             t = np.arange(1, n_inner + 1, dtype=np.float64) / (n_inner + 1)
             landed = np.array([walk_fractions(p, vertices, t.tolist()) for p in morph.paths],
@@ -452,11 +401,7 @@ def interpolate_depth_table(
             keys, values = aggregate_by_key((step * stride + landed).ravel(), blended.ravel(), aggregate)
             ids = keys % stride
 
-            low = min(start_depths.min(), end_depths.min()) - DEPTH_BOUND_TOLERANCE_MM
-            high = max(start_depths.max(), end_depths.max()) + DEPTH_BOUND_TOLERANCE_MM
-            if ((values < low) | (values > high)).any():
-                raise ValueError(f"{where}: an interpolated depth lies outside the anchors' "
-                                 f"range [{low:.6f}, {high:.6f}] mm")
+            require_depths_within(values, start_depths, end_depths, where)
             require_on_surface(vertices[np.unique(ids)], tree, max_surface_distance_mm,
                                f"{where}, interpolated contacts")
 

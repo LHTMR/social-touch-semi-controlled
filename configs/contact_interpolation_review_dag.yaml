@@ -4,7 +4,8 @@
 # Interpolates the contact points of every block of the listed sessions along
 # the forearm surface (Haonan's geodesic morph), then renders one slow-motion
 # side-by-side review video per block (held original | interpolated | Kinect RGB)
-# and a review_index.csv for the verdicts.
+# and a review_index.csv for the verdicts. The contact depth is carried through the
+# interpolation (contact_depths_interpolated) and drawn in the videos.
 # Outputs: 3_merged/<session>/contact_interpolation_review/ (no canonical stage
 # folder is written). Every option below is required; the code has no defaults.
 
@@ -48,8 +49,12 @@ tasks:
       # A ~105 s block then lasts ~19 min; use the chapters CSV to jump to a touch.
       sample_every_n_rows: 3
       playback_fps: 30
-      # Camera of the two point panels (degrees). Provisional: the RF camera
-      # settings (rf_camera_settings.json) were not found on disk, see the plan.
+      # Camera of the two point panels (degrees). Accepted by Basil (2026-09-23);
+      # the RF-viewer camera idea is closed, see the plan (Decisions).
       view_elev_deg: 22.0
       view_azim_deg: -58.0
+      # Contact colours: depth = inferno fill by penetration depth on the block's
+      # fixed range (from its depth-field parquet), finger patches as rings, and a
+      # colour bar; patch = fill by finger patch only.
+      colour_by: depth          # depth | patch
     depends_on: [interpolate_contacts]

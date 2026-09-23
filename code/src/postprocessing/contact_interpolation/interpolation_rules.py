@@ -9,7 +9,13 @@ the same rules. Those rules live here, once:
 * the **on-surface post-condition**: every point handled lies within a
   distance of a forearm vertex;
 * the **reference-forearm checks**: the forearm PLY is the one a depth field's
-  ``vertex_id`` indexes, and every id addresses a vertex of it.
+  ``vertex_id`` indexes, and every id addresses a vertex of it;
+* the **depth rules**: one depth per vertex by an order-independent
+  aggregation (deepest = ``min`` of the signed depth, as in the depth-field
+  viewers), the lookup of a path endpoint's depth, and the bound that an
+  interpolated depth stays within its two anchors' measured range. Both tools
+  carry depth: the depth-field tool as its payload, the contact tool alongside
+  the positions (Decision G of the plan).
 
 Anchor and gap rule
 -------------------
@@ -39,6 +45,10 @@ from scipy.spatial import cKDTree
 
 REFERENCE_VERTEX_COUNT_KEY = "reference_ply_vertex_count"  # depth-field parquet metadata
 GAP_REASONS = ("onset", "offset", "frame_skip", "no_contact")
+AGGREGATES = ("min", "max", "mean")
+# A blended depth (1 - t) * a + t * b can round one ULP past [a, b]; the bound
+# check allows this much (1 pm) and no more.
+DEPTH_BOUND_TOLERANCE_MM = 1e-9
 
 
 # ---------------------------------------------------------------- anchors
@@ -237,3 +247,78 @@ def check_vertex_ids_in_range(vertex_ids: np.ndarray, n_vertices: int, source: s
             f"{source}: {int(np.count_nonzero(bad))} vertex_id(s) outside [0, {n_vertices}) "
             f"(first: {int(ids[np.flatnonzero(bad)[0]])}); they do not address this forearm"
         )
+
+
+# ------------------------------------------------------------------ depths
+
+def aggregate_by_key(
+    keys: np.ndarray, depths: np.ndarray, how: str,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Reduce ``depths`` to one value per distinct key, order-independently.
+
+    The values of each key are sorted before the reduction, so the result is a
+    function of the multiset of ``(key, depth)`` pairs only: permuting the input
+    gives the same output bit for bit, ``mean`` included.
+
+    Args:
+        keys: int64 keys (a vertex id, or any integer encoding of one).
+        depths: float64 depths, same length.
+        how: ``'min'``, ``'max'`` or ``'mean'`` (sum / count).
+
+    Returns:
+        ``(unique_keys, values)``, sorted by key.
+    """
+    if how not in AGGREGATES:
+        raise ValueError(f"aggregate {how!r} not in {AGGREGATES}")
+    keys = np.asarray(keys, dtype=np.int64)
+    depths = np.asarray(depths, dtype=np.float64)
+    if keys.ndim != 1 or keys.shape != depths.shape:
+        raise ValueError(f"keys {keys.shape} and depths {depths.shape} must be 1-D and equal length")
+    if keys.size == 0:
+        return keys.copy(), depths.copy()
+
+    # By key, then value, then sign bit (so -0.0 and 0.0 have a fixed order too).
+    order = np.lexsort((np.signbit(depths), depths, keys))
+    keys, depths = keys[order], depths[order]
+    starts = np.flatnonzero(np.r_[True, keys[1:] != keys[:-1]])
+    if how == "min":
+        values = np.minimum.reduceat(depths, starts)
+    elif how == "max":
+        values = np.maximum.reduceat(depths, starts)
+    else:
+        counts = np.diff(np.r_[starts, keys.size])
+        values = np.add.reduceat(depths, starts) / counts
+    return keys[starts], values
+
+
+def depths_at_vertices(
+    ids: np.ndarray, anchor_ids: np.ndarray, anchor_depths: np.ndarray, what: str,
+) -> np.ndarray:
+    """Depths of ``ids`` looked up in an anchor's sorted, unique ``anchor_ids``.
+
+    Raises ``RuntimeError`` if an id is not one of the anchor's vertices (a path
+    endpoint that is not a measured contact).
+    """
+    ids = np.asarray(ids, dtype=np.int64)
+    at = np.searchsorted(anchor_ids, ids)
+    found = at < len(anchor_ids)
+    found[found] = anchor_ids[at[found]] == ids[found]
+    if not found.all():
+        raise RuntimeError(f"{what}: vertex {int(ids[~found][0])} is not one of the anchor's contacts")
+    return anchor_depths[at]
+
+
+def require_depths_within(
+    values: np.ndarray, start_depths: np.ndarray, end_depths: np.ndarray, what: str,
+) -> None:
+    """Raise unless every interpolated depth lies in the two anchors' [min, max].
+
+    The range is that of all measured depths of both anchors, widened by
+    :data:`DEPTH_BOUND_TOLERANCE_MM` for the rounding of the linear blend.
+    """
+    low = min(float(np.min(start_depths)), float(np.min(end_depths))) - DEPTH_BOUND_TOLERANCE_MM
+    high = max(float(np.max(start_depths)), float(np.max(end_depths))) + DEPTH_BOUND_TOLERANCE_MM
+    values = np.asarray(values, dtype=np.float64)
+    if ((values < low) | (values > high)).any():
+        raise ValueError(f"{what}: an interpolated depth lies outside the anchors' "
+                         f"range [{low:.6f}, {high:.6f}] mm")

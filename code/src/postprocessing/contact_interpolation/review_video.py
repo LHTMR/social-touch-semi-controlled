@@ -16,13 +16,37 @@ A header strip carries the caller's block line, the label of the current touch
 MEASURED / INTERPOLATED / NOT FILLED badge and the slow-motion factor actually
 achieved.
 
-Both point panels share one view of the whole forearm, drawn as a light cloud
-under the contacts. A faint trail of the contacts already shown builds up
-within a touch and is cleared when the touch changes. Points are coloured by
-contact patch (same clustering as the morph); a patch keeps its colour from
-frame to frame by matching patch centroids to the previous frame's (Hungarian
-on Euclidean distance, at most :data:`TRACK_MAX_JUMP_MM`), so a finger keeps
-its colour while it moves.
+Both point panels share one view of the whole forearm, drawn in its real
+per-vertex colours (from the PLY), faded :data:`FOREARM_FADE` of the way to
+white so the contacts and the trail stand out, under the contacts. A faint trail of the
+contacts already shown builds up within a touch and is cleared when the touch
+changes.
+
+Contact colours (``colour_by``, required in the YAML):
+
+* ``depth`` - each contact is filled with **inferno** by its penetration depth
+  (``-signed_depth_mm``) on a colour range fixed for the whole block, and a
+  colour bar labelled "penetration depth (mm)" is drawn under the panels.
+  Patch identity is kept as a ring around each patch, in a ring palette of
+  blues, greens and greys that does not clash with inferno. The held panel
+  shows the measured depths, the interpolated panel the depths carried
+  through the morph.
+* ``patch`` - each contact is filled with its patch colour (no colour bar).
+
+Either way a patch (same clustering as the morph) keeps its colour from frame
+to frame by matching patch centroids to the previous frame's (Hungarian on
+Euclidean distance, at most :data:`TRACK_MAX_JUMP_MM`), so a finger keeps its
+colour while it moves.
+
+Depth display convention, replicated from the depth-field viewers (whose
+modules cannot be imported here without PyVista/PyQt5 and the preprocessing
+tree): the quantity shown is penetration = ``-signed_depth_mm``, the colormap
+is inferno (never jet, see
+``docs/development/knowledge-base/investigation-jet-colormap-perceptual-problems.md``),
+and the range is fixed per block, ``(-max(signed), -min(signed))``
+(``merging/contact_depth_field_series.py``,
+``preprocessing/.../tactile_quantification/gui/contact_depth_field_viewer.py``
+``COLORMAP``). The caller computes the range; this module only draws it.
 
 Row sampling ("aligned", from Haonan's renderer): every anchor interval gets
 ``round(interval / sample_every_n_rows)`` (at least 1) evenly spaced frames, so
@@ -35,8 +59,8 @@ this conda env), no OpenGL, and no ``@``/``dot`` (the env's BLAS matmul
 crashes).
 
 It knows nothing about sessions, file layout, the DAG or the interpolation
-algorithm: the caller passes cells, flags, times, header text and an RGB frame
-source. Haonan's standalone CLI (lenient parser, silent skips, ST13-01 block
+algorithm: the caller passes cells, depth cells, flags, times, the colour
+range, header text, the forearm and its colours, and an RGB frame source. Haonan's standalone CLI (lenient parser, silent skips, ST13-01 block
 prefix) was removed in Phase 3 of
 ``docs/development/plans/active/contact-interpolation-import.md``; the review
 workflow ``code/scripts/contact_interpolation_review.py`` replaces it.
@@ -52,6 +76,7 @@ import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+from .interpolate_contact_points import parse_depth_cells
 # Same clustering as the morph, so the colours show what the morph actually saw.
 from .surface_morph import cluster_points, parse_contact_point_cells
 
@@ -63,10 +88,27 @@ HEADER_H = 96
 TITLE_H = 24
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 TEXT_COLOR = (30, 30, 30)
-TRAIL_COLOR = (185, 185, 185)    # BGR - accumulated trail within a touch
-FOREARM_COLOR = (215, 200, 185)  # BGR - forearm cloud
+TRAIL_COLOR = (150, 150, 150)    # BGR - accumulated trail within a touch
+# The forearm is drawn in its real per-vertex colours, faded this fraction of
+# the way to white: its darker vertices (shadowed edges) would otherwise read as
+# shallow contacts at inferno's black end, and the trail would vanish on them.
+FOREARM_FADE = 0.4
 PATCH_COLORS = [(0, 90, 230), (200, 60, 0), (40, 160, 40), (170, 0, 160),
-                (20, 190, 210), (130, 120, 0), (60, 60, 140)]  # BGR
+                (20, 190, 210), (130, 120, 0), (60, 60, 140)]  # BGR, colour_by = patch
+# colour_by = depth: patch rings in blues, greens and greys, away from inferno's
+# black-purple-red-orange-yellow.
+RING_COLORS = [(230, 110, 0), (60, 170, 30), (150, 150, 150), (130, 70, 0),
+               (180, 200, 0), (60, 100, 20), (90, 90, 90)]  # BGR
+COLOUR_BY_MODES = ("depth", "patch")
+# Inferno as a 256-entry BGR lookup table (OpenCV's own colormap; matplotlib is
+# not used here, see above). Index 0 = shallowest, 255 = deepest.
+INFERNO_BGR = cv2.applyColorMap(np.arange(256, dtype=np.uint8)[:, None],
+                                cv2.COLORMAP_INFERNO)[:, 0, :]
+COLOUR_BAR_TITLE = "penetration depth (mm)"
+COLOUR_BAR_H = 40
+COLOUR_BAR_W = 360
+POINT_RADIUS = 3
+RING_WIDTH = 2  # px of patch ring around the depth-filled contacts
 BADGES = {  # label -> BGR background
     "MEASURED": (60, 150, 40),
     "INTERPOLATED": (0, 130, 240),
@@ -86,8 +128,11 @@ class RenderParams:
     view_azim_deg: float
     cluster_eps: float
     min_cluster_size: int
+    colour_by: str  # 'depth' | 'patch'
 
     def __post_init__(self):
+        if self.colour_by not in COLOUR_BY_MODES:
+            raise ValueError(f"colour_by must be one of {COLOUR_BY_MODES}, got {self.colour_by!r}")
         if int(self.sample_every_n_rows) < 1:
             raise ValueError(f"sample_every_n_rows must be >= 1, got {self.sample_every_n_rows!r}")
         if not float(self.playback_fps) > 0:
@@ -165,8 +210,11 @@ class PatchColours:
     contact).
     """
 
-    def __init__(self, eps: float, min_size: int):
+    def __init__(self, eps: float, min_size: int, palette: Sequence[Tuple[int, int, int]]):
+        if not len(palette):
+            raise ValueError("the patch palette is empty")
         self._eps, self._min_size = eps, min_size
+        self._palette = list(palette)
         self._previous: List[Tuple[np.ndarray, int]] = []
 
     def reset(self) -> None:
@@ -175,7 +223,7 @@ class PatchColours:
     def __call__(self, pts: np.ndarray):
         if len(pts) == 0:
             self.reset()
-            return PATCH_COLORS[0]
+            return []
         labels = cluster_points(pts, self._eps, self._min_size)
         n_patches = int(labels.max()) + 1
         centroids = np.stack([pts[labels == g].mean(axis=0) for g in range(n_patches)])
@@ -189,10 +237,71 @@ class PatchColours:
         for i in range(n_patches):
             if colour_of[i] < 0:
                 used = set(colour_of)
-                colour_of[i] = next(c for c in range(len(PATCH_COLORS) + n_patches)
+                colour_of[i] = next(c for c in range(len(self._palette) + n_patches)
                                     if c not in used)
         self._previous = [(centroids[i], colour_of[i]) for i in range(n_patches)]
-        return [PATCH_COLORS[colour_of[g] % len(PATCH_COLORS)] for g in labels]
+        return [self._palette[colour_of[g] % len(self._palette)] for g in labels]
+
+
+# ------------------------------------------------------------- depth colouring
+def penetration_colours(signed_depth_mm: np.ndarray,
+                        clim: Tuple[float, float]) -> List[Tuple[int, int, int]]:
+    """Inferno BGR colour of each depth, penetration ``-signed`` on ``clim``.
+
+    Raises if a penetration lies outside ``clim``: the range is the block's
+    own, so every depth shown must fall inside it.
+    """
+    low, high = float(clim[0]), float(clim[1])
+    penetration = -np.asarray(signed_depth_mm, dtype=np.float64)
+    tolerance = 1e-9 * max(1.0, abs(low), abs(high))
+    outside = (penetration < low - tolerance) | (penetration > high + tolerance)
+    if outside.any():
+        raise ValueError(f"penetration {penetration[outside][0]:.6f} mm lies outside the "
+                         f"block's colour range [{low:.6f}, {high:.6f}] mm")
+    index = np.clip(np.round((penetration - low) / (high - low) * 255), 0, 255).astype(np.int64)
+    return [tuple(int(c) for c in INFERNO_BGR[i]) for i in index]
+
+
+def validate_colour_range(clim: Tuple[float, float]) -> Tuple[float, float]:
+    low, high = float(clim[0]), float(clim[1])
+    if not (np.isfinite(low) and np.isfinite(high) and high > low):
+        raise ValueError(f"colour range must be finite with high > low, got {clim!r}")
+    return low, high
+
+
+def colour_bar_strip(width: int, clim: Tuple[float, float]) -> np.ndarray:
+    """The colour bar under the panels: title, inferno gradient, both range ends.
+
+    The gradient runs over ``COLOUR_BAR_W`` px, from ``INFERNO_BGR[0]`` at the
+    shallow end (``clim[0]``) to ``INFERNO_BGR[255]`` at the deep end.
+    """
+    low, high = validate_colour_range(clim)
+    strip = np.full((COLOUR_BAR_H, width, 3), 245, np.uint8)
+    (title_w, _), _ = cv2.getTextSize(COLOUR_BAR_TITLE, FONT, 0.55, 1)
+    cv2.putText(strip, COLOUR_BAR_TITLE, (10, 26), FONT, 0.55, TEXT_COLOR, 1, cv2.LINE_AA)
+    low_text, high_text = f"{low:.2f}", f"{high:.2f}"
+    (low_w, _), _ = cv2.getTextSize(low_text, FONT, 0.5, 1)
+    x0 = 10 + title_w + 20 + low_w + 8
+    x1 = x0 + COLOUR_BAR_W
+    if x1 + 80 > width:
+        raise ValueError(f"a {width} px strip is too narrow for the colour bar")
+    index = np.round(np.linspace(0, 255, COLOUR_BAR_W)).astype(np.int64)
+    strip[10:30, x0:x1] = INFERNO_BGR[index][None, :, :]
+    cv2.rectangle(strip, (x0 - 1, 9), (x1, 30), (90, 90, 90), 1)
+    cv2.putText(strip, low_text, (x0 - 8 - low_w, 26), FONT, 0.5, TEXT_COLOR, 1, cv2.LINE_AA)
+    cv2.putText(strip, high_text, (x1 + 8, 26), FONT, 0.5, TEXT_COLOR, 1, cv2.LINE_AA)
+    return strip
+
+
+def _draw_contacts(canvas, pts, view, patch_colours, depth_colours, colour_by: str) -> None:
+    """Contacts of one panel: patch fill, or inferno fill inside patch rings."""
+    if colour_by == "patch":
+        _draw_points(canvas, pts, view, patch_colours, POINT_RADIUS)
+        return
+    # Rings first, then every fill on top: each patch gets one outline around
+    # the union of its points instead of a ring cutting through its neighbours.
+    _draw_points(canvas, pts, view, patch_colours, POINT_RADIUS + RING_WIDTH)
+    _draw_points(canvas, pts, view, depth_colours, POINT_RADIUS)
 
 
 # ------------------------------------------------------------------- sampling
@@ -213,6 +322,14 @@ def aligned_sample_rows(anchor_rows: np.ndarray, sample_every_n_rows: int) -> np
         rows.extend(np.unique(np.linspace(a, b, per, endpoint=False).round().astype(int)).tolist())
     rows.append(int(anchors[-1]))
     return np.asarray(rows, dtype=np.int64)
+
+
+def _require_same_counts(point_offsets, depth_offsets, rows, what: str) -> None:
+    n_points, n_depths = np.diff(point_offsets), np.diff(depth_offsets)
+    if len(n_points) != len(n_depths) or (n_points != n_depths).any():
+        i = int(np.flatnonzero(n_points != n_depths)[0])
+        raise ValueError(f"{what}: row {int(rows[i])} has {int(n_points[i])} contact point(s) "
+                         f"but {int(n_depths[i])} depth(s)")
 
 
 # ------------------------------------------------------------------ layout
@@ -255,6 +372,8 @@ class RenderedVideo:
     n_frames: int
     duration_s: float
     slowmo_factor: float  # video plays at this fraction of real time
+    colour_by: str
+    penetration_clim_mm: Tuple[float, float]  # the colour range drawn (depth mode)
 
 
 def render_block_review(
@@ -262,12 +381,15 @@ def render_block_review(
     *,
     original_cells: Sequence,
     interpolated_cells: Sequence,
+    depth_cells: Sequence,
     is_interpolated: Sequence[bool],
     time_s: Sequence[float],
     anchor_rows: np.ndarray,
     anchor_frames: np.ndarray,
     anchor_labels: Sequence[str],
     forearm_vertices: np.ndarray,
+    forearm_colours_rgb: np.ndarray,
+    penetration_clim_mm: Tuple[float, float],
     block_line: str,
     params: RenderParams,
     rgb_frame: Optional[Callable[[int], np.ndarray]],
@@ -279,6 +401,10 @@ def render_block_review(
         original_cells: The block's measured ``contact_points`` column, indexed
             by positional row (only the anchor rows are read).
         interpolated_cells: The block's ``contact_points_interpolated`` column.
+        depth_cells: The block's ``contact_depths_interpolated`` column: the
+            signed depth of each point of ``interpolated_cells``, same order.
+            On anchor rows these are the measured depths of the anchor's
+            points, which the held panel shows too.
         is_interpolated: The block's ``contact_points_is_interpolated`` column.
         time_s: The block's time column (s), for the header and the
             slow-motion factor.
@@ -287,6 +413,9 @@ def render_block_review(
         anchor_labels: Header text of each anchor's touch ("no touch" between
             touches); the trail is cleared when it changes.
         forearm_vertices: (N, 3) forearm cloud, same space as the contacts.
+        forearm_colours_rgb: (N, 3) uint8 RGB colour of each forearm vertex.
+        penetration_clim_mm: The block's fixed colour range of the penetration
+            (``-signed_depth_mm``), ``(low, high)`` with ``high > low``.
         block_line: First header line (session, block, ...).
         params: Sampling, playback and view options.
         rgb_frame: Kinect frame index -> RGB image, called with non-decreasing
@@ -295,7 +424,9 @@ def render_block_review(
     Raises:
         ValueError: on malformed cells, too few anchors, mismatched lengths, an
             interpolated cell on a row not flagged as interpolated (or the
-            reverse).
+            reverse), a depth cell whose count differs from its points, a
+            depth outside the colour range, or forearm colours that do not
+            match the vertices.
         RuntimeError: if the video cannot be opened for writing.
     """
     anchor_rows = np.asarray(anchor_rows, dtype=np.int64)
@@ -306,40 +437,61 @@ def render_block_review(
     rows = aligned_sample_rows(anchor_rows, params.sample_every_n_rows)
     flags = np.asarray(is_interpolated, dtype=bool)
     times = np.asarray(time_s, dtype=np.float64)
+    clim = validate_colour_range(penetration_clim_mm)
 
-    # Held original: parsed once per anchor.
+    # Held original: parsed once per anchor, with the anchor's measured depths.
     labels = [f"row {r}" for r in anchor_rows.tolist()]
     coords, offsets = parse_contact_point_cells([original_cells[r] for r in anchor_rows], labels)
+    held_depth, held_depth_offsets = parse_depth_cells([depth_cells[r] for r in anchor_rows],
+                                                       labels)
+    _require_same_counts(offsets, held_depth_offsets, anchor_rows, "held original")
     held = [coords[offsets[k]:offsets[k + 1]] for k in range(len(anchor_rows))]
+    held_depths = [held_depth[held_depth_offsets[k]:held_depth_offsets[k + 1]]
+                   for k in range(len(anchor_rows))]
 
     # Interpolated panel: anchor cell, filled cell or nothing.
     anchor_set = set(anchor_rows.tolist())
     status_of: List[str] = []
     shown_cells: List[str] = []
+    shown_depth_cells: List[str] = []
     for r in rows.tolist():
-        cell = interpolated_cells[r]
+        cell, depth_cell = interpolated_cells[r], depth_cells[r]
         if r in anchor_set:
             if flags[r]:
                 raise ValueError(f"row {r} is an anchor but flagged as interpolated")
             status_of.append("MEASURED")
-            shown_cells.append(cell)
         elif flags[r]:
             status_of.append("INTERPOLATED")
-            shown_cells.append(cell)
         else:
-            if isinstance(cell, str):
-                raise ValueError(f"row {r} carries {cell!r} but is not flagged as interpolated")
+            for value in (cell, depth_cell):
+                if isinstance(value, str):
+                    raise ValueError(f"row {r} carries {value!r} but is not flagged as "
+                                     "interpolated")
             status_of.append("NOT FILLED")
-            shown_cells.append("[]")
-    shown_coords, shown_offsets = parse_contact_point_cells(shown_cells, [f"row {r}" for r in rows])
+            cell, depth_cell = "[]", "[]"
+        shown_cells.append(cell)
+        shown_depth_cells.append(depth_cell)
+    row_labels = [f"row {r}" for r in rows]
+    shown_coords, shown_offsets = parse_contact_point_cells(shown_cells, row_labels)
+    shown_depths, shown_depth_offsets = parse_depth_cells(shown_depth_cells, row_labels)
+    _require_same_counts(shown_offsets, shown_depth_offsets, rows, "interpolated")
 
     forearm = np.asarray(forearm_vertices, dtype=np.float64)
+    forearm_rgb = np.asarray(forearm_colours_rgb)
+    if forearm_rgb.shape != forearm.shape or forearm_rgb.dtype != np.uint8:
+        raise ValueError(f"forearm colours {forearm_rgb.shape} {forearm_rgb.dtype} do not match "
+                         f"the forearm vertices {forearm.shape} (uint8 RGB expected)")
     view = _make_view(forearm, params.view_elev_deg, params.view_azim_deg)
     base = np.full((PANEL, PANEL, 3), 255, np.uint8)
-    _draw_points(base, forearm, view, FOREARM_COLOR, 2)
+    # Faded towards white (FOREARM_FADE), RGB -> BGR for OpenCV, as Python int
+    # tuples (cv2 rejects numpy scalars).
+    faded = np.round(forearm_rgb * (1.0 - FOREARM_FADE) + 255.0 * FOREARM_FADE).astype(int)
+    _draw_points(base, forearm, view, [tuple(int(c) for c in rgb[::-1]) for rgb in faded], 2)
     trail_left, trail_right = base.copy(), base.copy()
-    colours_left = PatchColours(params.cluster_eps, params.min_cluster_size)
-    colours_right = PatchColours(params.cluster_eps, params.min_cluster_size)
+    palette = RING_COLORS if params.colour_by == "depth" else PATCH_COLORS
+    colours_left = PatchColours(params.cluster_eps, params.min_cluster_size, palette)
+    colours_right = PatchColours(params.cluster_eps, params.min_cluster_size, palette)
+    bar = colour_bar_strip if params.colour_by == "depth" else None
 
     n_frames = len(rows)
     real_s = float(times[rows[-1]] - times[rows[0]])
@@ -350,6 +502,7 @@ def render_block_review(
     slowmo = f"playback x{factor:.3f} of real time ({1 / factor:.1f}x slower)"
 
     rgb_panel: Tuple[int, Optional[np.ndarray]] = (-1, None)
+    colour_bar: Optional[np.ndarray] = None
     current_label = None
     writer: Optional[cv2.VideoWriter] = None
     try:
@@ -364,13 +517,16 @@ def render_block_review(
 
             left = trail_left.copy()
             pts = held[held_k]
-            _draw_points(left, pts, view, colours_left(pts), 3)
+            _draw_contacts(left, pts, view, colours_left(pts),
+                           penetration_colours(held_depths[held_k], clim), params.colour_by)
             _title(left, "HELD ORIGINAL (last Kinect frame)")
             _draw_points(trail_left, pts, view, TRAIL_COLOR, 1)
 
             right = trail_right.copy()
             pts = shown_coords[shown_offsets[k]:shown_offsets[k + 1]]
-            _draw_points(right, pts, view, colours_right(pts), 3)
+            depths = shown_depths[shown_depth_offsets[k]:shown_depth_offsets[k + 1]]
+            _draw_contacts(right, pts, view, colours_right(pts),
+                           penetration_colours(depths, clim), params.colour_by)
             _title(right, f"INTERPOLATED ({status_of[k].lower()})")
             _draw_points(trail_right, pts, view, TRAIL_COLOR, 1)
 
@@ -384,7 +540,12 @@ def render_block_review(
             status = (f"t = {times[r]:.3f} s   Kinect frame {frame_index}   row {r}   "
                       f"video {k / params.playback_fps:.1f} s ({k + 1}/{n_frames})   {slowmo}")
             header = _header(body.shape[1], [block_line, current_label, status], status_of[k])
-            image = np.vstack([header, body])
+            parts = [header, body]
+            if bar is not None:
+                if colour_bar is None or colour_bar.shape[1] != body.shape[1]:
+                    colour_bar = bar(body.shape[1], clim)
+                parts.append(colour_bar)
+            image = np.vstack(parts)
 
             if writer is None:
                 writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"),
@@ -398,4 +559,4 @@ def render_block_review(
             writer.release()
     logger.info("Wrote %s (%d frames, %.0f s of video, %s)", out_path.name, n_frames,
                 duration_s, slowmo)
-    return RenderedVideo(out_path, rows, n_frames, duration_s, factor)
+    return RenderedVideo(out_path, rows, n_frames, duration_s, factor, params.colour_by, clim)

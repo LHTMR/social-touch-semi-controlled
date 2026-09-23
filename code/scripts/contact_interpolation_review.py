@@ -42,6 +42,7 @@ from postprocessing.depth_field_stage_io import depth_field_path_for_csv
 from postprocessing.contact_interpolation import (
     anchor_rows_from_frame_index,
     build_surface_model,
+    load_forearm_colours,
     load_forearm_vertices,
 )
 from postprocessing.contact_interpolation.review_touches import (
@@ -57,6 +58,7 @@ from postprocessing.contact_interpolation.review_tasks import (
     CONTACT_COL,
     FRAME_COL,
     InterpolationParams,
+    block_penetration_clim,
     interpolate_block_contacts,
     interpolated_csv_name,
     interpolation_report_name,
@@ -122,6 +124,7 @@ def render_options(dag: DagConfigHandler, interpolation: InterpolationParams) ->
             playback_fps=float(_require(options, "playback_fps", where)),
             view_elev_deg=float(_require(options, "view_elev_deg", where)),
             view_azim_deg=float(_require(options, "view_azim_deg", where)),
+            colour_by=str(_require(options, "colour_by", where)),
             # The patch colours use the morph's own clustering parameters.
             cluster_eps=interpolation.cluster_eps_mm,
             min_cluster_size=interpolation.min_cluster_size,
@@ -256,15 +259,19 @@ def block_output_paths(output_dir: Path, block: str) -> tuple:
 
 
 def render_block(inputs: SessionInputs, block: BlockInputs, options: RenderTaskOptions,
-                 forearm: np.ndarray):
+                 forearm: np.ndarray, forearm_colours: np.ndarray):
     """Render one block's video and chapters; returns (touches, RenderedVideo)."""
     started = time.perf_counter()
     touches = block_touches(inputs.session, block)
     columns = read_review_columns(block.csv, inputs.output_dir / interpolated_csv_name(block.csv))
     video_path, chapters_path = block_output_paths(inputs.output_dir, block.block)
     rgb = SequentialRGBFrames(block.rgb_mp4) if options.include_rgb else None
+    clim = block_penetration_clim(block.parquet)
+    logger.info("%s %s: penetration colour range %.3f - %.3f mm", inputs.session, block.block,
+                *clim)
     video = render_block_video(inputs.session, block.block, columns, touches, forearm,
-                               options.render, video_path, chapters_path, rgb)
+                               forearm_colours, clim, options.render, video_path, chapters_path,
+                               rgb)
     logger.info("%s %s: %d touches, %d frames, %.1f min of video, rendered in %.0f s",
                 inputs.session, block.block, len(touches), video.n_frames,
                 video.duration_s / 60, time.perf_counter() - started)
@@ -276,7 +283,8 @@ def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions)
     input_paths = [inputs.forearm_ply]
     output_paths = [index_path]
     for block in inputs.blocks:
-        input_paths += [block.csv, inputs.output_dir / interpolated_csv_name(block.csv)]
+        input_paths += [block.csv, block.parquet,
+                        inputs.output_dir / interpolated_csv_name(block.csv)]
         if options.include_rgb:
             input_paths.append(block.rgb_mp4)
         output_paths += list(block_output_paths(inputs.output_dir, block.block))
@@ -288,9 +296,10 @@ def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions)
     clean_task_outputs(output_paths)
 
     forearm = load_forearm_vertices(inputs.forearm_ply)
+    forearm_colours = load_forearm_colours(inputs.forearm_ply)  # same file: aligned with vertex_id
     rows = []
     for block in inputs.blocks:
-        touches, video = render_block(inputs, block, options, forearm)
+        touches, video = render_block(inputs, block, options, forearm, forearm_colours)
         rows.append(review_index_row(inputs.session, block.block, touches, video.path,
                                      video.duration_s))
     write_review_index(rows, index_path)

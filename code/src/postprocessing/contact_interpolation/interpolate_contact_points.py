@@ -39,6 +39,22 @@ Rows before the first and after the last anchor are never filled (no
 extrapolation). Anchor rows are copied through verbatim, and the
 ``<column>_is_interpolated`` flag marks the filled rows.
 
+Depth
+-----
+The penetration depth is carried with the positions (Decision G of the plan).
+The block's depth-field rows (``*_contact_depth_field_*.parquet``, read by the
+caller) hold one row per contact point of each contacting frame, in the order
+of that frame's ``contact_points`` cell; the join is by that order, and both
+the count and the ``vertex_id`` of every point are asserted
+(:func:`align_measured_depths`). Duplicate vertices of an anchor keep the
+deepest depth. Along each morph path the depth is blended linearly between the
+path's two endpoint depths, converging paths keep the deepest, and every
+blended depth must lie within its two anchors' measured range. The output
+column (``contact_depths_interpolated`` in the CLI) holds, per row, the signed
+depth of each point of ``<column>_interpolated`` in the same order, at full
+float64 precision: the measured depths on anchor rows, the blended depths on
+filled rows.
+
 An interpolated gap whose morph needed the single-vertex rule of
 ``surface_morph.nearest_share`` (an empty nearest-cluster share, whole-hand
 blocks) is still interpolated, and additionally counted under
@@ -58,8 +74,10 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -68,12 +86,17 @@ from scipy.spatial import cKDTree
 from .interpolation_rules import (
     GAP_REASONS,
     GapReasonCounts,
+    aggregate_by_key,
     anchor_rows_from_frame_index,
     check_reference_vertex_count,
+    check_vertex_ids_in_range,
     classify_gaps,
+    depths_at_vertices,
+    require_depths_within,
     require_on_surface,
     validate_anchors,
 )
+from .interpolate_depth_field import load_depth_field
 from .surface_morph import (
     DEFAULT_CLUSTER_EPS,
     DEFAULT_K,
@@ -94,6 +117,7 @@ logger = logging.getLogger(__name__)
 
 # CLI defaults only; the pure functions below take every parameter explicitly.
 CONTACT_COL = "contact_points"
+DEPTH_OUTPUT_COL = "contact_depths_interpolated"  # signed depth of each output point
 AREA_COL = "contact_area_metadata"  # optional; logged as a cross-check on the detected mode
 DEFAULT_FRAME_COL = "frame_index"  # non-null exactly on kinect-frame (anchor) rows
 DEFAULT_PRECISION = 1  # decimals; matches the input's ~0.1 mm precision
@@ -103,6 +127,46 @@ DEFAULT_TIME_COL = "time_nerve"  # dense (neural-rate) time column carried into 
 DEFAULT_MAX_SURFACE_DISTANCE_MM = 15.0
 DEFAULT_GEODESIC_CACHE_SOURCES = 2000  # ~430 MB of cached rows at 17 929 vertices
 CONTACT_MODES = ("auto", "single", "multi")
+# Several depths on one vertex (duplicate contact points of an anchor, or morph
+# paths converging inside a gap) keep the deepest, i.e. the minimum signed depth:
+# the rule of the depth-field viewers (np.maximum.at on the penetration, in
+# merging/contact_depth_field_series.py) and the default of interpolate_depth_field.
+DEPTH_AGGREGATE = "min"
+
+
+class VertexDepths(NamedTuple):
+    """One anchor's measured depth per contact vertex: ids sorted and unique."""
+
+    vertex_id: np.ndarray  # int64, strictly increasing
+    signed_depth_mm: np.ndarray  # float64, negative = penetrating
+
+
+@dataclass(frozen=True)
+class MeasuredDepths:
+    """The depth-field rows of one block, in the depth field's own row order.
+
+    One row per measured contact point, keyed by kinect frame. Within a frame
+    the rows must follow the order of that anchor's ``contact_points`` cell
+    (checked by :func:`align_measured_depths`). The caller reads them from the
+    depth-field parquet; this module does not know that file.
+    """
+
+    frame_index: np.ndarray
+    vertex_id: np.ndarray
+    signed_depth_mm: np.ndarray
+
+
+def blend_path_depths(d_source: np.ndarray, d_target: np.ndarray,
+                      fractions: Sequence[float]) -> np.ndarray:
+    """Depth along each path at each fraction: ``(1 - t) * d_source + t * d_target``.
+
+    Returns a (paths, fractions) array; ``t = 0`` gives ``d_source`` and
+    ``t = 1`` gives ``d_target`` exactly.
+    """
+    d_source = np.asarray(d_source, dtype=np.float64)
+    d_target = np.asarray(d_target, dtype=np.float64)
+    t = np.asarray(fractions, dtype=np.float64)
+    return (1.0 - t)[None, :] * d_source[:, None] + t[None, :] * d_target[:, None]
 
 
 def interpolate_between(
@@ -114,14 +178,26 @@ def interpolate_between(
     n_inner: int,
     cluster_eps: Optional[float] = None,
     min_cluster_size: int = DEFAULT_MIN_CLUSTER,
-) -> Tuple[List[List[Point]], int]:
+    *,
+    start_depths: VertexDepths,
+    end_depths: VertexDepths,
+) -> Tuple[List[List[Point]], List[np.ndarray], int]:
     """Morph ``start_points`` into ``end_points`` over ``n_inner`` rows.
 
-    Returns the ``n_inner`` point lists and the number of cluster shares that
-    needed the single-vertex rule (see ``surface_morph.nearest_share``).
+    Depth is carried along each path: the vertex a path reaches at fraction
+    ``t`` gets ``(1 - t) * d_source + t * d_target``, where ``d_source`` and
+    ``d_target`` are the measured depths of the path's two endpoint vertices.
+    Several paths landing on one vertex keep the deepest (:data:`DEPTH_AGGREGATE`,
+    order-independent). Every blended depth must lie within the two anchors'
+    measured range.
+
+    Returns the ``n_inner`` point lists (vertices sorted by id), the matching
+    ``n_inner`` signed-depth arrays (one per point, same order) and the number
+    of cluster shares that needed the single-vertex rule (see
+    ``surface_morph.nearest_share``).
     """
     if n_inner <= 0:
-        return [], 0
+        return [], [], 0
 
     morph = morph_paths(vertices, geodesics, tree, start_points, end_points,
                         cluster_eps, min_cluster_size)
@@ -135,13 +211,146 @@ def interpolate_between(
     fractions = [step / (n_inner + 1) for step in range(1, n_inner + 1)]
     # One walk per path across every fraction, so each path's arc length is
     # measured once instead of once per row.
-    per_path = [walk_fractions(path, vertices, fractions) for path in paths]
+    landed = np.array([walk_fractions(path, vertices, fractions) for path in paths],
+                      dtype=np.int64).reshape(len(paths), n_inner)
+
+    d_source = depths_at_vertices(np.array([p[0] for p in paths]), *start_depths, "path start")
+    d_target = depths_at_vertices(np.array([p[-1] for p in paths]), *end_depths, "path end")
+    blended = blend_path_depths(d_source, d_target, fractions)
 
     frames: List[List[Point]] = []
+    depths: List[np.ndarray] = []
     for step in range(n_inner):
-        reached = {landed[step] for landed in per_path}
-        frames.append([tuple(vertices[i]) for i in sorted(reached)])
-    return frames, morph.empty_share_single_vertex
+        # Sorted unique ids: the same vertex list as sorted(set(landed)).
+        ids, values = aggregate_by_key(landed[:, step], blended[:, step], DEPTH_AGGREGATE)
+        require_depths_within(values, start_depths.signed_depth_mm, end_depths.signed_depth_mm,
+                              f"row {step + 1} of {n_inner}")
+        frames.append([tuple(vertices[i]) for i in ids.tolist()])
+        depths.append(values)
+    return frames, depths, morph.empty_share_single_vertex
+
+
+def align_measured_depths(
+    coords: np.ndarray,
+    offsets: np.ndarray,
+    anchor_frames: np.ndarray,
+    measured: MeasuredDepths,
+    tree: cKDTree,
+    source: str,
+) -> Tuple[np.ndarray, List[VertexDepths]]:
+    """Attach the measured depth to every contact point of every anchor.
+
+    The depth field holds, for each contacting kinect frame, one row per point
+    of that frame's ``contact_points`` cell, in the same order. The join is by
+    that order, never by coordinate value (the two store the same point to
+    within ~0.1 mm). Both halves of the claim are asserted: each anchor has as
+    many depth rows as contact points, and the k-th depth row's ``vertex_id``
+    is the forearm vertex nearest to the k-th contact point.
+
+    Args:
+        coords, offsets: The parsed anchor cells (``parse_contact_point_cells``).
+        anchor_frames: Kinect frame index of each anchor, strictly increasing.
+        measured: The block's depth-field rows.
+        tree: KD-tree over the forearm vertices ``vertex_id`` indexes.
+        source: Names the block in error messages.
+
+    Returns:
+        ``(point_depths, per_vertex)``: the signed depth of each parsed point
+        (aligned with ``coords``), and per anchor its :class:`VertexDepths`
+        (duplicate vertices reduced by :data:`DEPTH_AGGREGATE`).
+
+    Raises:
+        ValueError: on unequal array lengths, a non-finite depth, a depth row
+            whose frame is not an anchor, a count mismatch, or a misaligned
+            ``vertex_id``.
+    """
+    frame_of = np.asarray(measured.frame_index)
+    ids = np.asarray(measured.vertex_id)
+    depths = np.asarray(measured.signed_depth_mm, dtype=np.float64)
+    if not (frame_of.ndim == ids.ndim == depths.ndim == 1
+            and len(frame_of) == len(ids) == len(depths)):
+        raise ValueError(f"{source}: measured depth arrays must be 1-D and of equal length "
+                         f"({frame_of.shape}, {ids.shape}, {depths.shape})")
+    check_vertex_ids_in_range(ids, len(tree.data), source)
+    if not np.isfinite(depths).all():
+        bad = int(np.flatnonzero(~np.isfinite(depths))[0])
+        raise ValueError(f"{source}: non-finite measured depth {depths[bad]} at frame {frame_of[bad]}")
+    orphan = np.setdiff1d(np.unique(frame_of), anchor_frames)
+    if orphan.size:
+        raise ValueError(f"{source}: {orphan.size} depth-field frame(s) have no anchor row "
+                         f"(first: {orphan[:5].tolist()})")
+
+    # Group by frame; the stable sort keeps each frame's rows in file order.
+    order = np.argsort(frame_of, kind="stable")
+    frame_sorted = frame_of[order].astype(np.int64)
+    lo = np.searchsorted(frame_sorted, anchor_frames, side="left")
+    hi = np.searchsorted(frame_sorted, anchor_frames, side="right")
+    n_points = np.diff(offsets)
+    mismatch = (hi - lo) != n_points
+    if mismatch.any():
+        k = int(np.flatnonzero(mismatch)[0])
+        raise ValueError(
+            f"{source}: frame {int(anchor_frames[k])} has {int(n_points[k])} contact point(s) "
+            f"but {int(hi[k] - lo[k])} depth-field row(s); they must match one to one"
+        )
+    ids_aligned = np.empty(len(coords), dtype=np.int64)
+    point_depths = np.empty(len(coords), dtype=np.float64)
+    for k in np.flatnonzero(n_points).tolist():
+        take = order[lo[k]:hi[k]]
+        ids_aligned[offsets[k]:offsets[k + 1]] = ids[take]
+        point_depths[offsets[k]:offsets[k + 1]] = depths[take]
+    if len(coords):
+        _, nearest = tree.query(coords)
+        misaligned = nearest != ids_aligned
+        if misaligned.any():
+            i = int(np.flatnonzero(misaligned)[0])
+            k = int(np.searchsorted(offsets, i, side="right")) - 1
+            raise ValueError(
+                f"{source}: frame {int(anchor_frames[k])}, point {i - int(offsets[k])}: the "
+                f"depth row names vertex {int(ids_aligned[i])} but the contact point's "
+                f"nearest vertex is {int(nearest[i])} ({int(misaligned.sum())} misaligned "
+                "point(s)); the depth field and the contact column are not in the same order"
+            )
+    per_vertex = [
+        VertexDepths(*aggregate_by_key(ids_aligned[offsets[k]:offsets[k + 1]],
+                                       point_depths[offsets[k]:offsets[k + 1]], DEPTH_AGGREGATE))
+        for k in range(len(anchor_frames))
+    ]
+    return point_depths, per_vertex
+
+
+_DEPTH_CELL = re.compile(r"\[([^\[\]]*)\]")
+
+
+def serialize_depths(depths: np.ndarray) -> str:
+    """``[d1 d2 ...]`` at full precision: ``repr`` round-trips every float64."""
+    return "[" + " ".join(repr(value) for value in np.asarray(depths, np.float64).tolist()) + "]"
+
+
+def parse_depth_cells(cells: Sequence, labels: Sequence[str]) -> Tuple[np.ndarray, np.ndarray]:
+    """Parse :func:`serialize_depths` cells into one flat array plus offsets.
+
+    Raises ``ValueError`` (naming the cell's label) on a non-string or
+    malformed cell, or a non-finite value.
+    """
+    if len(cells) != len(labels):
+        raise ValueError(f"{len(cells)} cells but {len(labels)} labels")
+    parts: List[np.ndarray] = []
+    offsets = np.zeros(len(cells) + 1, dtype=np.int64)
+    for i, (cell, label) in enumerate(zip(cells, labels)):
+        match = _DEPTH_CELL.fullmatch(cell.strip()) if isinstance(cell, str) else None
+        if match is None:
+            raise ValueError(f"{label}: depth cell {cell!r} is not of the form '[d1 d2 ...]'")
+        try:
+            values = np.array([float(v) for v in match.group(1).split()], dtype=np.float64)
+        except ValueError as exc:
+            raise ValueError(f"{label}: depth cell {cell!r}: {exc}") from exc
+        if not np.isfinite(values).all():
+            raise ValueError(f"{label}: depth cell {cell!r} holds a non-finite value")
+        parts.append(values)
+        offsets[i + 1] = offsets[i] + len(values)
+    flat = np.concatenate(parts) if parts else np.empty(0, dtype=np.float64)
+    return flat, offsets
 
 
 # --------------------------------------------------------------------- driver
@@ -158,9 +367,16 @@ def interpolate_contact_column(
     cluster_eps: float,
     min_cluster_size: int,
     max_surface_distance_mm: float,
+    measured_depths: MeasuredDepths,
+    depth_output_column: str,
     source: str,
 ) -> Tuple[pd.DataFrame, GapReasonCounts]:
     """Fill the interpolable gaps of ``frame[column]`` along the forearm surface.
+
+    Depth is carried with the positions (Decision G of the plan): every point
+    of every anchor gets its measured depth (:func:`align_measured_depths`),
+    and every filled point the depth blended along its morph path
+    (:func:`interpolate_between`).
 
     Args:
         frame: One block, rows in file order. Only ``frame[column]`` is read.
@@ -176,19 +392,26 @@ def interpolate_contact_column(
         min_cluster_size: Patches smaller than this are absorbed.
         max_surface_distance_mm: Every morph endpoint and every filled point
             must lie within this distance of a forearm vertex.
+        measured_depths: The block's depth-field rows (one per anchor contact
+            point, in cell order within a frame).
+        depth_output_column: Name of the output depth column.
         source: Names the block in error and log messages.
 
     Returns:
-        A frame with ``frame``'s index and two columns:
+        A frame with ``frame``'s index and three columns:
         ``<column>_interpolated`` (anchor rows: the input cell, the same string
         object; filled rows: the morphed contacts; every other row: the input
-        cell, i.e. NaN) and ``<column>_is_interpolated`` (bool, True only on
-        filled rows), plus the gap-reason counts.
+        cell, i.e. NaN), ``<column>_is_interpolated`` (bool, True only on
+        filled rows) and ``depth_output_column`` (the signed depth, mm, of each
+        point of ``<column>_interpolated``, in the same order, as
+        ``[d1 d2 ...]``: the measured depths on anchor rows, the blended
+        depths on filled rows, NaN elsewhere), plus the gap-reason counts.
 
     Raises:
         ValueError: on invalid anchors, an unparsable or non-string anchor cell,
             a contact value on a non-anchor row, an unknown ``contact_mode``, or
-            a point off the surface.
+            a point off the surface, depth rows that do not match the anchor
+            points one to one, or a blended depth outside its anchors' range.
         RuntimeError: when two contacts cannot be joined over the surface.
     """
     if column not in frame.columns:
@@ -211,6 +434,8 @@ def interpolate_contact_column(
     labels = [f"{source}: row {r} (frame {f})" for r, f in zip(rows.tolist(), frames.tolist())]
     coords, offsets = parse_contact_point_cells(cells[rows], labels=labels)
     counts_per_anchor = np.diff(offsets)
+    point_depths, vertex_depths = align_measured_depths(
+        coords, offsets, frames, measured_depths, surface.tree, source)
 
     def anchor_points(k: int) -> np.ndarray:
         return coords[offsets[k]:offsets[k + 1]]
@@ -219,6 +444,9 @@ def interpolate_contact_column(
     reasons, to_fill = classify_gaps(rows, frames, counts_per_anchor)
 
     output = cells.copy()  # anchor cells stay the very same string objects
+    depth_output = np.full(len(cells), np.nan, dtype=object)
+    for k, r in enumerate(rows.tolist()):  # measured depths, in the cell's point order
+        depth_output[r] = serialize_depths(point_depths[offsets[k]:offsets[k + 1]])
     filled = np.zeros(len(cells), dtype=bool)
     n_rows_filled = 0
     n_empty_share_gaps = 0
@@ -242,17 +470,19 @@ def interpolate_contact_column(
                                 max_surface_distance_mm, f"{where}, endpoint contacts")
             n_inner = r1 - r0 - 1
             try:
-                inner, n_single_vertex = interpolate_between(
+                inner, inner_depths, n_single_vertex = interpolate_between(
                     surface.vertices, surface.geodesics, surface.tree,
                     start, end, n_inner, cluster_eps=eps, min_cluster_size=min_cluster_size,
+                    start_depths=vertex_depths[k], end_depths=vertex_depths[k + 1],
                 )
             except (ValueError, RuntimeError) as exc:
                 raise type(exc)(f"{where}: {exc}") from exc
             n_empty_share_gaps += int(n_single_vertex > 0)
 
             emitted = []
-            for offset, points in enumerate(inner, start=1):
+            for offset, (points, depths) in enumerate(zip(inner, inner_depths), start=1):
                 output[r0 + offset] = serialize_contact_points(points, precision=precision)
+                depth_output[r0 + offset] = serialize_depths(depths)
                 emitted.append(np.asarray(points, dtype=np.float64).reshape(-1, 3))
             emitted_coords = np.vstack(emitted)
             if precision is not None:
@@ -272,7 +502,8 @@ def interpolate_contact_column(
         ", ".join(f"{reason}={reasons[reason]}" for reason in GAP_REASONS),
     )
     result = pd.DataFrame(
-        {f"{column}_interpolated": output, f"{column}_is_interpolated": filled},
+        {f"{column}_interpolated": output, f"{column}_is_interpolated": filled,
+         depth_output_column: depth_output},
         index=frame.index,
     )
     return result, counts
@@ -288,6 +519,21 @@ def read_parquet_metadata(parquet_path: Path) -> dict:
     return {key.decode(): value.decode() for key, value in raw.items()}
 
 
+def read_measured_depths(parquet_path: Path) -> MeasuredDepths:
+    """The depth-field rows of one block, in file order.
+
+    Read through ``load_depth_field``, which asserts the sidecar's contract
+    (schema version with ``vertex_id``, ``units = mm``, ``sign_convention =
+    negative_is_penetrating``, column dtypes).
+    """
+    table, _ = load_depth_field(parquet_path)
+    return MeasuredDepths(
+        frame_index=table["frame_index"].to_numpy(np.int64),
+        vertex_id=table["vertex_id"].to_numpy(np.int64),
+        signed_depth_mm=table["signed_depth_mm"].to_numpy(np.float64),
+    )
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--ply", required=True, type=Path,
@@ -297,7 +543,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="One or more block CSVs containing the contact column")
     parser.add_argument("--depth-fields", required=True, nargs="+", type=Path,
                         help="The *_contact_depth_field_*.parquet of each block, in the same "
-                             "order as --contacts; only its reference_ply_vertex_count is read")
+                             "order as --contacts: its reference_ply_vertex_count and its "
+                             "per-point signed_depth_mm (carried into the output)")
     parser.add_argument("--outdir", required=True, type=Path, help="Output directory")
     parser.add_argument("--column", default=CONTACT_COL, help=f"Contact column (default: {CONTACT_COL})")
     parser.add_argument("--frame-col", default=DEFAULT_FRAME_COL,
@@ -340,7 +587,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                   max_cached_sources=args.geodesic_cache_sources)
 
     args.outdir.mkdir(parents=True, exist_ok=True)
-    for csv_path in args.contacts:
+    for csv_path, parquet in zip(args.contacts, args.depth_fields):
         frame = pd.read_csv(csv_path, low_memory=False)
         for required in (args.frame_col, args.time_col):
             if required not in frame.columns:
@@ -354,7 +601,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             frame, rows, frames, surface,
             column=args.column, precision=precision, contact_mode=args.contact_mode,
             cluster_eps=args.cluster_eps, min_cluster_size=args.min_cluster_size,
-            max_surface_distance_mm=args.max_surface_distance_mm, source=csv_path.name,
+            max_surface_distance_mm=args.max_surface_distance_mm,
+            measured_depths=read_measured_depths(parquet), depth_output_column=DEPTH_OUTPUT_COL,
+            source=csv_path.name,
         )
         result = pd.concat([frame[[args.time_col, args.frame_col]], interpolated], axis=1)
         destination = args.outdir / f"{csv_path.stem}_contact-interpolated.csv"

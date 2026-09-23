@@ -56,6 +56,10 @@ Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` 
    - the shared anchor/gap rule.
 
    The review video does not use it; depth for the video is carried through the contact morph in a later step.
+8. **Depth colouring of the review video** (Basil's decisions, 2026-09-23; Phase 3c, Decisions G and H):
+   - carry the penetration depth through the contact interpolation, as a parallel column;
+   - fill the contacts with inferno by depth on a fixed per-block range, keep finger identity as patch rings, add a colour bar;
+   - draw the forearm in its real colours.
 
 ### Out of Scope
 - Wiring interpolation into the canonical postprocessing chain (`blocks_*` stage folders), or changing any existing stage output. That decision follows Basil's visual review and gets its own plan.
@@ -74,6 +78,9 @@ Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` 
 - [ ] A touch with more than one (or no) value of gesture, contact size, speed, force or trial makes the run raise.
 - [ ] `review_index.csv` has one row per block video, with the columns session, block, gesture, contact size, video path, video duration, and the empty columns `verdict` and `notes`. The run refuses to overwrite one that holds a verdict or note.
 - [ ] Every review video shows, on each frame, the time, the Kinect frame index, the current touch (id, trial, speed, force) or "no touch", and a MEASURED/INTERPOLATED/NOT FILLED label. It plays at a slow-motion factor set in the YAML.
+- [x] **Depth colouring** (`colour_by: depth`, the shipped value): in both panels the contacts are filled with inferno by penetration (`-signed_depth_mm`) on the block's fixed range `(-max(signed), -min(signed))` from its depth-field parquet, each finger patch keeps a stable ring colour, and a colour bar labelled "penetration depth (mm)" shows the range. `colour_by: patch` still renders. Verified on ST13-01 block 01 (range 0.00–6.51 mm).
+- [x] **Depth through the morph:** the interpolated CSV carries `contact_depths_interpolated`, one signed depth per point of `contact_points_interpolated`, in the same order: the measured depths on anchor rows (joined to the parquet by order; count and `vertex_id` asserted), the blended depths on filled rows, each within its two anchors' measured range (asserted). Positions are unchanged: on ST13-01 block 01 `contact_points_interpolated` is byte-identical to the previous output (106 200 / 106 200 rows, same SHA-256).
+- [x] **Forearm colours:** the forearm is drawn in its per-vertex PLY colours (`red`/`green`/`blue`, loaded from the same file as the vertices; missing colours raise), faded 40 % towards white.
 - [ ] Anchor rows in the interpolated CSV match the input `contact_points` byte for byte.
 - [ ] Every interpolated point is ≤ 15 mm from the nearest forearm vertex. This is asserted in code, and the run fails if any point is further away.
 - [ ] `pytest` passes, including the new tests in `code/tests/test_contact_interpolation.py`.
@@ -182,11 +189,11 @@ git branch -D import/haonan-contact-interpolation   # local temp ref only
 | Module / layer | Responsibility | Inputs → Outputs | Must NOT know about |
 |----------------|----------------|------------------|---------------------|
 | `contact_interpolation/surface_morph.py` | Surface graph, geodesics, patch clustering, matching, path walking | vertices (N×3 mm), point sets, t → vertex ids / points | CSV columns, file paths, sessions, DAG, pipeline stages |
-| `contact_interpolation/interpolate_contact_points.py` | Fill interpolable gaps in a contact-points column | `DataFrame`, anchor row indices + frame indices, surface model, params → `DataFrame` (+`contact_points_is_interpolated`) + gap-reason counts | file paths, session layout, rendering, DAG |
-| `contact_interpolation/review_video.py` (from Haonan's `interpolate_video.py`) | Draw side-by-side frames and encode mp4 | original + interpolated `DataFrame`, forearm vertices, optional RGB frame source, render params → mp4 path | interpolation algorithm, session layout, DAG |
+| `contact_interpolation/interpolate_contact_points.py` | Fill interpolable gaps in a contact-points column, carrying each point's depth (Phase 3c) | `DataFrame`, anchor row indices + frame indices, surface model, measured depths as arrays (`MeasuredDepths`: frame, vertex id, signed depth), params → `DataFrame` (+`contact_points_is_interpolated`, + the depth column) + gap-reason counts | file paths (the parquet is read by the caller, `read_measured_depths`), session layout, rendering, DAG |
+| `contact_interpolation/review_video.py` (from Haonan's `interpolate_video.py`) | Draw side-by-side frames and encode mp4 | contact + depth cells, flags, forearm vertices + RGB colours, the block's penetration colour range, optional RGB frame source, render params (`colour_by`) → mp4 path | interpolation algorithm, session layout, DAG, how the colour range is computed |
 | `contact_interpolation/review_touches.py` (added in Phase 3) | Touches from anchor rows (label checks), per-anchor header labels, chapters table, `review_index.csv` and its reviewer protection | block `DataFrame` + anchor rows → touches; touches + sampled rows → chapters; rows → CSV | file locations, DAG, algorithm, rendering |
 | `contact_interpolation/review_tasks.py` (added in Phase 3) | File-level tasks: one block CSV → interpolated CSV + report JSON; one block → one mp4 + chapters CSV | resolved paths + params → files | DAG, idempotency, session discovery |
-| `contact_interpolation/interpolation_rules.py` (added in Phase 3b) | Rules shared by both gap-filling tools: anchor and gap rule, gap-reason counts, on-surface check, reference-forearm vertex-count and id-range checks | anchor rows + frame indices + contact counts → gap reasons; points + KD-tree → raise; metadata / ids + vertex count → raise | column names, file paths, sessions, DAG |
+| `contact_interpolation/interpolation_rules.py` (added in Phase 3b) | Rules shared by both gap-filling tools: anchor and gap rule, gap-reason counts, on-surface check, reference-forearm vertex-count and id-range checks; depth rules (Phase 3c: order-independent `aggregate_by_key`, endpoint-depth lookup, anchor-range bound) | anchor rows + frame indices + contact counts → gap reasons; points + KD-tree → raise; metadata / ids + vertex count → raise; keys + depths → one depth per key | column names, file paths, sessions, DAG |
 | `contact_interpolation/interpolate_depth_field.py` (hardened in Phase 3b) | Fill interpolable gaps of a per-vertex depth field; read/write its parquet | depth table + anchor rows + frame indices + times + surface model + params → long-form table (`is_measured`) + gap-reason counts + contact mode; CLI: required paths → one parquet per block | `postprocessing.gui`, `preprocessing` (heavy package roots), session layout, rendering, DAG |
 | `code/scripts/contact_interpolation_review.py` | Orchestration: resolve sessions and stage paths, run the two tasks, idempotency | DAG YAML → files under `contact_interpolation_review/` | algorithm internals |
 | `configs/contact_interpolation_review_dag.yaml` | Declare sessions, `source_stage`, render and interpolation options | — | — |
@@ -278,7 +285,6 @@ code/tests/test_contact_interpolation.py
 - [x] 3.4 Register the workflow in `configs/launcher.yaml` under Postprocess.
 - [x] 3.5 Touches per block (label-consistency raises), chapters CSV per block, `review_index.csv` writer (one row per block). Replaces the stratified selection (Decision D).
 - [ ] 3.6 Run on ST13-01 (blocks 01–04) and ST16-05 (blocks 01–16). Hand Basil the `review_index.csv` paths for visual review. First a one-block sample (ST13-01 block 01) for Basil's check.
-- [ ] 3.7 Camera from the RF viewer settings (Decision E). Blocked: no stored RF camera settings found (see Decision E).
 
 **Files Modified:** `code/src/postprocessing/contact_interpolation/review_video.py`, `code/scripts/contact_interpolation_review.py`, `configs/contact_interpolation_review_dag.yaml`, `configs/launcher.yaml`; new `contact_interpolation/review_touches.py` and `review_tasks.py` (see Module Contracts); `surface_morph.py`, `interpolate_contact_points.py`, `interpolate_depth_field.py` (Decisions A and C); `code/tests/test_contact_interpolation.py`; `docs/development/plans/ideas/empty-share-leave-unfilled.md`.
 
@@ -288,7 +294,7 @@ code/tests/test_contact_interpolation.py
 - `render_review_videos` refuses to overwrite a `review_index.csv` that already holds a verdict or note.
 - Haonan's standalone `review_video` CLI (lenient parser, silent skips, ST13-01 prefix) was removed; the workflow replaces it.
 - The conda env is `social-touch` on this machine (no `social-touch-env`).
-- 3.6 status (2026-09-23): a first run (per-touch design) was stopped after ST13-01 (4 interpolated CSVs + reports, 7 per-touch videos under `videos/<cell>/`, an old-format `review_index.csv`) and ST16-05 blocks 01–03 (interpolated only). The per-touch videos and old index are obsolete under Decision D and were left in place for Basil to delete. The whole-block sample for ST13-01 block 01 is at `videos/block-order-01_review.mp4` (+ `_chapters.csv`): 147 touches, 35 036 frames, 19:28 of video (0.091× real time, 11.0× slower), 586 MB (mp4v), rendered in 293 s. The full run waits for Basil's check; interpolated blocks are skipped as up to date.
+- 3.6 status (2026-09-23): a first run (per-touch design) was stopped after ST13-01 (4 interpolated CSVs + reports, 7 per-touch videos under `videos/<cell>/`, an old-format `review_index.csv`) and ST16-05 blocks 01–03 (interpolated only). The per-touch videos and old index are obsolete under Decision D; they were deleted in Phase 3c (the old index held no verdict or note) and `review_index.csv` was regenerated in the whole-block format. The whole-block sample for ST13-01 block 01 is at `videos/block-order-01_review.mp4` (+ `_chapters.csv`): 147 touches, 35 036 frames, 19:28 of video (0.091× real time, 11.0× slower), rendered in ~300 s; re-rendered with depth colouring in Phase 3c. The full run waits for Basil's check. ST13-01 blocks 02–04 and ST16-05 blocks 01–03 were interpolated before Phase 3c and have no depth column: the full run must re-interpolate them (`force_processing: true` on `interpolate_contacts`, or delete those CSVs), otherwise the render raises on the missing column.
 
 **Dependencies:** Phase 2.
 
@@ -316,6 +322,32 @@ code/tests/test_contact_interpolation.py
 - The pure function is named `interpolate_depth_table` so that the package export does not shadow the `interpolate_depth_field` submodule.
 
 **Dependencies:** Phase 2.
+
+### Phase 3c: Depth colouring
+**Started:** 2026-09-23
+**Completed:** 2026-09-23
+**Goal:** The review video shows how hard each contact pressed, in both panels, and draws the forearm as it looks (Decisions G and H).
+
+- [x] 3c.1 Shared depth rules in `interpolation_rules.py`: `aggregate_by_key` (moved from `interpolate_depth_field.py`, which now imports it), `depths_at_vertices`, `require_depths_within`, `DEPTH_BOUND_TOLERANCE_MM`. The depth-field tool uses them unchanged.
+- [x] 3c.2 Depth through the contact morph (`interpolate_contact_points.py`):
+  - `align_measured_depths` joins the depth-field rows to each anchor's contact points by order and asserts the count per frame, the `vertex_id` of every point (nearest vertex of the k-th CSV point = k-th parquet `vertex_id`), and that every depth frame is an anchor; duplicate vertices keep the deepest (`DEPTH_AGGREGATE = "min"`);
+  - `interpolate_between` blends `(1 - t) * d_source + t * d_target` along each path (`blend_path_depths`), keeps the deepest on a vertex several paths reach (order-independent), and asserts every blended depth lies within the two anchors' range;
+  - `interpolate_contact_column` takes `measured_depths` (arrays) and emits `contact_depths_interpolated` (`[d1 d2 ...]`, full float64 precision, aligned with the sorted vertices of `contact_points_interpolated`; anchor rows: the measured depths aligned with the verbatim cell). Positions are computed exactly as before.
+- [x] 3c.3 I/O: `read_measured_depths` (through `load_depth_field`, so units, sign convention, schema version and dtypes are asserted); `review_tasks` writes the depth column and records the depth rules in the report JSON; `block_penetration_clim` / `penetration_clim` compute the per-block range `(-max(signed), -min(signed))` (replicated from `merging/contact_depth_field_series.py`, which pulls in the preprocessing tree).
+- [x] 3c.4 `load_forearm_colours` in `surface_morph.py` (plyfile; raises without uint8 `red`/`green`/`blue`).
+- [x] 3c.5 Renderer (`review_video.py`): required `colour_by: depth | patch`; inferno fill by penetration (OpenCV `COLORMAP_INFERNO` LUT; matplotlib is avoided in this env) on the block range, a depth outside it raises; patch rings (`RING_COLORS`: blues, greens, greys) 2 px around each patch; colour bar strip "penetration depth (mm)" with the range; forearm in its PLY colours (RGB→BGR, Python int tuples); NOT FILLED rows show nothing, MEASURED rows the measured depths.
+- [x] 3c.6 Workflow and YAML: `colour_by: depth` (required); the forearm colours and the block parquet feed the render task (the parquet is now one of its idempotency inputs); the camera comment records the accepted view.
+- [x] 3c.7 Tests (synthetic): blend at t = 0 / 1, linear blend through a gap, depths within the anchors' range, deepest-wins on converging paths independent of order, verbatim anchor depths, count mismatch, `vertex_id` misalignment and orphan depth frame raise, depth-cell round trip, missing PLY colours raise, both `colour_by` modes render (fill pixels checked before encoding), colour bar ends and range, unknown `colour_by` raises. The end-to-end test now uses a full depth-field parquet.
+- [x] 3c.8 Real data, ST13-01 block 01 only: re-interpolated (3186 anchors, 882 gaps, 28 515 rows filled; alignment asserts pass on all 1030 contacting frames), positions byte-identical to the previous CSV (checked in the scratchpad before overwriting); re-rendered the whole block with depth colouring (colour range 0.00–6.51 mm); three frames inspected (9 cm/s touch, 24 cm/s interpolated frame, between touches). The 7 obsolete per-touch videos were deleted and `review_index.csv` regenerated (one row, whole-block format).
+
+**Files Modified:** `contact_interpolation/interpolation_rules.py`, `interpolate_contact_points.py`, `interpolate_depth_field.py`, `surface_morph.py`, `review_tasks.py`, `review_video.py`, `__init__.py`; `code/scripts/contact_interpolation_review.py`; `configs/contact_interpolation_review_dag.yaml`; `code/tests/test_contact_interpolation.py`.
+
+**Phase 3c notes:**
+- Legibility: with raw skin colours the darker (shadowed) forearm vertices read like shallow contacts at inferno's black end, so the forearm is faded 40 % towards white (`FOREARM_FADE`) and the trail darkened to mid-grey (150); the patch rings separate contacts from the forearm.
+- The depth column is written at full precision so anchor depths are carried bit for bit; it roughly doubles the interpolated CSV (block 01: 50 MB → 96 MB).
+- The mp4 grows with the colour bar and inferno detail (block 01: 661 MB, mp4v).
+
+**Dependencies:** Phases 3 and 3b.
 
 ### Phase 4: Tests and docs
 - [ ] 4.1 `code/tests/test_contact_interpolation.py` (see Testing Plan).
@@ -410,9 +442,12 @@ code/tests/test_contact_interpolation.py
 - **C. On-demand geodesics.** All-pairs precomputation is replaced by `GeodesicCache`: `scipy.sparse.csgraph.dijkstra(indices=…, return_predecessors=True)` for the source vertices actually needed, cached in a bounded LRU (`geodesic_cache_sources`, 6000 rows ≈ 1.3 GB at 17 929 vertices). Values are identical to all-pairs (`test_geodesic_cache_matches_all_pairs`). The `max_vertices` limit is dropped.
 - ~~**One video per condition:** `n_touches_per_cell: 1`~~ — superseded by Decision D (it was misread as one touch per cell).
 - **D. One video per block** (Basil, 2026-09-23, after the first sample). Each video covers the whole block (first to last anchor: every touch, speed and force); the header shows the current touch or "no touch". 4 videos for ST13-01, 16 for ST16-05, at `videos/<block>_review.mp4`, each with `videos/<block>_chapters.csv` (one row per touch, start/end in the video). `review_index.csv` has one row per block. Stratified selection and its options are removed; the label-consistency checks and the reviewer protection stay.
-- **E. Camera from the RF viewer settings** (Basil, 2026-09-23). Asked: project the point panels with the camera stored by the RF viewers (position, focal point, view-up, view angle), loaded from its source. **Blocked**: the store is `rf_camera_settings.json`, written by the analysis repository's `spatial_set_camera` task to `<data>/4_analysed/spatial_set_camera/` (`camera_position`, `focal_point`, `up_vector` per session; `view_angle` not stored); no such file exists in the data root (or under F:\GitHub, D:\, Documents), and this repository's `forearm_stage_inspector` keeps its per-session camera in memory only. Reading an analysis-stage output from postprocessing would also invert the stage boundary. Until Basil decides, the renderer keeps the configurable elevation/azimuth view, now fitted to the whole forearm.
+- **E. Camera from the RF viewer settings** (Basil, 2026-09-23). Asked: project the point panels with the camera stored by the RF viewers (position, focal point, view-up, view angle), loaded from its source. It was blocked: the store is `rf_camera_settings.json`, written by the analysis repository's `spatial_set_camera` task to `<data>/4_analysed/spatial_set_camera/` (`camera_position`, `focal_point`, `up_vector` per session; `view_angle` not stored); no such file exists in the data root (or under F:\GitHub, D:\, Documents), and this repository's `forearm_stage_inspector` keeps its per-session camera in memory only. Reading an analysis-stage output from postprocessing would also invert the stage boundary. **Resolved (Basil, 2026-09-23): the current angle is accepted.** The renderer keeps the configurable elevation/azimuth view (`view_elev_deg: 22`, `view_azim_deg: -58` in the YAML), fitted to the whole forearm; the RF-camera task was removed from Phase 3.
 
 - **F. Harden the depth-field tool** (Basil, 2026-09-23). `interpolate_depth_field.py` moves from Out of Scope into scope (In Scope item 7, Phase 3b). It is hardened to the standard of `interpolate_contact_points.py` as a standalone tool only. The review video does not use it: depth for the video is carried through the contact morph in a later step. Default aggregation stays `min` (deepest), consistent with the depth-field viewer. The whole-hand vertex-set discrepancy with the contact tool (~3% of rows) is documented, not fixed.
+
+- **G. Depth through the contact morph** (Basil, 2026-09-23). The review video colours contacts by depth, so depth is carried through the contact interpolation itself (not taken from the depth-field tool): measured depths are joined to the anchor points by order (count and `vertex_id` asserted), blended linearly along each geodesic path, and the deepest kept where contacts share a vertex. Contacts are filled with inferno by penetration on a fixed per-block range, finger identity is shown as patch rings, and a colour bar shows the range. The display convention (penetration = `-signed_depth_mm`, inferno, per-block range, deepest wins) is the depth-field viewers'. `colour_by: depth | patch` is required in the YAML; `depth` is shipped.
+- **H. Forearm in its real colours** (Basil, 2026-09-23). The forearm cloud is drawn in the per-vertex colours of the `rf_centered` PLY (same file as the vertices, so aligned with `vertex_id`), faded 40 % towards white for legibility (Phase 3c notes).
 
 ## Noted, out of scope
 

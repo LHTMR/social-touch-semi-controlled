@@ -12,13 +12,16 @@ import pytest
 
 from postprocessing.contact_interpolation import (
     GapReasonCounts,
+    MeasuredDepths,
     anchor_rows_from_frame_index,
     build_surface_model,
     check_reference_vertex_count,
     interpolate_contact_column,
+    load_forearm_colours,
     load_forearm_vertices,
     parse_contact_point_cells,
     parse_contact_points,
+    parse_depth_cells,
 )
 from postprocessing.contact_interpolation.surface_morph import (
     reconstruct_path,
@@ -66,11 +69,48 @@ def _model(vertices: np.ndarray, cache: int = 64):
     return build_surface_model(vertices, k=8, max_cached_sources=cache)
 
 
+def _synthetic_depth(frame_index: int, j: int) -> float:
+    """A signed depth that differs per frame and per point."""
+    return -(1.0 + 0.5 * (frame_index % 4) + 0.125 * j)
+
+
+def _measured_depths(frame: pd.DataFrame, vertices: np.ndarray) -> MeasuredDepths:
+    """One depth row per anchor contact point, in cell order (the parquet layout).
+
+    Unparsable cells are skipped: the function under test raises on them.
+    """
+    from scipy.spatial import cKDTree
+
+    tree = cKDTree(vertices)
+    f, v, d = [], [], []
+    for row in np.flatnonzero(frame["frame_index"].notna().to_numpy()):
+        try:
+            points = np.asarray(parse_contact_points(frame["contact_points"].iloc[row]),
+                                dtype=np.float64).reshape(-1, 3)
+        except ValueError:
+            continue
+        if not len(points):
+            continue
+        _, ids = tree.query(points)
+        fi = int(frame["frame_index"].iloc[row])
+        f += [fi] * len(points)
+        v += ids.tolist()
+        d += [_synthetic_depth(fi, j) for j in range(len(points))]
+    return MeasuredDepths(np.asarray(f, np.int64), np.asarray(v, np.int64),
+                          np.asarray(d, np.float64))
+
+
 def _run(frame: pd.DataFrame, vertices: np.ndarray, **overrides):
     rows, frames = anchor_rows_from_frame_index(frame["frame_index"], "synthetic-block")
-    params = {**PARAMS, **overrides}
+    params = {**PARAMS, "measured_depths": _measured_depths(frame, vertices),
+              "depth_output_column": "contact_depths_interpolated", **overrides}
     return interpolate_contact_column(frame, rows, frames, _model(vertices),
                                       **params)
+
+
+def _depths_of(result: pd.DataFrame, row: int) -> np.ndarray:
+    values, _ = parse_depth_cells([result["contact_depths_interpolated"].iloc[row]], [f"row {row}"])
+    return values
 
 
 # ------------------------------------------------------------ flat strip
@@ -500,9 +540,9 @@ def test_review_index_columns_and_reviewer_protection(tmp_path):
 
 
 def test_patch_colours_follow_a_moving_patch():
-    from postprocessing.contact_interpolation.review_video import PatchColours
+    from postprocessing.contact_interpolation.review_video import PATCH_COLORS, PatchColours
 
-    colours = PatchColours(eps=4.0, min_size=3)
+    colours = PatchColours(eps=4.0, min_size=3, palette=PATCH_COLORS)
 
     def finger(x):
         return np.array([[x, 0.0, 0.0], [x + 1, 0.0, 0.0], [x + 2, 0.0, 0.0]])
@@ -541,8 +581,8 @@ def test_review_tasks_end_to_end_on_a_synthetic_session(tmp_path):
     import pyarrow.parquet as pq
 
     from postprocessing.contact_interpolation.review_tasks import (
-        InterpolationParams, interpolate_block_contacts, read_review_columns,
-        render_block_video,
+        InterpolationParams, block_penetration_clim, interpolate_block_contacts,
+        read_review_columns, render_block_video,
     )
     from postprocessing.contact_interpolation.review_touches import touches_from_block
     from postprocessing.contact_interpolation.review_video import RenderParams
@@ -557,9 +597,17 @@ def test_review_tasks_end_to_end_on_a_synthetic_session(tmp_path):
     blocks.mkdir()
     stem = "S_semicontrolled_block-order-01_merged_data_pca-xyz"
     parquet = blocks / "S_semicontrolled_block-order-01_contact_depth_field_pca-xyz.parquet"
-    table = pa.table({"frame_index": pa.array([0], pa.int64())})
-    pq.write_table(
-        table.replace_schema_metadata({"reference_ply_vertex_count": str(len(vertices))}), parquet)
+    # One depth row per contact point of frames 7, 8 and 9 (the parquet layout).
+    depth_rows = [(7, _vid(2, 2), -1.5), (8, _vid(6, 2), -3.25),
+                  (9, _vid(10, 2), -0.5), (9, _vid(11, 2), -2.0)]
+    ids = np.array([r[1] for r in depth_rows], np.int32)
+    xyz = vertices[ids].astype(np.float32)
+    table = pd.DataFrame({
+        "frame_index": np.array([r[0] for r in depth_rows], np.int32),
+        "time_s": np.array([r[0] / 30.0 for r in depth_rows]),
+        "x": xyz[:, 0], "y": xyz[:, 1], "z": xyz[:, 2],
+        "signed_depth_mm": np.array([r[2] for r in depth_rows]), "vertex_id": ids})
+    _write_depth_parquet(parquet, table, DEPTH_META)
 
     # Anchors: no touch, touch 3 (three frames), no touch.
     cells = ["[]", _cell((2.0, 2.0, 0.0)), _cell((6.0, 2.0, 0.0)),
@@ -592,12 +640,18 @@ def test_review_tasks_end_to_end_on_a_synthetic_session(tmp_path):
     anchor_mask = original["frame_index"].notna()
     assert (written.loc[anchor_mask, "contact_points_interpolated"]
             == original.loc[anchor_mask, "contact_points"]).all()  # byte for byte
+    anchor_depths = written.loc[anchor_mask, "contact_depths_interpolated"].tolist()
+    assert anchor_depths == ["[]", "[-1.5]", "[-3.25]", "[-0.5 -2.0]", "[]"]
+    assert report["depth"]["per_vertex_aggregate"] == "min"
 
     columns = read_review_columns(csv, out_csv)
     touches = touches_from_block(original, np.flatnonzero(anchor_mask.to_numpy()),
                                  session="S", block="block-order-01")
     render = RenderParams(sample_every_n_rows=3, playback_fps=30, view_elev_deg=22.0,
-                          view_azim_deg=-58.0, cluster_eps=4.0, min_cluster_size=3)
+                          view_azim_deg=-58.0, cluster_eps=4.0, min_cluster_size=3,
+                          colour_by="depth")
+    clim = block_penetration_clim(parquet)
+    assert clim == (0.5, 3.25)  # (-max(signed), -min(signed)) over the block's parquet
     requested = []
 
     def rgb(frame_index):
@@ -606,8 +660,10 @@ def test_review_tasks_end_to_end_on_a_synthetic_session(tmp_path):
 
     video_path = out_dir / "videos" / "block-order-01_review.mp4"
     chapters_path = out_dir / "videos" / "block-order-01_chapters.csv"
-    video = render_block_video("S", "block-order-01", columns, touches, vertices, render,
-                               video_path, chapters_path, rgb)
+    colours = np.tile(np.array([[200, 170, 150]], np.uint8), (len(vertices), 1))
+    video = render_block_video("S", "block-order-01", columns, touches, vertices, colours, clim,
+                               render, video_path, chapters_path, rgb)
+    assert video.penetration_clim_mm == clim and video.colour_by == "depth"
 
     assert video.n_frames == 4 * 11 + 1  # first to last anchor: the whole block
     assert requested == sorted(requested) and set(requested) == {6, 7, 8, 9, 10}
@@ -975,3 +1031,232 @@ def test_depth_cli_block_without_its_merged_csv_raises(tmp_path):
         depth_module.main(_depth_session(tmp_path, csv_block="02"))
     with pytest.raises(ValueError, match="block-order-NN"):
         depth_module.block_tag(tmp_path / "S_merged_data.csv")
+
+
+# ============================================================ depth colouring
+# Phase 3c: depth carried through the contact morph (Decision G), drawn in inferno.
+
+def test_depth_blend_at_t0_and_t1_equals_the_endpoint_depths():
+    from postprocessing.contact_interpolation.interpolate_contact_points import blend_path_depths
+
+    source = np.array([-1.3, -0.1, -7.77])
+    target = np.array([-2.9, -4.4, -0.03])
+    blended = blend_path_depths(source, target, [0.0, 0.25, 1.0])
+    np.testing.assert_array_equal(blended[:, 0], source)
+    np.testing.assert_array_equal(blended[:, 2], target)
+    np.testing.assert_array_equal(blended[:, 1], 0.75 * source + 0.25 * target)
+
+
+def test_depth_single_path_blends_linearly_through_the_gap():
+    vertices = _strip()
+    frame = _block([_cell((0.0, 2.0, 0.0)), _cell((20.0, 2.0, 0.0))], [10, 11])
+    result, _ = _run(frame, vertices)
+    d0, d1 = _synthetic_depth(10, 0), _synthetic_depth(11, 0)
+    for step in range(1, ROWS_PER_GAP + 1):
+        t = step / (ROWS_PER_GAP + 1)
+        np.testing.assert_array_equal(_depths_of(result, step), [(1 - t) * d0 + t * d1])
+
+
+def test_interpolated_depths_stay_within_the_anchor_range():
+    vertices = _strip()
+    start = _cell(*[(x, y, 0.0) for x in (1.0, 2.0, 3.0) for y in (1.0, 2.0)])
+    end = _cell(*[(x, y, 0.0) for x in (14.0, 15.0, 16.0, 17.0) for y in (2.0, 3.0)])
+    frame = _block([start, end, start], [0, 1, 2])
+    result, counts = _run(frame, vertices)
+    assert counts.interpolated == 2
+    measured = _measured_depths(frame, vertices)
+    for k, (f0, f1) in enumerate([(0, 1), (1, 2)]):
+        both = measured.signed_depth_mm[np.isin(measured.frame_index, [f0, f1])]
+        for row in range(k * (ROWS_PER_GAP + 1) + 1, (k + 1) * (ROWS_PER_GAP + 1)):
+            depths = _depths_of(result, row)
+            points = parse_contact_points(result["contact_points_interpolated"].iloc[row])
+            assert len(depths) == len(points) > 0
+            assert both.min() <= depths.min() and depths.max() <= both.max()
+
+
+def test_depth_deepest_wins_on_collisions_and_is_order_independent():
+    """Two contacts converging on one vertex keep the deeper blend, whatever the order."""
+    vertices = _strip(length=20, width=0)  # a line, 1 mm apart
+    a, b, target = (0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (10.0, 0.0, 0.0)
+    d_a, d_b, d_t = -1.0, -3.0, -2.0
+
+    def run(order):
+        points = [(a, d_a), (b, d_b)][::order]
+        frame = _block([_cell(*[p for p, _ in points]), _cell(target)], [0, 1])
+        measured = MeasuredDepths(np.array([0, 0, 1]),
+                                  np.array([int(points[0][0][0]), int(points[1][0][0]), 10]),
+                                  np.array([points[0][1], points[1][1], d_t]))
+        result, _ = _run(frame, vertices, measured_depths=measured)
+        return result
+
+    forward, backward = run(1), run(-1)
+    inner = slice(1, 1 + ROWS_PER_GAP)
+    for column in ("contact_points_interpolated", "contact_depths_interpolated"):
+        assert forward[column].iloc[inner].tolist() == backward[column].iloc[inner].tolist()
+    last = ROWS_PER_GAP  # both paths have reached the target vertex
+    assert parse_contact_points(forward["contact_points_interpolated"].iloc[last]) == [target]
+    t = last / (ROWS_PER_GAP + 1)
+    np.testing.assert_array_equal(_depths_of(forward, last), [(1 - t) * min(d_a, d_b) + t * d_t])
+
+
+def test_anchor_depths_are_carried_verbatim():
+    vertices = _strip()
+    # Three points with a duplicate vertex: anchors keep every point's own depth.
+    first = _cell((1.0, 2.0, 0.0), (1.04, 2.0, 0.0), (2.0, 2.0, 0.0))
+    frame = _block([first, _cell((9.0, 2.0, 0.0))], [3, 4], lead=2)
+    depths = np.array([-0.1234567890123, -2.5, -1e-7, -4.0])
+    measured = MeasuredDepths(np.array([3, 3, 3, 4]),
+                              np.array([_vid(1, 2), _vid(1, 2), _vid(2, 2), _vid(9, 2)]), depths)
+    result, _ = _run(frame, vertices, measured_depths=measured)
+    anchors = np.flatnonzero(frame["frame_index"].notna().to_numpy())
+    np.testing.assert_array_equal(_depths_of(result, anchors[0]), depths[:3])  # bit for bit
+    np.testing.assert_array_equal(_depths_of(result, anchors[1]), depths[3:])
+    assert result["contact_depths_interpolated"].iloc[:anchors[0]].isna().all()
+
+
+def test_depth_count_mismatch_raises():
+    vertices = _strip()
+    frame = _block([_cell((1.0, 2.0, 0.0), (2.0, 2.0, 0.0)), _cell((9.0, 2.0, 0.0))], [3, 4])
+    measured = MeasuredDepths(np.array([3, 4]), np.array([_vid(1, 2), _vid(9, 2)]),
+                              np.array([-1.0, -2.0]))
+    with pytest.raises(ValueError, match="frame 3 has 2 contact point.*1 depth-field row"):
+        _run(frame, vertices, measured_depths=measured)
+
+
+def test_depth_vertex_id_misalignment_raises():
+    vertices = _strip()
+    frame = _block([_cell((1.0, 2.0, 0.0), (2.0, 2.0, 0.0)), _cell((9.0, 2.0, 0.0))], [3, 4])
+    swapped = MeasuredDepths(np.array([3, 3, 4]), np.array([_vid(2, 2), _vid(1, 2), _vid(9, 2)]),
+                             np.array([-1.0, -1.5, -2.0]))
+    with pytest.raises(ValueError, match="not in the same order"):
+        _run(frame, vertices, measured_depths=swapped)
+
+
+def test_depth_row_on_a_frame_without_anchor_raises():
+    vertices = _strip()
+    frame = _block([_cell((1.0, 2.0, 0.0)), _cell((9.0, 2.0, 0.0))], [3, 4])
+    measured = MeasuredDepths(np.array([3, 4, 5]), np.array([_vid(1, 2), _vid(9, 2), 0]),
+                              np.array([-1.0, -2.0, -1.0]))
+    with pytest.raises(ValueError, match="no anchor row"):
+        _run(frame, vertices, measured_depths=measured)
+
+
+def test_depth_cells_round_trip_and_reject_malformed_cells():
+    from postprocessing.contact_interpolation import serialize_depths
+
+    values = np.array([-0.1, -1.0000000000000002, -0.0, -6.510202])
+    flat, offsets = parse_depth_cells([serialize_depths(values), "[]"], ["a", "b"])
+    np.testing.assert_array_equal(flat, values)
+    assert offsets.tolist() == [0, 4, 4]
+    for bad in ("[-1.0 x]", "-1.0", np.nan, "[nan]"):
+        with pytest.raises(ValueError, match="row 7"):
+            parse_depth_cells([bad], ["row 7"])
+
+
+def test_load_forearm_colours_reads_rgb_and_raises_without_it(tmp_path):
+    plyfile = pytest.importorskip("plyfile")
+    vertices = _strip(length=2, width=1)
+    rgb = np.arange(len(vertices) * 3, dtype=np.uint8).reshape(-1, 3)
+    coloured = np.array([tuple(v) + tuple(c) for v, c in zip(vertices, rgb)],
+                        dtype=[("x", "f8"), ("y", "f8"), ("z", "f8"),
+                               ("red", "u1"), ("green", "u1"), ("blue", "u1")])
+    path = tmp_path / "coloured.ply"
+    plyfile.PlyData([plyfile.PlyElement.describe(coloured, "vertex")]).write(str(path))
+    np.testing.assert_array_equal(load_forearm_colours(path), rgb)
+
+    bare = np.array([tuple(v) for v in vertices], dtype=[("x", "f8"), ("y", "f8"), ("z", "f8")])
+    path = tmp_path / "bare.ply"
+    plyfile.PlyData([plyfile.PlyElement.describe(bare, "vertex")]).write(str(path))
+    with pytest.raises(ValueError, match="lack colour properties"):
+        load_forearm_colours(path)
+
+
+def _render_one_touch(tmp_path, colour_by):
+    """A two-anchor block rendered by render_block_review; returns (video, first frame)."""
+    cv2 = pytest.importorskip("cv2")
+    from postprocessing.contact_interpolation import serialize_depths
+    from postprocessing.contact_interpolation.review_video import RenderParams, render_block_review
+
+    vertices = _strip()
+    frame = _block([_cell((2.0, 2.0, 0.0), (3.0, 2.0, 0.0)), _cell((6.0, 2.0, 0.0))], [0, 1])
+    result, _ = _run(frame, vertices)
+    rows = np.flatnonzero(frame["frame_index"].notna().to_numpy())
+    params = RenderParams(sample_every_n_rows=3, playback_fps=30, view_elev_deg=22.0,
+                          view_azim_deg=-58.0, cluster_eps=4.0, min_cluster_size=3,
+                          colour_by=colour_by)
+    out = tmp_path / f"{colour_by}.mp4"
+    video = render_block_review(
+        out,
+        original_cells=frame["contact_points"].to_numpy(dtype=object),
+        interpolated_cells=result["contact_points_interpolated"].to_numpy(dtype=object),
+        depth_cells=result["contact_depths_interpolated"].to_numpy(dtype=object),
+        is_interpolated=result["contact_points_is_interpolated"].to_numpy(),
+        time_s=np.arange(len(frame)) / 1000.0,
+        anchor_rows=rows, anchor_frames=np.array([0, 1]),
+        anchor_labels=["touch 1", "touch 1"],
+        forearm_vertices=vertices,
+        forearm_colours_rgb=np.tile(np.array([[210, 180, 160]], np.uint8), (len(vertices), 1)),
+        penetration_clim_mm=(1.0, 2.0), block_line="S block", params=params, rgb_frame=None,
+    )
+    capture = cv2.VideoCapture(str(out))
+    try:
+        ok, image = capture.read()
+    finally:
+        capture.release()
+    assert ok
+    return video, image
+
+
+def test_both_colour_by_modes_render_a_frame(tmp_path):
+    from postprocessing.contact_interpolation.review_video import (
+        COLOUR_BAR_H, INFERNO_BGR, PATCH_COLORS, RING_COLORS, _draw_contacts, _make_view,
+        _project, penetration_colours,
+    )
+
+    depth_video, depth_image = _render_one_touch(tmp_path, "depth")
+    patch_video, patch_image = _render_one_touch(tmp_path, "patch")
+    assert depth_video.n_frames == patch_video.n_frames == 12
+    assert depth_image.shape[1] == patch_image.shape[1]
+    assert depth_image.shape[0] == patch_image.shape[0] + COLOUR_BAR_H  # the colour bar
+
+    # Fill colours, drawn without the lossy codec in between.
+    pts = np.array([[5.0, 2.0, 0.0]])
+    view = _make_view(_strip(), 22.0, -58.0)
+    fill = penetration_colours(np.array([-2.0]), (1.0, 2.0))  # deepest end of the range
+    assert fill == [tuple(int(c) for c in INFERNO_BGR[255])]
+    centre = tuple(int(c) for c in _project(pts, view)[0][0])  # as _draw_points rounds
+    for mode, palette in (("depth", RING_COLORS), ("patch", PATCH_COLORS)):
+        canvas = np.full((480, 480, 3), 255, np.uint8)
+        _draw_contacts(canvas, pts, view, [palette[0]], fill, mode)
+        expected = fill[0] if mode == "depth" else palette[0]
+        assert tuple(int(c) for c in canvas[centre[1], centre[0]]) == expected
+
+
+def test_render_params_reject_an_unknown_colour_by():
+    from postprocessing.contact_interpolation.review_video import RenderParams
+
+    with pytest.raises(ValueError, match="colour_by"):
+        RenderParams(sample_every_n_rows=3, playback_fps=30, view_elev_deg=0.0,
+                     view_azim_deg=0.0, cluster_eps=4.0, min_cluster_size=3, colour_by="jet")
+
+
+def test_colour_bar_spans_the_block_range_and_depths_outside_it_raise():
+    from postprocessing.contact_interpolation.review_tasks import penetration_clim
+    from postprocessing.contact_interpolation.review_video import (
+        COLOUR_BAR_W, INFERNO_BGR, colour_bar_strip, penetration_colours,
+    )
+
+    signed = np.array([-0.0, -6.5, -2.0, -3.25])
+    clim = penetration_clim(signed, "block")
+    assert clim == (0.0, 6.5)  # (-max(signed), -min(signed)), fixed for the block
+    strip = colour_bar_strip(1000, clim)
+    row = strip[20].astype(int)
+    first = np.flatnonzero((row == INFERNO_BGR[0]).all(axis=1))[0]
+    last = np.flatnonzero((row == INFERNO_BGR[255]).all(axis=1))[-1]
+    assert last - first == COLOUR_BAR_W - 1  # shallow end .. deep end of the range
+    assert penetration_colours(np.array([-0.0, -6.5]), clim) == [
+        tuple(int(c) for c in INFERNO_BGR[0]), tuple(int(c) for c in INFERNO_BGR[255])]
+    with pytest.raises(ValueError, match="outside the block's colour range"):
+        penetration_colours(np.array([-7.0]), clim)
+    with pytest.raises(ValueError, match="colour range is empty"):
+        penetration_clim(np.array([-1.0, -1.0]), "block")

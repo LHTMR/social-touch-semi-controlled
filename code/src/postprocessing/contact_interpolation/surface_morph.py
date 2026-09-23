@@ -234,6 +234,38 @@ def load_forearm_vertices(ply_path: Path) -> np.ndarray:
     return vertices
 
 
+FOREARM_COLOUR_CHANNELS = ("red", "green", "blue")
+
+
+def load_forearm_colours(ply_path: Path) -> np.ndarray:
+    """The forearm's per-vertex colour as an (N, 3) uint8 RGB array.
+
+    Read from the same PLY as :func:`load_forearm_vertices`, so row ``i`` is
+    the colour of vertex ``i`` (the vertex ``vertex_id == i`` names). Raises if
+    the file has no ``red``/``green``/``blue`` vertex properties or they are
+    not uint8: a forearm without colours is not drawn in made-up ones.
+    """
+    from plyfile import PlyData
+
+    ply = PlyData.read(str(ply_path))
+    if "vertex" not in ply:
+        raise ValueError(f"Forearm PLY has no 'vertex' element: {ply_path}")
+    vertex = ply["vertex"]
+    names = vertex.data.dtype.names
+    missing = [channel for channel in FOREARM_COLOUR_CHANNELS if channel not in names]
+    if missing:
+        raise ValueError(f"Forearm PLY vertices lack colour properties {missing} "
+                         f"(found {list(names)}): {ply_path}")
+    wrong = {c: str(vertex.data.dtype[c]) for c in FOREARM_COLOUR_CHANNELS
+             if vertex.data.dtype[c] != np.uint8}
+    if wrong:
+        raise ValueError(f"Forearm PLY colour properties must be uint8, got {wrong}: {ply_path}")
+    colours = np.column_stack([vertex[c] for c in FOREARM_COLOUR_CHANNELS]).astype(np.uint8)
+    if len(colours) == 0:
+        raise ValueError(f"Forearm PLY contains no points: {ply_path}")
+    return colours
+
+
 # ---------------------------------------------------------------- surface graph
 
 def build_surface_graph(vertices: np.ndarray, k: int = DEFAULT_K) -> csr_matrix:

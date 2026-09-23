@@ -9,6 +9,9 @@ the workflow's job (``code/scripts/contact_interpolation_review.py``).
   and the per-block ``interpolation_report.json``;
 * :func:`render_block_video` - one whole block -> one side-by-side mp4 and its
   chapters CSV (one row per touch).
+
+:func:`block_penetration_clim` reads the fixed per-block colour range of the
+depth colouring from the block's depth-field parquet.
 """
 from __future__ import annotations
 
@@ -23,7 +26,12 @@ from typing import Callable, Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from .interpolate_contact_points import interpolate_contact_column, read_parquet_metadata
+from .interpolate_contact_points import (
+    DEPTH_AGGREGATE,
+    interpolate_contact_column,
+    read_measured_depths,
+    read_parquet_metadata,
+)
 from .interpolation_rules import (
     GapReasonCounts,
     anchor_rows_from_frame_index,
@@ -41,6 +49,7 @@ FRAME_COL = "frame_index"  # non-null exactly on Kinect-frame (anchor) rows
 TIME_COL = "time_nerve"
 INTERPOLATED_COL = f"{CONTACT_COL}_interpolated"
 IS_INTERPOLATED_COL = f"{CONTACT_COL}_is_interpolated"
+DEPTH_COL = "contact_depths_interpolated"  # signed depth (mm) of each interpolated-column point
 SOURCE_COMMIT = "e4c2649"  # tip of Haonan's origin/dev-haonan-interpolate-contact-point
 
 
@@ -79,10 +88,12 @@ def interpolate_block_contacts(
 ) -> GapReasonCounts:
     """Interpolate one block's contacts; write the CSV and the JSON report.
 
-    The CSV holds ``time_nerve``, ``frame_index``, the interpolated column and
-    its flag, row for row with ``block_csv``. The report holds the gap counts
-    (including ``empty_share_single_vertex``), the parameters, the inputs and
-    Haonan's source commit.
+    The CSV holds ``time_nerve``, ``frame_index``, the interpolated column,
+    its flag and the depth of each of its points, row for row with
+    ``block_csv``. The depths come from ``depth_field_parquet`` (measured, on
+    anchor rows) and are carried through the morph (filled rows). The report
+    holds the gap counts (including ``empty_share_single_vertex``), the
+    parameters, the inputs and Haonan's source commit.
     """
     started = time.perf_counter()
     check_reference_vertex_count(len(surface.vertices), read_parquet_metadata(depth_field_parquet),
@@ -92,6 +103,7 @@ def interpolate_block_contacts(
         if required not in frame.columns:
             raise KeyError(f"'{required}' not found in {block_csv.name}")
     rows, frames = anchor_rows_from_frame_index(frame[FRAME_COL], block_csv.name)
+    measured = read_measured_depths(depth_field_parquet)
     result, counts = interpolate_contact_column(
         frame, rows, frames, surface,
         column=CONTACT_COL,
@@ -100,6 +112,8 @@ def interpolate_block_contacts(
         cluster_eps=float(params.cluster_eps_mm),
         min_cluster_size=int(params.min_cluster_size),
         max_surface_distance_mm=float(params.max_surface_distance_mm),
+        measured_depths=measured,
+        depth_output_column=DEPTH_COL,
         source=f"{session} {block}",
     )
     out_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -118,6 +132,9 @@ def interpolate_block_contacts(
         "n_anchor_rows": int(len(rows)),
         "gap_counts": counts.as_dict(),
         "params": asdict(params),
+        "depth": {"column": DEPTH_COL, "units": "mm", "sign": "negative_is_penetrating",
+                  "per_vertex_aggregate": DEPTH_AGGREGATE,
+                  "along_path": "linear blend of the two endpoint depths"},
         "output_csv": str(out_csv),
     }
     out_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -130,7 +147,7 @@ def read_review_columns(block_csv: Path, interpolated_csv: Path) -> pd.DataFrame
     """The columns the renderer needs, row-aligned, with an alignment check."""
     original = pd.read_csv(block_csv, usecols=[TIME_COL, FRAME_COL, CONTACT_COL], low_memory=False)
     filled = pd.read_csv(interpolated_csv, low_memory=False)
-    for required in (TIME_COL, FRAME_COL, INTERPOLATED_COL, IS_INTERPOLATED_COL):
+    for required in (TIME_COL, FRAME_COL, INTERPOLATED_COL, IS_INTERPOLATED_COL, DEPTH_COL):
         if required not in filled.columns:
             raise KeyError(f"'{required}' not found in {interpolated_csv.name}")
     if len(original) != len(filled):
@@ -148,8 +165,35 @@ def read_review_columns(block_csv: Path, interpolated_csv: Path) -> pd.DataFrame
         FRAME_COL: original[FRAME_COL].to_numpy(),
         CONTACT_COL: original[CONTACT_COL].to_numpy(dtype=object),
         INTERPOLATED_COL: filled[INTERPOLATED_COL].to_numpy(dtype=object),
+        DEPTH_COL: filled[DEPTH_COL].to_numpy(dtype=object),
         IS_INTERPOLATED_COL: filled[IS_INTERPOLATED_COL].to_numpy(dtype=bool),
     })
+
+
+def penetration_clim(signed_depth_mm: np.ndarray, source: str) -> tuple:
+    """The fixed colour range of the penetration depth over one block.
+
+    Penetration is ``-signed_depth_mm``; negation reverses order, so the range
+    is ``(-max(signed), -min(signed))``. Same rule as
+    ``merging/contact_depth_field_series.py`` (replicated: that module pulls in
+    the preprocessing tree). Fixed per block, never per frame, so a colour
+    means the same depth throughout the video.
+    """
+    signed = np.asarray(signed_depth_mm, dtype=np.float64)
+    if signed.size == 0:
+        raise ValueError(f"{source}: no depth values, so no colour range")
+    low, high = -float(np.max(signed)), -float(np.min(signed))
+    if not (np.isfinite(low) and np.isfinite(high)):
+        raise ValueError(f"{source}: non-finite signed_depth_mm; no colour range")
+    if not high > low:
+        raise ValueError(f"{source}: every depth equals {low} mm; the colour range is empty")
+    return low, high
+
+
+def block_penetration_clim(depth_field_parquet: Path) -> tuple:
+    """:func:`penetration_clim` over a block's depth-field parquet."""
+    measured = read_measured_depths(depth_field_parquet)
+    return penetration_clim(measured.signed_depth_mm, depth_field_parquet.name)
 
 
 NO_TOUCH_LABEL = "no touch"
@@ -161,6 +205,8 @@ def render_block_video(
     columns: pd.DataFrame,
     touches: Sequence[Touch],
     forearm_vertices: np.ndarray,
+    forearm_colours_rgb: np.ndarray,
+    penetration_clim_mm: tuple,
     params: RenderParams,
     out_video: Path,
     out_chapters: Path,
@@ -169,7 +215,8 @@ def render_block_video(
     """Render one whole block and write its chapters table (one row per touch).
 
     ``columns`` comes from :func:`read_review_columns`; ``touches`` from
-    ``review_touches.touches_from_block`` on the same block.
+    ``review_touches.touches_from_block`` on the same block;
+    ``penetration_clim_mm`` from :func:`block_penetration_clim`.
     """
     anchor_rows, anchor_frames = anchor_rows_from_frame_index(columns[FRAME_COL], block)
     out_video.parent.mkdir(parents=True, exist_ok=True)
@@ -177,12 +224,15 @@ def render_block_video(
         out_video,
         original_cells=columns[CONTACT_COL].to_numpy(dtype=object),
         interpolated_cells=columns[INTERPOLATED_COL].to_numpy(dtype=object),
+        depth_cells=columns[DEPTH_COL].to_numpy(dtype=object),
         is_interpolated=columns[IS_INTERPOLATED_COL].to_numpy(dtype=bool),
         time_s=columns[TIME_COL].to_numpy(np.float64),
         anchor_rows=anchor_rows,
         anchor_frames=anchor_frames,
         anchor_labels=anchor_labels(anchor_rows, touches, NO_TOUCH_LABEL),
         forearm_vertices=forearm_vertices,
+        forearm_colours_rgb=forearm_colours_rgb,
+        penetration_clim_mm=penetration_clim_mm,
         block_line=(f"{session}   {block}   {len(touches)} touches   "
                     f"{block_labels(touches, 'gesture')} / {block_labels(touches, 'contact_size')}"),
         params=params,
