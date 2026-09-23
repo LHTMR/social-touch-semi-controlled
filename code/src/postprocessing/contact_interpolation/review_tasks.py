@@ -36,8 +36,11 @@ from .interpolation_rules import (
     GapReasonCounts,
     anchor_rows_from_frame_index,
     check_reference_vertex_count,
+    clip_anchors_to_nerve_span,
 )
-from .review_touches import Touch, anchor_labels, block_labels, chapters_table
+from .review_touches import (
+    Touch, anchor_labels, block_labels, chapters_table, clip_touches_to_anchor_rows,
+)
 from .review_video import RenderParams, RenderedVideo, render_block_review
 from .surface_morph import SurfaceModel
 
@@ -106,6 +109,7 @@ def interpolate_block_contacts(
     measured = read_measured_depths(depth_field_parquet)
     result, counts = interpolate_contact_column(
         frame, rows, frames, surface,
+        times=frame[TIME_COL].to_numpy(np.float64),
         column=CONTACT_COL,
         precision=int(params.precision_decimals),
         contact_mode=params.contact_mode,
@@ -217,8 +221,25 @@ def render_block_video(
     ``columns`` comes from :func:`read_review_columns`; ``touches`` from
     ``review_touches.touches_from_block`` on the same block;
     ``penetration_clim_mm`` from :func:`block_penetration_clim`.
+
+    The video covers the nerve-recorded span only (Decision J): anchors
+    without a nerve time are left out by the rule the interpolation uses
+    (``interpolation_rules.clip_anchors_to_nerve_span``). A touch wholly
+    outside the span is omitted from the header and the chapters, a touch
+    partly outside it is truncated to its anchors inside; both are counted
+    in the log.
     """
-    anchor_rows, anchor_frames = anchor_rows_from_frame_index(columns[FRAME_COL], block)
+    all_rows, all_frames = anchor_rows_from_frame_index(columns[FRAME_COL], block)
+    span = clip_anchors_to_nerve_span(columns[TIME_COL].to_numpy(np.float64), all_rows,
+                                      all_frames, f"{session} {block}")
+    anchor_rows, anchor_frames = span.rows, span.frames
+    touches, n_omitted, n_truncated = clip_touches_to_anchor_rows(touches, anchor_rows)
+    if span.no_nerve_time_rows:
+        logger.warning(
+            "%s %s: review video limited to the nerve-recorded span, rows %d-%d: %d row(s) "
+            "and %d anchor(s) without a nerve time left out; %d touch(es) omitted, %d "
+            "truncated", session, block, span.span_start, span.span_stop - 1,
+            span.no_nerve_time_rows, span.no_nerve_time_anchors, n_omitted, n_truncated)
     out_video.parent.mkdir(parents=True, exist_ok=True)
     video = render_block_review(
         out_video,

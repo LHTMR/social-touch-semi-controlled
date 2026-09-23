@@ -35,7 +35,12 @@ is interpolated only when their frame indices differ by exactly 1 and both carry
 contacts; every other gap is left empty and counted by reason (``onset``,
 ``offset``, ``frame_skip``, ``no_contact``). Gaps whose morph used the
 single-vertex rule of ``surface_morph.nearest_share`` are still interpolated and
-also counted under ``empty_share_single_vertex``.
+also counted under ``empty_share_single_vertex``. Anchors without a nerve time
+(a head or tail of the block outside the nerve recording) are left out before
+the gap rule, with their depth-field rows, and counted as
+``no_nerve_time_rows`` / ``no_nerve_time_anchors`` (Decision J of the plan,
+``interpolation_rules.clip_anchors_to_nerve_span``); a row without a nerve time
+inside the span raises.
 
 Aggregation (duplicates and converging paths)
 ---------------------------------------------
@@ -143,6 +148,7 @@ from .interpolation_rules import (
     check_reference_vertex_count,
     check_vertex_ids_in_range,
     classify_gaps,
+    clip_anchors_to_nerve_span,
     aggregate_by_key,
     depths_at_vertices,
     require_depths_within,
@@ -275,7 +281,9 @@ def interpolate_depth_table(
             increasing (see ``anchor_rows_from_frame_index``).
         anchor_frames: The kinect frame index of each anchor row, strictly
             increasing (so no kinect frame spans two rows).
-        times: The merged CSV's dense time column, one value per CSV row.
+        times: The merged CSV's dense time column, one value per CSV row (NaN
+            outside the nerve recording: those anchors and their depth-field
+            rows are left out and counted).
         surface: The forearm the ``vertex_id`` index (``build_surface_model``).
         aggregate: ``'min'``, ``'max'`` or ``'mean'``; see the module docstring.
         contact_mode: ``'auto'``, ``'single'`` or ``'multi'``.
@@ -294,7 +302,8 @@ def interpolate_depth_table(
 
     Raises:
         KeyError: on a missing column.
-        ValueError: on invalid anchors, a contacting frame with no anchor row,
+        ValueError: on invalid anchors, a row without a nerve time inside the
+            nerve-recorded span, a contacting frame with no anchor row,
             a vertex id outside the forearm, a non-finite depth or time, an
             input point off its vertex, an unknown option, an empty morph, or
             an interpolated depth outside its anchors' range.
@@ -311,7 +320,9 @@ def interpolate_depth_table(
     times = np.asarray(times, dtype=np.float64)
     if times.ndim != 1:
         raise ValueError(f"{source}: times must be 1-D, got shape {times.shape}")
-    rows, frames = validate_anchors(len(times), anchor_rows, anchor_frames, source)
+    all_rows, all_frames = validate_anchors(len(times), anchor_rows, anchor_frames, source)
+    span = clip_anchors_to_nerve_span(times, all_rows, all_frames, source)
+    rows, frames = span.rows, span.frames
 
     # --- input contract
     in_frames = table[FRAME_COL].to_numpy(np.int64)
@@ -331,12 +342,21 @@ def interpolate_depth_table(
             f"{VERTEX_COL} names (max {offset.max():.2f} mm). The depth field and the "
             "forearm are probably not in the same coordinate space."
         )
-    orphan = np.setdiff1d(np.unique(in_frames), frames)
+    orphan = np.setdiff1d(np.unique(in_frames), all_frames)
     if orphan.size:
         raise ValueError(
             f"{source}: {orphan.size} contacting frame(s) have no anchor row in the merged "
             f"CSV (first: {orphan[:5].tolist()}); the depth field and the CSV disagree"
         )
+    # Outside the nerve-recorded span: the frame's depth rows are left out too.
+    outside = np.isin(in_frames, span.excluded_frames)
+    if span.no_nerve_time_rows:
+        logger.warning(
+            "%s: %d row(s) without a nerve time outside rows %d-%d, left out with their %d "
+            "anchor(s) and %d depth-field row(s)", source, span.no_nerve_time_rows,
+            span.span_start, span.span_stop - 1, span.no_nerve_time_anchors,
+            int(outside.sum()))
+    in_frames, in_ids, in_depths = in_frames[~outside], in_ids[~outside], in_depths[~outside]
 
     # --- one depth per (frame, vertex)
     red_frames, red_ids, red_depths = aggregate_duplicates(in_frames, in_ids, in_depths, aggregate)
@@ -412,7 +432,9 @@ def interpolate_depth_table(
             n_rows_filled += n_inner
 
     counts = GapReasonCounts(interpolated=len(to_fill), rows_interpolated=n_rows_filled,
-                             empty_share_single_vertex=n_empty_share_gaps, **reasons)
+                             empty_share_single_vertex=n_empty_share_gaps,
+                             no_nerve_time_rows=span.no_nerve_time_rows,
+                             no_nerve_time_anchors=span.no_nerve_time_anchors, **reasons)
     logger.info(
         "%s: %d anchors; %d gaps interpolated (%d rows; %d with an empty cluster share "
         "given the single nearest vertex); left empty: %s",

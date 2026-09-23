@@ -22,9 +22,9 @@ interpolation algorithm or rendering.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Iterable, List, Mapping, Sequence
+from typing import Iterable, List, Mapping, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -168,6 +168,33 @@ def anchor_labels(anchor_rows: np.ndarray, touches: Sequence[Touch], no_touch: s
                                  "is not an anchor row")
             labels[position[row]] = touch.label
     return labels
+
+
+def clip_touches_to_anchor_rows(
+    touches: Sequence[Touch], anchor_rows: np.ndarray,
+) -> Tuple[List[Touch], int, int]:
+    """Restrict each touch to its anchors among ``anchor_rows``.
+
+    Used for the nerve-recorded span (Decision J): ``anchor_rows`` are the
+    anchors the review shows. A touch with no anchor left is omitted, a touch
+    with some left is truncated to them.
+
+    Returns:
+        ``(kept, n_omitted, n_truncated)``.
+    """
+    allowed = np.asarray(anchor_rows, dtype=np.int64)
+    kept: List[Touch] = []
+    n_omitted = n_truncated = 0
+    for touch in touches:
+        rows = touch.anchor_rows[np.isin(touch.anchor_rows, allowed)]
+        if rows.size == 0:
+            n_omitted += 1
+            continue
+        if rows.size < touch.anchor_rows.size:
+            n_truncated += 1
+            touch = replace(touch, anchor_rows=rows)
+        kept.append(touch)
+    return kept, n_omitted, n_truncated
 
 
 def block_labels(touches: Sequence[Touch], attribute: str) -> str:

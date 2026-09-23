@@ -36,7 +36,10 @@ The rule is implemented once, in ``interpolation_rules.py``, and shared with
 ``interpolate_depth_field.py``.
 
 Rows before the first and after the last anchor are never filled (no
-extrapolation). Anchor rows are copied through verbatim, and the
+extrapolation). Rows without a nerve time (a head or tail of the block outside
+the nerve recording) are left out, their anchors included, before the gap rule
+runs; they are counted as ``no_nerve_time_rows`` and ``no_nerve_time_anchors``
+(Decision J; ``interpolation_rules.clip_anchors_to_nerve_span``). Anchor rows are copied through verbatim, and the
 ``<column>_is_interpolated`` flag marks the filled rows.
 
 Depth
@@ -91,6 +94,7 @@ from .interpolation_rules import (
     check_reference_vertex_count,
     check_vertex_ids_in_range,
     classify_gaps,
+    clip_anchors_to_nerve_span,
     depths_at_vertices,
     require_depths_within,
     require_on_surface,
@@ -353,6 +357,15 @@ def parse_depth_cells(cells: Sequence, labels: Sequence[str]) -> Tuple[np.ndarra
     return flat, offsets
 
 
+def drop_measured_frames(measured: MeasuredDepths, frames: np.ndarray) -> Tuple[MeasuredDepths, int]:
+    """``measured`` without the rows of ``frames``, and how many rows were dropped."""
+    frame_of = np.asarray(measured.frame_index)
+    drop = np.isin(frame_of, np.asarray(frames))
+    kept = MeasuredDepths(frame_of[~drop], np.asarray(measured.vertex_id)[~drop],
+                          np.asarray(measured.signed_depth_mm)[~drop])
+    return kept, int(drop.sum())
+
+
 # --------------------------------------------------------------------- driver
 
 def interpolate_contact_column(
@@ -361,6 +374,7 @@ def interpolate_contact_column(
     anchor_frames: np.ndarray,
     surface: SurfaceModel,
     *,
+    times: np.ndarray,
     column: str,
     precision: Optional[int],
     contact_mode: str,
@@ -385,6 +399,9 @@ def interpolate_contact_column(
         anchor_frames: The kinect frame index of each anchor row, strictly
             increasing.
         surface: The forearm the contacts lie on (:func:`build_surface_model`).
+        times: The block's nerve time, one value per row (NaN outside the
+            nerve recording). Anchors outside the nerve-recorded span are left
+            out (``interpolation_rules.clip_anchors_to_nerve_span``).
         column: The contact-points column.
         precision: Decimals of the filled coordinates (``None`` = full).
         contact_mode: ``'auto'``, ``'single'`` or ``'multi'``.
@@ -406,9 +423,13 @@ def interpolate_contact_column(
         point of ``<column>_interpolated``, in the same order, as
         ``[d1 d2 ...]``: the measured depths on anchor rows, the blended
         depths on filled rows, NaN elsewhere), plus the gap-reason counts.
+        Anchor rows outside the nerve-recorded span are treated like other
+        unfilled rows: NaN in both output columns, flag False. The row count
+        is that of ``frame``.
 
     Raises:
-        ValueError: on invalid anchors, an unparsable or non-string anchor cell,
+        ValueError: on invalid anchors, a row without a nerve time inside the
+            nerve-recorded span, an unparsable or non-string anchor cell,
             a contact value on a non-anchor row, an unknown ``contact_mode``, or
             a point off the surface, depth rows that do not match the anchor
             points one to one, or a blended depth outside its anchors' range.
@@ -418,11 +439,17 @@ def interpolate_contact_column(
         raise KeyError(f"{source}: '{column}' not found. Columns: {list(frame.columns)}")
     if contact_mode not in CONTACT_MODES:
         raise ValueError(f"{source}: contact_mode {contact_mode!r} not in {CONTACT_MODES}")
-    rows, frames = validate_anchors(len(frame), anchor_rows, anchor_frames, source)
+    all_rows, all_frames = validate_anchors(len(frame), anchor_rows, anchor_frames, source)
+    if len(np.asarray(times)) != len(frame):
+        raise ValueError(f"{source}: {len(np.asarray(times))} times for {len(frame)} rows")
+    span = clip_anchors_to_nerve_span(times, all_rows, all_frames, source)
+    rows, frames = span.rows, span.frames
+    measured_depths, n_depth_rows_dropped = drop_measured_frames(measured_depths,
+                                                                 span.excluded_frames)
 
     cells = frame[column].to_numpy(dtype=object)
     off_anchor = np.ones(len(cells), dtype=bool)
-    off_anchor[rows] = False
+    off_anchor[all_rows] = False
     stray = off_anchor & ~pd.isna(cells)
     if stray.any():
         row = int(np.flatnonzero(stray)[0])
@@ -444,6 +471,7 @@ def interpolate_contact_column(
     reasons, to_fill = classify_gaps(rows, frames, counts_per_anchor)
 
     output = cells.copy()  # anchor cells stay the very same string objects
+    output[span.excluded_rows] = np.nan  # outside the nerve-recorded span: not carried
     depth_output = np.full(len(cells), np.nan, dtype=object)
     for k, r in enumerate(rows.tolist()):  # measured depths, in the cell's point order
         depth_output[r] = serialize_depths(point_depths[offsets[k]:offsets[k + 1]])
@@ -493,7 +521,9 @@ def interpolate_contact_column(
             n_rows_filled += n_inner
 
     counts = GapReasonCounts(interpolated=len(to_fill), rows_interpolated=n_rows_filled,
-                             empty_share_single_vertex=n_empty_share_gaps, **reasons)
+                             empty_share_single_vertex=n_empty_share_gaps,
+                             no_nerve_time_rows=span.no_nerve_time_rows,
+                             no_nerve_time_anchors=span.no_nerve_time_anchors, **reasons)
     logger.info(
         "%s: %d anchors; %d gaps interpolated (%d rows; %d with an empty cluster share "
         "given the single nearest vertex); left empty: %s",
@@ -501,12 +531,24 @@ def interpolate_contact_column(
         counts.empty_share_single_vertex,
         ", ".join(f"{reason}={reasons[reason]}" for reason in GAP_REASONS),
     )
+    if span.no_nerve_time_rows:
+        logger.warning(
+            "%s: %d row(s) without a nerve time outside rows %d-%d, left out with their %d "
+            "anchor(s) (Kinect frames %s) and %d depth-field row(s)",
+            source, span.no_nerve_time_rows, span.span_start, span.span_stop - 1,
+            span.no_nerve_time_anchors, _frame_range(span.excluded_frames),
+            n_depth_rows_dropped,
+        )
     result = pd.DataFrame(
         {f"{column}_interpolated": output, f"{column}_is_interpolated": filled,
          depth_output_column: depth_output},
         index=frame.index,
     )
     return result, counts
+
+
+def _frame_range(frames: np.ndarray) -> str:
+    return f"{int(frames[0])}-{int(frames[-1])}" if len(frames) else "none"
 
 
 # ---------------------------------------------------------------------- I/O
@@ -599,6 +641,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rows, frames = anchor_rows_from_frame_index(frame[args.frame_col], csv_path.name)
         interpolated, _ = interpolate_contact_column(
             frame, rows, frames, surface,
+            times=frame[args.time_col].to_numpy(np.float64),
             column=args.column, precision=precision, contact_mode=args.contact_mode,
             cluster_eps=args.cluster_eps, min_cluster_size=args.min_cluster_size,
             max_surface_distance_mm=args.max_surface_distance_mm,

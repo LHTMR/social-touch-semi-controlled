@@ -29,6 +29,7 @@ from .interpolation_rules import (
     check_reference_vertex_count,
     check_vertex_ids_in_range,
     classify_gaps,
+    clip_anchors_to_nerve_span,
 )
 from .surface_morph import (
     GeodesicCache,
@@ -59,6 +60,7 @@ __all__ = [
     "check_reference_vertex_count",
     "check_vertex_ids_in_range",
     "classify_gaps",
+    "clip_anchors_to_nerve_span",
     "detect_contact_mode",
     "interpolate_between",
     "interpolate_contact_column",

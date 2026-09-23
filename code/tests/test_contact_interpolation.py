@@ -103,7 +103,8 @@ def _measured_depths(frame: pd.DataFrame, vertices: np.ndarray) -> MeasuredDepth
 def _run(frame: pd.DataFrame, vertices: np.ndarray, **overrides):
     rows, frames = anchor_rows_from_frame_index(frame["frame_index"], "synthetic-block")
     params = {**PARAMS, "measured_depths": _measured_depths(frame, vertices),
-              "depth_output_column": "contact_depths_interpolated", **overrides}
+              "depth_output_column": "contact_depths_interpolated",
+              "times": np.arange(len(frame), dtype=np.float64) / 1000.0, **overrides}
     return interpolate_contact_column(frame, rows, frames, _model(vertices),
                                       **params)
 
@@ -134,7 +135,8 @@ def test_flat_strip_morph_follows_the_geodesic():
     assert a[0] < xyz[0, 0] < xyz[-1, 0] <= b[0]
     assert counts == GapReasonCounts(interpolated=1, onset=0, offset=0, frame_skip=0,
                                      no_contact=0, rows_interpolated=ROWS_PER_GAP,
-                                     empty_share_single_vertex=0)
+                                     empty_share_single_vertex=0, no_nerve_time_rows=0,
+                                     no_nerve_time_anchors=0)
 
 
 def test_walk_lands_exactly_on_both_endpoints():
@@ -184,7 +186,8 @@ def test_the_four_gap_reasons_are_left_empty_and_counted():
 
     assert counts.as_dict() == {"interpolated": 2, "onset": 1, "offset": 1, "frame_skip": 1,
                                 "no_contact": 1, "rows_interpolated": 2 * ROWS_PER_GAP,
-                                "empty_share_single_vertex": 0}
+                                "empty_share_single_vertex": 0, "no_nerve_time_rows": 0,
+                                "no_nerve_time_anchors": 0}
     flags = result["contact_points_is_interpolated"].to_numpy()
     gap = lambda k: slice(k * (ROWS_PER_GAP + 1) + 1, (k + 1) * (ROWS_PER_GAP + 1))
     for k in (0, 3, 4, 5):  # onset, frame_skip, offset, no_contact
@@ -957,11 +960,16 @@ def test_depth_frame_spanning_two_csv_rows_raises():
 
 
 def test_depth_non_finite_time_on_an_output_row_raises():
+    # A NaN time between two timed rows is a hole in the nerve-recorded span
+    # (Decision J), an infinite time is never a valid nerve time.
     vertices = _strip()
     table, rows, frames, times = _depth_block([[(_vid(3, 2), -1.0)], [(_vid(4, 2), -2.0)]],
                                               [0, 1], vertices)
     times[rows[0] + 5] = np.nan
-    with pytest.raises(ValueError, match="time column is not finite"):
+    with pytest.raises(ValueError, match="inside the nerve-recorded span"):
+        _run_depth(table, rows, frames, times, vertices)
+    times[rows[0] + 5] = np.inf
+    with pytest.raises(ValueError, match="nerve time is inf"):
         _run_depth(table, rows, frames, times, vertices)
 
 
@@ -985,7 +993,8 @@ def test_depth_the_four_gap_reasons_are_left_empty_and_counted():
 
     assert counts.as_dict() == {"interpolated": 2, "onset": 1, "offset": 1, "frame_skip": 1,
                                 "no_contact": 1, "rows_interpolated": 2 * ROWS_PER_GAP,
-                                "empty_share_single_vertex": 0}
+                                "empty_share_single_vertex": 0, "no_nerve_time_rows": 0,
+                                "no_nerve_time_anchors": 0}
     assert mode == "single"
     filled = set(result.loc[~result["is_measured"], "row"].tolist())
     expected = set(range(rows[1] + 1, rows[2])) | set(range(rows[2] + 1, rows[3]))
@@ -1353,3 +1362,160 @@ def test_colour_bar_spans_the_block_range_and_depths_outside_it_raise():
         penetration_colours(np.array([-7.0]), clim)
     with pytest.raises(ValueError, match="colour range is empty"):
         penetration_clim(np.array([-1.0, -1.0]), "block")
+
+
+# ================================================= nerve-recorded span
+# Decision J: rows without a nerve time (a head or tail of the block) are left
+# out with their anchors, counted; a hole inside the span raises.
+
+def _times_without_nerve(n_rows: int, head: int = 0, tail: int = 0) -> np.ndarray:
+    """1 kHz times, NaN on the first ``head`` and the last ``tail`` rows."""
+    times = np.arange(n_rows, dtype=np.float64) / 1000.0
+    times[:head] = np.nan
+    times[n_rows - tail:] = np.nan
+    return times
+
+
+def _anchor_row(k: int, lead: int = 0) -> int:
+    return lead + k * (ROWS_PER_GAP + 1)
+
+
+def test_nan_tail_excludes_its_anchors_and_forms_no_gap_into_it():
+    vertices = _strip()
+    p, q = _cell((5.0, 2.0, 0.0)), _cell((6.0, 2.0, 0.0))
+    frame = _block([p, q, p, q], [0, 1, 2, 3], tail=4)
+    tail = len(frame) - (_anchor_row(3) - 9)  # anchor 3 and the 9 rows before it
+    times = _times_without_nerve(len(frame), tail=tail)
+
+    result, counts = _run(frame, vertices, times=times)
+
+    assert len(result) == len(frame) and result.index.equals(frame.index)
+    assert counts.as_dict() == {"interpolated": 2, "onset": 0, "offset": 0, "frame_skip": 0,
+                                "no_contact": 0, "rows_interpolated": 2 * ROWS_PER_GAP,
+                                "empty_share_single_vertex": 0, "no_nerve_time_rows": tail,
+                                "no_nerve_time_anchors": 1}
+    flags = result["contact_points_is_interpolated"].to_numpy()
+    assert not flags[_anchor_row(2):].any()  # no gap into the tail
+    excluded = _anchor_row(3)
+    assert pd.isna(result["contact_points_interpolated"].iloc[excluded])
+    assert pd.isna(result["contact_depths_interpolated"].iloc[excluded])
+    assert result["contact_points_interpolated"].iloc[_anchor_row(2)] == p  # kept anchor
+
+
+def test_nan_head_excludes_its_anchors_and_forms_no_gap_into_it():
+    vertices = _strip()
+    p, q = _cell((5.0, 2.0, 0.0)), _cell((6.0, 2.0, 0.0))
+    frame = _block([p, q, p, q], [0, 1, 2, 3], lead=3)
+    head = _anchor_row(0, lead=3) + 5  # the lead rows, anchor 0 and 4 rows after it
+    times = _times_without_nerve(len(frame), head=head)
+
+    result, counts = _run(frame, vertices, times=times)
+
+    assert len(result) == len(frame)
+    assert (counts.interpolated, counts.rows_interpolated) == (2, 2 * ROWS_PER_GAP)
+    assert (counts.no_nerve_time_rows, counts.no_nerve_time_anchors) == (head, 1)
+    flags = result["contact_points_is_interpolated"].to_numpy()
+    assert not flags[:_anchor_row(1, lead=3) + 1].any()  # no gap out of the head
+    assert flags[_anchor_row(1, lead=3) + 1:_anchor_row(3, lead=3)].sum() == 2 * ROWS_PER_GAP
+    assert pd.isna(result["contact_points_interpolated"].iloc[_anchor_row(0, lead=3)])
+
+
+def test_nan_hole_inside_the_nerve_span_raises():
+    from postprocessing.contact_interpolation import clip_anchors_to_nerve_span
+
+    vertices = _strip()
+    p, q = _cell((5.0, 2.0, 0.0)), _cell((6.0, 2.0, 0.0))
+    frame = _block([p, q, p], [0, 1, 2])
+    times = _times_without_nerve(len(frame))
+    times[40:45] = np.nan
+    with pytest.raises(ValueError, match="inside the nerve-recorded span"):
+        _run(frame, vertices, times=times)
+    rows, frames = anchor_rows_from_frame_index(frame["frame_index"], "b")
+    with pytest.raises(ValueError, match="none of the"):
+        clip_anchors_to_nerve_span(np.full(len(frame), np.nan), rows, frames, "b")
+
+
+def test_depth_field_nan_tail_excludes_its_anchors_and_depth_rows():
+    vertices = _strip()
+    p, q = [(_vid(5, 2), -1.0)], [(_vid(6, 2), -2.0)]
+    table, rows, frames, times = _depth_block([p, q, p, q], [0, 1, 2, 3], vertices, tail=4)
+    tail = len(times) - int(rows[3])
+    times[int(rows[3]):] = np.nan
+
+    result, counts, _ = _run_depth(table, rows, frames, times, vertices)
+
+    assert (counts.interpolated, counts.no_nerve_time_rows, counts.no_nerve_time_anchors) == (
+        2, tail, 1)
+    assert np.isfinite(result["time_nerve"]).all()
+    assert result["row"].max() == rows[2]  # nothing from, or towards, the tail
+    times[5] = np.nan  # a hole inside the span
+    with pytest.raises(ValueError, match="inside the nerve-recorded span"):
+        _run_depth(table, rows, frames, times, vertices)
+
+
+def test_clip_touches_omits_and_truncates():
+    from postprocessing.contact_interpolation.review_touches import clip_touches_to_anchor_rows
+
+    specs = [(1.0, "tap", "whole hand", 9.0, "light", 1, 2),
+             (2.0, "tap", "whole hand", 9.0, "light", 2, 3),
+             (3.0, "tap", "whole hand", 9.0, "light", 3, 2)]
+    _, rows = _labelled_block(specs)
+    kept, n_omitted, n_truncated = clip_touches_to_anchor_rows(_touches(specs), rows[:3])
+    assert [t.single_touch_id for t in kept] == [1, 2]
+    assert (n_omitted, n_truncated) == (1, 1)
+    np.testing.assert_array_equal(kept[1].anchor_rows, rows[2:3])
+
+
+def test_review_render_covers_the_nerve_span_only(tmp_path):
+    pytest.importorskip("cv2")
+    from postprocessing.contact_interpolation.review_tasks import (
+        CONTACT_COL, DEPTH_COL, FRAME_COL, INTERPOLATED_COL, IS_INTERPOLATED_COL, TIME_COL,
+        render_block_video,
+    )
+    from postprocessing.contact_interpolation.review_touches import (
+        format_video_time, touches_from_block,
+    )
+    from postprocessing.contact_interpolation.review_video import (
+        RenderParams, aligned_sample_rows,
+    )
+
+    vertices = _strip()
+    cells = [_cell((float(x), 2.0, 0.0)) for x in (2, 3, 4, 5, 6, 7)]
+    frame = _block(cells, [0, 1, 2, 3, 4, 5], tail=3)
+    anchors = np.array([_anchor_row(k) for k in range(6)])
+    times = _times_without_nerve(len(frame), tail=len(frame) - (anchors[3] + 1))
+    result, counts = _run(frame, vertices, times=times)
+    assert counts.no_nerve_time_anchors == 2
+
+    # Touch 1: anchors 0-1; touch 2: anchors 2-4 (4 lies in the tail); touch 3: anchor 5.
+    touch_of = {0: 1.0, 1: 1.0, 2: 2.0, 3: 2.0, 4: 2.0, 5: 3.0}
+    frame["single_touch_id"] = np.nan
+    for k, tid in touch_of.items():
+        frame.loc[anchors[k], "single_touch_id"] = tid
+    is_anchor = frame["frame_index"].notna()
+    for column, value in (("type_metadata", "tap"), ("contact_area_metadata", "one finger tip"),
+                          ("speed_metadata", 9.0), ("force_metadata", "light"),
+                          ("trial_id", 1.0)):
+        frame[column] = np.where(is_anchor, value, None)
+    touches = touches_from_block(frame, anchors, session="S", block="block-order-01")
+    columns = pd.DataFrame({
+        TIME_COL: times, FRAME_COL: frame["frame_index"].to_numpy(),
+        CONTACT_COL: frame["contact_points"].to_numpy(dtype=object),
+        INTERPOLATED_COL: result["contact_points_interpolated"].to_numpy(dtype=object),
+        DEPTH_COL: result["contact_depths_interpolated"].to_numpy(dtype=object),
+        IS_INTERPOLATED_COL: result["contact_points_is_interpolated"].to_numpy(dtype=bool),
+    })
+    render = RenderParams(sample_every_n_rows=3, playback_fps=30, view_elev_deg=22.0,
+                          view_azim_deg=-58.0, cluster_eps=4.0, min_cluster_size=3,
+                          colour_by="depth")
+    chapters_path = tmp_path / "chapters.csv"
+    colours = np.tile(np.array([[200, 170, 150]], np.uint8), (len(vertices), 1))
+    video = render_block_video("S", "block-order-01", columns, touches, vertices, colours,
+                               (0.5, 3.0), render, tmp_path / "v.mp4", chapters_path, None)
+
+    expected_rows = aligned_sample_rows(anchors[:4], 3)
+    np.testing.assert_array_equal(video.sampled_rows, expected_rows)  # first to last timed anchor
+    chapters = pd.read_csv(chapters_path)
+    assert chapters["single_touch_id"].tolist() == [1, 2]  # touch 3 lies in the tail
+    assert chapters.loc[1, "n_anchors"] == 2  # touch 2 truncated to anchors 2-3
+    assert chapters.loc[1, "video_end"] == format_video_time(len(expected_rows) / 30.0)

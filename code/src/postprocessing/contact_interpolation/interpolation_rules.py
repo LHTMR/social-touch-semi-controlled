@@ -31,6 +31,19 @@ contact. Every other gap is left as it is and counted by reason:
 * ``offset``     - adjacent frames, the later one has no contact;
 * ``no_contact`` - adjacent frames, neither has a contact.
 
+Nerve-recorded span (Decision J of the plan)
+--------------------------------------------
+The Kinect recording can outlast the nerve recording (or start before it): the
+rows outside the nerve recording carry no nerve time (NaN). The *nerve-recorded
+span* is the rows from the first to the last row that has a nerve time. Rows
+without one are allowed only as a contiguous head and/or tail of the block; a
+row without a nerve time between two rows that have one raises. Anchors outside
+the span are excluded from the anchor set before the gap rule runs, so no gap is
+formed across or into the head or tail. The rows and anchors left out are
+counted (``no_nerve_time_rows``, ``no_nerve_time_anchors``). One rule
+(:func:`clip_anchors_to_nerve_span`), used by both gap-filling tools and by the
+review render.
+
 This module knows arrays, counts and a metadata mapping. It must not know
 column names, file paths, sessions or the DAG.
 """
@@ -63,6 +76,11 @@ class GapReasonCounts:
     ``empty_share_single_vertex`` is a subset of ``interpolated``: the gaps
     whose morph gave at least one cluster the single-vertex rule of
     ``surface_morph.nearest_share``.
+
+    ``no_nerve_time_rows`` and ``no_nerve_time_anchors`` are not gaps: they
+    count the rows, and among them the anchors (Kinect frames), outside the
+    nerve-recorded span, which are neither interpolated nor anchors of a gap
+    (:func:`clip_anchors_to_nerve_span`).
     """
 
     interpolated: int
@@ -72,6 +90,8 @@ class GapReasonCounts:
     no_contact: int
     rows_interpolated: int
     empty_share_single_vertex: int
+    no_nerve_time_rows: int
+    no_nerve_time_anchors: int
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -143,6 +163,87 @@ def validate_anchors(
             f"(frame {int(frames[k])} -> {int(frames[k + 1])})"
         )
     return rows.astype(np.int64), frames.astype(np.int64)
+
+
+@dataclass(frozen=True)
+class NerveSpanAnchors:
+    """The anchors of one block inside its nerve-recorded span, and what was left out.
+
+    ``span_start`` / ``span_stop`` delimit the span as a half-open row range.
+    ``rows`` / ``frames`` are the anchors inside it; ``excluded_rows`` /
+    ``excluded_frames`` those outside it (in the head or tail).
+    """
+
+    rows: np.ndarray
+    frames: np.ndarray
+    excluded_rows: np.ndarray
+    excluded_frames: np.ndarray
+    span_start: int
+    span_stop: int
+    no_nerve_time_rows: int
+
+    @property
+    def no_nerve_time_anchors(self) -> int:
+        return int(len(self.excluded_rows))
+
+
+def nerve_recorded_span(times: Sequence[float], source: str) -> Tuple[int, int]:
+    """``(start, stop)``: the half-open row range from the first to the last timed row.
+
+    A row without a nerve time is NaN. Such rows may form a head and/or a tail
+    of the block only.
+
+    Raises:
+        ValueError: if ``times`` is not 1-D, holds an infinite value, has no
+            timed row, or has a row without a nerve time inside the span.
+    """
+    values = np.asarray(times, dtype=np.float64)
+    if values.ndim != 1:
+        raise ValueError(f"{source}: times must be 1-D, got shape {values.shape}")
+    if np.isinf(values).any():
+        row = int(np.flatnonzero(np.isinf(values))[0])
+        raise ValueError(f"{source}: row {row}: nerve time is {values[row]}")
+    timed = np.flatnonzero(~np.isnan(values))
+    if timed.size == 0:
+        raise ValueError(f"{source}: none of the {values.size} row(s) has a nerve time")
+    start, stop = int(timed[0]), int(timed[-1]) + 1
+    hole = np.isnan(values[start:stop])
+    if hole.any():
+        first = start + int(np.flatnonzero(hole)[0])
+        raise ValueError(
+            f"{source}: {int(hole.sum())} row(s) without a nerve time inside the "
+            f"nerve-recorded span (rows {start}-{stop - 1}; first at row {first}). Rows "
+            "without a nerve time are expected only as a head or tail of the block."
+        )
+    return start, stop
+
+
+def clip_anchors_to_nerve_span(
+    times: Sequence[float], anchor_rows: np.ndarray, anchor_frames: np.ndarray, source: str,
+) -> NerveSpanAnchors:
+    """Keep only the anchors inside the nerve-recorded span (Decision J).
+
+    Args:
+        times: The block's nerve time, one value per row (NaN = no nerve time).
+        anchor_rows, anchor_frames: Validated anchors (:func:`validate_anchors`).
+        source: Names the block in error messages.
+
+    Raises:
+        ValueError: as :func:`nerve_recorded_span`, or if an anchor row lies
+            outside ``times``.
+    """
+    rows = np.asarray(anchor_rows, dtype=np.int64)
+    frames = np.asarray(anchor_frames, dtype=np.int64)
+    n_rows = len(np.asarray(times))
+    if rows.size and (rows[0] < 0 or rows[-1] >= n_rows):
+        raise ValueError(f"{source}: anchor rows outside the {n_rows} timed row(s)")
+    start, stop = nerve_recorded_span(times, source)
+    inside = (rows >= start) & (rows < stop)
+    return NerveSpanAnchors(
+        rows=rows[inside], frames=frames[inside],
+        excluded_rows=rows[~inside], excluded_frames=frames[~inside],
+        span_start=start, span_stop=stop, no_nerve_time_rows=n_rows - (stop - start),
+    )
 
 
 def classify_gaps(
