@@ -244,17 +244,24 @@ code/tests/test_contact_interpolation.py
 **Dependencies:** None.
 
 ### Phase 2: Fail-fast adaptation (Basil commits)
+**Started:** 2026-09-23
+**Completed:** 2026-09-23
 **Goal:** The module imports as a package, raises on invalid input, marks the interpolated rows and never extrapolates.
 
-- [ ] 2.1 Add `__init__.py`, switch to package-relative imports, and rename `interpolate_video.py` → `review_video.py` with `git mv`, so the history follows the file.
-- [ ] 2.2 Split the pure functions from the CLI/I/O. Haonan's CLIs are kept as thin wrappers with no default data paths (paths are required arguments).
-- [ ] 2.3 Replace the silent fallbacks listed in Approach B with `ValueError` or `RuntimeError`, with context (block, row, frame). Document the one fallback that is deliberately kept at its call-site.
-- [ ] 2.4 Implement the frame-index anchor rule and the gap-reason counts. Confirm the name of the Kinect frame-index column against `kinect_anchor_rows()`.
-- [ ] 2.5 Pass anchor rows through verbatim and add the `contact_points_is_interpolated` column.
-- [ ] 2.6 Add a ≤ 15 mm on-surface post-condition, and check the PLY against the parquet vertex count.
-- [ ] 2.7 Mark `interpolate_depth_field.py` as not hardened in its docstring. Write the idea note `docs/development/plans/ideas/harden-depth-field-interpolation.md`.
+- [x] 2.1 Add `__init__.py`, switch to package-relative imports, and rename `interpolate_video.py` → `review_video.py` with `git mv`, so the history follows the file.
+- [x] 2.2 Split the pure functions from the CLI/I/O. Haonan's CLIs are kept as thin wrappers with no default data paths (paths are required arguments).
+- [x] 2.3 Replace the silent fallbacks listed in Approach B with `ValueError` or `RuntimeError`, with context (block, row, frame). Document the one fallback that is deliberately kept at its call-site.
+- [x] 2.4 Implement the frame-index anchor rule and the gap-reason counts. Confirm the name of the Kinect frame-index column against `kinect_anchor_rows()`.
+- [x] 2.5 Pass anchor rows through verbatim and add the `contact_points_is_interpolated` column.
+- [x] 2.6 Add a ≤ 15 mm on-surface post-condition, and check the PLY against the parquet vertex count.
+- [x] 2.7 Mark `interpolate_depth_field.py` as not hardened in its docstring. Write the idea note `docs/development/plans/ideas/harden-depth-field-interpolation.md`.
 
 **Files Modified:** `code/src/postprocessing/contact_interpolation/*`; `docs/development/plans/ideas/harden-depth-field-interpolation.md`.
+
+**Phase 2 findings (for Basil before Phase 3):**
+- `kinect_anchor_rows()` tests `time_kinect`, not `frame_index`. On ST13-01 block 01 the two non-null masks are identical (3186 anchors). The CLI takes anchors from `frame_index`, as *Definitions* says; the pure function receives them from its caller.
+- The `nearest_share` raise (`:365-366`) fires on real whole-hand data. ST13-01 in multi mode: block 02 raises on 498 of 1743 interpolable gaps, block 04 on 121 of 990, block 03 on 1 of 2765. Block 01 (single mode) completes: 882 gaps, 28 515 rows filled, anchors byte-identical. As implemented, Phase 3 cannot run on whole-hand blocks until this is decided.
+- The ST16-05 `forearm_rf_centered` PLY has 17 929 vertices, not ~1.8k. All-pairs geodesics would need about 2.6 GB (distances) + 1.3 GB (predecessors). See the `max_vertices` risk.
 
 **Dependencies:** Phase 1.
 

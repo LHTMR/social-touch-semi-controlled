@@ -42,12 +42,21 @@ and then held fixed:
   When two clusters merge into one (or one splits in two) the shared cluster is
   divided between its claimants along a geodesic nearest-cluster boundary, so a
   merge closes the gap from both sides instead of teleporting points across it.
+
+Failure policy
+--------------
+Invalid input raises instead of degrading: a malformed or non-string
+``contact_points`` cell, an unreachable geodesic, a non-finite matching cost,
+an empty nearest-cluster share and a mode detection with no contacts all raise
+``ValueError`` / ``RuntimeError``. The one degenerate case kept by design is in
+``cluster_points`` (all clusters below the minimum size -> one patch).
 """
 from __future__ import annotations
 
 import logging
 import re
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -77,24 +86,101 @@ Point = Tuple[float, float, float]
 # --------------------------------------------------------------------- format
 # Matches the pipeline's own serialisation: "[[x y z] [x y z] ...]" / "[]".
 
-def parse_contact_points(cell) -> List[Point]:
-    """Parse one ``contact_points`` cell into a list of (x, y, z) tuples."""
-    if not isinstance(cell, str):
-        return []
-    stripped = cell.strip()
-    if not stripped or stripped == "[]":
-        return []
+# Whole-cell shape: an outer bracket holding zero or more bracketed triplets.
+# Checked before the triplets are read, so text outside a triplet cannot be
+# silently ignored by the per-triplet regex below.
+_CELL_SHAPE = re.compile(r"\[\s*(?:\[[^\[\]]*\]\s*)*\]")
 
-    points: List[Point] = []
+
+def _contact_triplet_fields(cell) -> List[str]:
+    """The coordinate fields of one cell, 3 per point, as strings.
+
+    Raises ``ValueError`` on anything that is not a well-formed cell: a
+    non-string (NaN included), a cell of the wrong shape, or a triplet that
+    does not hold exactly three fields.
+    """
+    if not isinstance(cell, str):
+        raise ValueError(
+            f"contact_points cell is {type(cell).__name__} ({cell!r}), expected a "
+            "string such as '[[x y z] ...]' or '[]'"
+        )
+    stripped = cell.strip()
+    if not _CELL_SHAPE.fullmatch(stripped):
+        raise ValueError(f"contact_points cell is not of the form '[[x y z] ...]': {cell!r}")
+    if not stripped[1:-1].strip():
+        return []  # '[]' (or '[ ]'): a frame measured with no contact
+
+    fields: List[str] = []
     for match in re.findall(r"\[([^\]]+)\]", stripped):
         # lstrip("[") drops the outer bracket captured with the first triplet.
         parts = match.strip().lstrip("[").replace(",", " ").split()
-        if len(parts) == 3:
+        if len(parts) != 3:
+            raise ValueError(
+                f"contact_points triplet {match!r} holds {len(parts)} field(s), "
+                f"expected 3, in cell {cell!r}"
+            )
+        fields.extend(parts)
+    return fields
+
+
+def _fields_to_coords(fields: List[str], context: str) -> np.ndarray:
+    """Convert a flat list of coordinate strings to a finite (M, 3) array."""
+    try:
+        coords = np.array(fields, dtype=np.float64).reshape(-1, 3)
+    except ValueError as exc:
+        raise ValueError(f"{context}: non-numeric contact coordinate ({exc})") from exc
+    if not np.isfinite(coords).all():
+        raise ValueError(f"{context}: non-finite contact coordinate")
+    return coords
+
+
+def parse_contact_points(cell) -> List[Point]:
+    """Parse one ``contact_points`` cell into a list of (x, y, z) tuples.
+
+    ``'[]'`` is an empty list. Anything that is not a well-formed cell raises
+    ``ValueError`` (see :func:`_contact_triplet_fields`).
+    """
+    coords = _fields_to_coords(_contact_triplet_fields(cell), f"cell {cell!r}")
+    return [(float(x), float(y), float(z)) for x, y, z in coords]
+
+
+def parse_contact_point_cells(
+    cells: Sequence[str],
+    labels: Optional[Sequence[str]] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Bulk-parse many cells into one (M, 3) array plus per-cell offsets.
+
+    Points of ``cells[i]`` are ``coords[offsets[i]:offsets[i + 1]]``. The fields
+    are gathered into one flat list and converted in a single
+    ``reshape(-1, 3)``, so no array is allocated per cell (see the knowledge-base
+    note ``bug-rf-explorer-contact-parsing-scale.md``). Raises ``ValueError``
+    naming the first bad cell by ``labels[i]`` (or ``cell #i`` if not given).
+    """
+    if labels is not None and len(labels) != len(cells):
+        raise ValueError(f"{len(labels)} label(s) for {len(cells)} cell(s)")
+
+    def name(position: int) -> str:
+        return labels[position] if labels is not None else f"cell #{position}"
+
+    fields: List[str] = []
+    offsets = np.zeros(len(cells) + 1, dtype=np.int64)
+    for position, cell in enumerate(cells):
+        try:
+            fields.extend(_contact_triplet_fields(cell))
+        except ValueError as exc:
+            raise ValueError(f"{name(position)}: {exc}") from exc
+        offsets[position + 1] = len(fields) // 3
+    try:
+        coords = _fields_to_coords(fields, "bulk parse")
+    except ValueError:
+        # Diagnostic pass only: re-parse cell by cell to name the offending one.
+        for position, cell in enumerate(cells):
             try:
-                points.append((float(parts[0]), float(parts[1]), float(parts[2])))
-            except ValueError:
-                continue
-    return points
+                parse_contact_points(cell)
+            except ValueError as exc:
+                raise ValueError(f"{name(position)}: {exc}") from exc
+        raise
+    return coords, offsets
 
 
 def serialize_contact_points(points: Sequence[Point], precision: Optional[int] = None) -> str:
@@ -116,11 +202,22 @@ def serialize_contact_points(points: Sequence[Point], precision: Optional[int] =
 
 
 def load_forearm_vertices(ply_path: Path) -> np.ndarray:
-    """Load the forearm point cloud S as an (N, 3) array."""
-    import open3d as o3d
+    """Load the forearm point cloud S as an (N, 3) array.
 
-    pcd = o3d.io.read_point_cloud(str(ply_path))
-    vertices = np.asarray(pcd.points, dtype=np.float64)
+    Read with ``plyfile`` (already a pinned requirement) rather than open3d, so
+    this module needs no geometry engine. The vertex order is the file's, which
+    is the order ``vertex_id`` indexes.
+    """
+    from plyfile import PlyData
+
+    ply = PlyData.read(str(ply_path))
+    if "vertex" not in ply:
+        raise ValueError(f"Forearm PLY has no 'vertex' element: {ply_path}")
+    vertex = ply["vertex"]
+    missing = [axis for axis in ("x", "y", "z") if axis not in vertex.data.dtype.names]
+    if missing:
+        raise ValueError(f"Forearm PLY vertices lack {missing}: {ply_path}")
+    vertices = np.column_stack([vertex["x"], vertex["y"], vertex["z"]]).astype(np.float64)
     if vertices.size == 0:
         raise ValueError(f"Forearm PLY contains no points: {ply_path}")
     logger.info("Loaded forearm cloud: %d points from %s", len(vertices), ply_path.name)
@@ -156,6 +253,25 @@ def precompute_geodesics(graph: csr_matrix) -> Tuple[np.ndarray, np.ndarray]:
     distances, predecessors = dijkstra(graph, directed=False, return_predecessors=True)
     logger.info("Precomputed all-pairs geodesics over %d vertices.", graph.shape[0])
     return distances, predecessors
+
+
+@dataclass(frozen=True)
+class SurfaceModel:
+    """Everything the morph needs about S, built once per forearm."""
+
+    vertices: np.ndarray  # (N, 3)
+    geo_dist: np.ndarray  # (N, N) all-pairs geodesic distance
+    geo_pred: np.ndarray  # (N, N) Dijkstra predecessors
+    tree: cKDTree  # over ``vertices``
+
+
+def build_surface_model(vertices: np.ndarray, k: int) -> SurfaceModel:
+    """kNN graph + all-pairs geodesics + KD-tree over ``vertices``."""
+    vertices = np.asarray(vertices, dtype=np.float64)
+    if vertices.ndim != 2 or vertices.shape[1] != 3:
+        raise ValueError(f"vertices must be (N, 3), got shape {vertices.shape}")
+    geo_dist, geo_pred = precompute_geodesics(build_surface_graph(vertices, k=k))
+    return SurfaceModel(vertices, geo_dist, geo_pred, cKDTree(vertices))
 
 
 def snap_to_surface(points: Sequence[Point], tree: cKDTree) -> np.ndarray:
@@ -203,6 +319,10 @@ def cluster_points(
     sizes = np.bincount(labels)
     keep = np.flatnonzero(sizes >= min_size)
     if len(keep) == 0:
+        # Deliberately kept degenerate case (plan contact-interpolation-import,
+        # Approach B), not a silent fallback: when every cluster is below
+        # ``min_size`` there is no substantial patch to absorb the specks into,
+        # so the contact set is defined as a single patch.
         return np.zeros(n_points, dtype=int)  # nothing substantial -> one group
     if len(keep) == len(sizes):
         return _compact(labels)
@@ -252,7 +372,11 @@ def detect_contact_mode(
     """
     inspected = [points for points in frames if len(points)][:sample]
     if not inspected:
-        return "single"
+        raise ValueError(
+            f"cannot detect the contact mode: none of the {len(frames)} frame(s) "
+            "holds a contact point. Pass the mode explicitly, or do not ask for "
+            "one when there is nothing to interpolate."
+        )
 
     n_multi = 0
     for points in inspected:
@@ -272,8 +396,13 @@ def detect_contact_mode(
 
 # ------------------------------------------------------------------ geodesics
 
-def reconstruct_path(predecessors: np.ndarray, source: int, target: int) -> Optional[List[int]]:
-    """Vertex path source -> target from a Dijkstra predecessor row."""
+def reconstruct_path(predecessors: np.ndarray, source: int, target: int) -> List[int]:
+    """Vertex path source -> target from a Dijkstra predecessor row.
+
+    Raises ``RuntimeError`` when ``target`` cannot be reached from ``source``
+    (the two lie on disconnected components of the surface graph) or when the
+    predecessor chain is malformed.
+    """
     if target == source:
         return [source]
 
@@ -282,10 +411,15 @@ def reconstruct_path(predecessors: np.ndarray, source: int, target: int) -> Opti
     while path[-1] != source:
         previous = predecessors[path[-1]]
         if previous < 0:  # unreachable (includes _NO_PATH)
-            return None
+            raise RuntimeError(
+                f"no geodesic from vertex {source} to vertex {target}: they lie on "
+                "disconnected components of the surface graph"
+            )
         path.append(int(previous))
-        if len(path) > limit:  # defensive: malformed predecessor chain
-            return None
+        if len(path) > limit:
+            raise RuntimeError(
+                f"malformed predecessor chain from vertex {source} to vertex {target}"
+            )
     path.reverse()
     return path
 
@@ -331,8 +465,13 @@ def match_sets(cost: np.ndarray) -> List[Tuple[int, int]]:
     """
     n_rows, n_cols = cost.shape
     finite = np.isfinite(cost)
-    fallback = cost[finite].max() * 10.0 if finite.any() else 1.0
-    workable = np.where(finite, cost, fallback)
+    if not finite.all():
+        raise RuntimeError(
+            f"{int((~finite).sum())} of {cost.size} matching cost(s) are not finite: "
+            "some contacts cannot reach each other over the surface graph "
+            "(disconnected components), so no geodesic morph exists between them"
+        )
+    workable = cost
 
     rows, cols = linear_sum_assignment(workable)
     pairs = list(zip(rows.tolist(), cols.tolist()))
@@ -363,7 +502,11 @@ def nearest_share(
     )
     part = members[np.argmin(distances, axis=0) == which]
     if len(part) == 0:  # every claimant must still morph somewhere
-        part = members[[int(np.argmin(distances[which]))]]
+        raise RuntimeError(
+            f"claimant cluster {which} of {len(claimants)} gets an empty share of a "
+            f"{len(members)}-vertex patch: every vertex of it is geodesically closer "
+            "to another claimant, so this cluster has nowhere to morph to"
+        )
     return part
 
 
@@ -444,6 +587,5 @@ def morph_paths(
     for source, target in pair_clusters(sources, targets, geo_dist):
         for i, j in match_sets(geo_dist[np.ix_(source, target)]):
             s, t = int(source[i]), int(target[j])
-            path = reconstruct_path(geo_pred[s], s, t)
-            paths.append(path if path is not None else [s])
+            paths.append(reconstruct_path(geo_pred[s], s, t))
     return paths

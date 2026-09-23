@@ -57,6 +57,25 @@ One parquet per block, long form like the input:
 Measured rows carry the original (aggregated) depths; only the in-between rows
 are interpolated. To view one with ``plot_contact_depth_field.py``, rename
 ``row`` -> ``frame_index`` and ``time_nerve`` -> ``time_s``.
+
+Status: NOT HARDENED (Basil, 2026-09-23)
+----------------------------------------
+Imported with Haonan's history only; nothing in the pipeline calls it, and it
+does not follow the fail-fast rules. Known defects, to fix before any use
+(see ``docs/development/plans/ideas/harden-depth-field-interpolation.md``):
+
+* ``--aggregate mean`` is order-dependent: when several paths land on one
+  vertex, depths are folded pairwise as ``0.5 * (previous + depth)``, which is
+  not the mean of the values and depends on path order;
+* ``load_depth_field`` defaults a missing ``units`` key to ``"mm"`` instead of
+  raising;
+* the PLY / ``reference_ply_vertex_count`` check is skipped when the key is
+  missing;
+* silent skips: a parquet without a matching merged CSV (logged, skipped), a
+  contacting frame without a merged-CSV row (skipped), a missing time column
+  (NaN times), an empty morph (span skipped).
+
+Only its import was changed (package-relative), so it still imports.
 """
 from __future__ import annotations
 
@@ -72,7 +91,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from scipy.spatial import cKDTree
 
-from surface_morph import (
+from .surface_morph import (
     DEFAULT_CLUSTER_EPS,
     DEFAULT_K,
     DEFAULT_MIN_CLUSTER,

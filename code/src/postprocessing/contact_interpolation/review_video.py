@@ -36,6 +36,12 @@ instead of one colour bleeding across a gap into the next finger.
 
 Rendered by hand-rolled 3D projection + OpenCV drawing/encoding (mp4v). No
 matplotlib (its rasteriser segfaults in this conda env) and no OpenGL.
+
+Status (Basil, 2026-09-23): renamed from ``interpolate_video.py``; not yet
+hardened. Its own lenient ``parse_contact_points`` (non-strings and malformed
+triplets become ``[]``), the skip of blocks without an interpolated CSV and the
+ST13-01 block-name prefix in ``main()`` are replaced by the side-by-side review
+renderer in Phase 3 of ``docs/development/plans/active/contact-interpolation-import.md``.
 """
 from __future__ import annotations
 
@@ -50,7 +56,7 @@ import numpy as np
 import pandas as pd
 
 # Same clustering as the tool, so the colours show what the morph actually saw.
-from surface_morph import (
+from .surface_morph import (
     DEFAULT_CLUSTER_EPS, DEFAULT_MIN_CLUSTER, cluster_points,
 )
 
@@ -327,9 +333,11 @@ def videos_for_touch(df_orig, interp_cells, touch, tid, out_dir, block, fps,
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data-dir", type=Path, default=Path("data/2022-06-14_ST13-01/blocks"))
-    ap.add_argument("--interp-dir", type=Path, default=Path("output"))
-    ap.add_argument("--video-dir", type=Path, default=Path("plot/videos"))
+    ap.add_argument("--data-dir", required=True, type=Path,
+                    help="Folder of the block CSVs (*_merged_data*.csv)")
+    ap.add_argument("--interp-dir", required=True, type=Path,
+                    help="Folder of the matching *_contact-interpolated.csv")
+    ap.add_argument("--video-dir", required=True, type=Path, help="Output folder for the videos")
     ap.add_argument("--n-touches", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--fps", type=int, default=FPS)
