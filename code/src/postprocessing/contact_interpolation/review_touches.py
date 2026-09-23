@@ -10,17 +10,21 @@ video covers one block; this module
 2. turns the touches into a chapters table (where each touch starts and ends in
    the video) so Basil can jump to a given speed;
 3. writes ``review_index.csv`` (one row per block video) and refuses to
-   overwrite one that already holds a verdict or a note.
+   overwrite one that already holds a verdict or a note;
+4. names the block's video and chapters files after its gesture and contact
+   size (``<block>_<gesture>_<contact size>_review.mp4``), with the slugs taken
+   from a mapping supplied by the caller (the review YAML).
 
-It knows the merged-CSV label columns (the schema below), but nothing about
-file locations, the DAG, the interpolation algorithm or rendering.
+It knows the merged-CSV label columns (the schema below) and the file names of
+a block's video and chapters, but nothing about folders, the DAG, the
+interpolation algorithm or rendering.
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Sequence
+from typing import Iterable, List, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -172,6 +176,84 @@ def block_labels(touches: Sequence[Touch], attribute: str) -> str:
     if not values:
         raise ValueError("the block holds no touch")
     return " + ".join(values)
+
+
+# ----------------------------------------------------------- output names
+
+FILENAME_LABEL_KEYS = ("gesture", "contact_size")
+SLUG_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
+
+
+@dataclass(frozen=True)
+class FilenameLabels:
+    """Label value -> filename slug, per touch characteristic (from the review YAML).
+
+    ``gesture`` maps ``type_metadata`` values (e.g. ``'tap' -> 'tap'``);
+    ``contact_size`` maps ``contact_area_metadata`` values
+    (e.g. ``'one finger tip' -> '1-finger'``). No mapping is built in.
+    """
+
+    gesture: Mapping[str, str]
+    contact_size: Mapping[str, str]
+
+    @classmethod
+    def from_options(cls, options: Mapping, where: str) -> "FilenameLabels":
+        """Validate the ``filename_labels`` option: two non-empty maps of safe slugs."""
+        if not isinstance(options, Mapping):
+            raise TypeError(f"{where} must be a mapping, got {options!r}")
+        unknown = set(options) - set(FILENAME_LABEL_KEYS)
+        if unknown:
+            raise KeyError(f"{where}: unknown key(s) {sorted(unknown)}; "
+                           f"expected {list(FILENAME_LABEL_KEYS)}")
+        maps = {}
+        for key in FILENAME_LABEL_KEYS:
+            mapping = options.get(key)
+            if not isinstance(mapping, Mapping) or not mapping:
+                raise KeyError(f"{where}.{key} must be a non-empty mapping, got {mapping!r}")
+            for value, slug in mapping.items():
+                if not isinstance(slug, str) or not SLUG_PATTERN.fullmatch(slug):
+                    raise ValueError(f"{where}.{key}[{value!r}] = {slug!r} is not a filename "
+                                     f"slug (pattern {SLUG_PATTERN.pattern})")
+            maps[key] = {str(value): slug for value, slug in mapping.items()}
+        return cls(**maps)
+
+
+def _single_slug(values: Iterable, mapping: Mapping[str, str], what: str, where: str) -> str:
+    distinct = sorted({str(v) for v in values})
+    if len(distinct) != 1:
+        raise ValueError(f"{where}: the block holds {len(distinct)} {what} value(s) "
+                         f"{distinct}; a block must hold exactly one to be named")
+    if distinct[0] not in mapping:
+        raise KeyError(f"{where}: {what} {distinct[0]!r} has no filename label; "
+                       f"mapped values: {sorted(mapping)}")
+    return mapping[distinct[0]]
+
+
+def block_filename_label(gestures: Iterable, contact_sizes: Iterable, labels: FilenameLabels,
+                         where: str) -> str:
+    """``'<gesture>_<contact size>'`` slug of one block, e.g. ``'tap_1-finger'``.
+
+    Raises if the block holds zero or more than one gesture or contact size, or
+    a value the mapping does not know.
+    """
+    return (_single_slug(gestures, labels.gesture, "gesture", where) + "_"
+            + _single_slug(contact_sizes, labels.contact_size, "contact size", where))
+
+
+def block_touch_label(touches: Sequence[Touch], labels: FilenameLabels, where: str) -> str:
+    """:func:`block_filename_label` over the touches of one block."""
+    return block_filename_label([t.gesture for t in touches],
+                                [t.contact_size for t in touches], labels, where)
+
+
+def review_video_name(block: str, label: str) -> str:
+    """``<block>_<label>_review.mp4``."""
+    return f"{block}_{label}_review.mp4"
+
+
+def chapters_name(block: str, label: str) -> str:
+    """``<block>_<label>_chapters.csv``."""
+    return f"{block}_{label}_chapters.csv"
 
 
 # ----------------------------------------------------------------- chapters

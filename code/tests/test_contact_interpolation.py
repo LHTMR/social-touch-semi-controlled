@@ -469,6 +469,93 @@ def test_block_id_from_filename():
         block_id_from_filename("2022-06-14_ST13-01_semicontrolled_block-order04_kinect.mp4")
 
 
+FILENAME_LABEL_OPTIONS = {
+    "gesture": {"tap": "tap", "stroke": "stroke"},
+    "contact_size": {"one finger tip": "1-finger", "whole hand": "whole-hand"},
+}
+
+
+def _filename_labels():
+    from postprocessing.contact_interpolation.review_touches import FilenameLabels
+
+    return FilenameLabels.from_options(FILENAME_LABEL_OPTIONS, "filename_labels")
+
+
+def test_review_file_names_carry_gesture_and_contact_size():
+    from postprocessing.contact_interpolation.review_touches import (
+        block_touch_label, chapters_name, review_video_name,
+    )
+
+    labels = _filename_labels()
+    tap_finger = _touches([(1.0, "tap", "one finger tip", 9.0, "light", 1, 2),
+                           (2.0, "tap", "one finger tip", 24.0, "strong", 2, 2)])
+    label = block_touch_label(tap_finger, labels, "S block-order-01")
+    assert label == "tap_1-finger"
+    assert review_video_name("block-order-01", label) == "block-order-01_tap_1-finger_review.mp4"
+    assert chapters_name("block-order-01", label) == "block-order-01_tap_1-finger_chapters.csv"
+    stroke_hand = _touches([(1.0, "stroke", "whole hand", 3.0, "light", 1, 2)])
+    assert block_touch_label(stroke_hand, labels, "S block-order-02") == "stroke_whole-hand"
+
+
+def test_review_file_name_unmapped_value_raises():
+    from postprocessing.contact_interpolation.review_touches import block_touch_label
+
+    labels = _filename_labels()
+    with pytest.raises(KeyError, match="gesture 'pinch' has no filename label"):
+        block_touch_label(_touches([(1.0, "pinch", "whole hand", 9.0, "light", 1, 2)]),
+                          labels, "S block-order-01")
+    with pytest.raises(KeyError, match="contact size 'two fingers' has no filename label"):
+        block_touch_label(_touches([(1.0, "tap", "two fingers", 9.0, "light", 1, 2)]),
+                          labels, "S block-order-01")
+
+
+def test_review_file_name_mixed_block_raises():
+    from postprocessing.contact_interpolation.review_touches import (
+        block_filename_label, block_touch_label,
+    )
+
+    labels = _filename_labels()
+    mixed_gesture = _touches([(1.0, "tap", "whole hand", 9.0, "light", 1, 2),
+                              (2.0, "stroke", "whole hand", 9.0, "light", 2, 2)])
+    with pytest.raises(ValueError, match=r"2 gesture value\(s\) \['stroke', 'tap'\]"):
+        block_touch_label(mixed_gesture, labels, "S block-order-01")
+    mixed_size = _touches([(1.0, "tap", "whole hand", 9.0, "light", 1, 2),
+                           (2.0, "tap", "one finger tip", 9.0, "light", 2, 2)])
+    with pytest.raises(ValueError, match=r"2 contact size value\(s\)"):
+        block_touch_label(mixed_size, labels, "S block-order-01")
+    with pytest.raises(ValueError, match=r"0 gesture value\(s\)"):
+        block_filename_label([], [], labels, "S block-order-01")
+
+
+def test_filename_labels_option_is_validated():
+    from postprocessing.contact_interpolation.review_touches import FilenameLabels
+
+    with pytest.raises(KeyError, match="contact_size must be a non-empty mapping"):
+        FilenameLabels.from_options({"gesture": {"tap": "tap"}}, "filename_labels")
+    with pytest.raises(KeyError, match="unknown key"):
+        FilenameLabels.from_options({**FILENAME_LABEL_OPTIONS, "speed": {"9": "9"}},
+                                    "filename_labels")
+    with pytest.raises(ValueError, match="is not a filename slug"):
+        FilenameLabels.from_options({"gesture": {"tap": "tap"},
+                                     "contact_size": {"whole hand": "whole hand"}},
+                                    "filename_labels")
+
+
+def test_shipped_review_yaml_filename_labels():
+    from pathlib import Path
+
+    from ruamel.yaml import YAML
+
+    from postprocessing.contact_interpolation.review_touches import FilenameLabels
+
+    path = (Path(__file__).resolve().parents[2] / "configs"
+            / "contact_interpolation_review_dag.yaml")
+    config = YAML(typ="rt").load(path.read_text(encoding="utf-8"))
+    options = config["tasks"]["render_review_videos"]["options"]["filename_labels"]
+    labels = FilenameLabels.from_options(options, "filename_labels")
+    assert labels == FilenameLabels(**FILENAME_LABEL_OPTIONS)
+
+
 def test_anchor_labels_mark_the_rows_between_touches():
     from postprocessing.contact_interpolation.review_touches import anchor_labels
 
@@ -658,8 +745,14 @@ def test_review_tasks_end_to_end_on_a_synthetic_session(tmp_path):
         requested.append(frame_index)
         return np.full((108, 192, 3), 40 * frame_index % 255, np.uint8)
 
-    video_path = out_dir / "videos" / "block-order-01_review.mp4"
-    chapters_path = out_dir / "videos" / "block-order-01_chapters.csv"
+    from postprocessing.contact_interpolation.review_touches import (
+        block_touch_label, chapters_name, review_video_name,
+    )
+
+    label = block_touch_label(touches, _filename_labels(), "S block-order-01")
+    assert label == "stroke_1-finger"
+    video_path = out_dir / "videos" / review_video_name("block-order-01", label)
+    chapters_path = out_dir / "videos" / chapters_name("block-order-01", label)
     colours = np.tile(np.array([[200, 170, 150]], np.uint8), (len(vertices), 1))
     video = render_block_video("S", "block-order-01", columns, touches, vertices, colours, clim,
                                render, video_path, chapters_path, rgb)

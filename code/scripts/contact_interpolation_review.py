@@ -9,7 +9,11 @@ runs two tasks over the matched artefacts of one postprocessing stage
 2. ``render_review_videos`` - one side-by-side review mp4 per block (first to
    last Kinect frame, every touch), a chapters CSV per block (where each touch
    starts and ends in the video), and ``review_index.csv`` (one row per block)
-   for Basil's verdicts.
+   for Basil's verdicts. The video and chapters are named
+   ``videos/<block>_<gesture>_<contact size>_review.mp4`` / ``..._chapters.csv``
+   (e.g. ``block-order-01_tap_1-finger_review.mp4``), with the slugs from the
+   required ``filename_labels`` option; a block mixing gestures or contact
+   sizes, or holding an unmapped value, raises.
 
 Outputs go to ``3_merged/<session>/contact_interpolation_review/``; no
 canonical stage folder is written. Every option is required in the YAML.
@@ -47,10 +51,14 @@ from postprocessing.contact_interpolation import (
 )
 from postprocessing.contact_interpolation.review_touches import (
     TOUCH_COLS,
+    FilenameLabels,
     Touch,
     block_id_from_filename,
+    block_touch_label,
+    chapters_name,
     require_no_review_entries,
     review_index_row,
+    review_video_name,
     touches_from_block,
     write_review_index,
 )
@@ -88,6 +96,7 @@ def _require(mapping: Mapping, key: str, where: str):
 class RenderTaskOptions:
     include_rgb: bool
     render: RenderParams
+    filename_labels: FilenameLabels
     force_processing: bool
 
 
@@ -129,6 +138,8 @@ def render_options(dag: DagConfigHandler, interpolation: InterpolationParams) ->
             cluster_eps=interpolation.cluster_eps_mm,
             min_cluster_size=interpolation.min_cluster_size,
         ),
+        filename_labels=FilenameLabels.from_options(
+            _require(options, "filename_labels", where), f"{where}.filename_labels"),
         force_processing=force,
     )
 
@@ -253,18 +264,36 @@ class SequentialRGBFrames:
         return self._image
 
 
-def block_output_paths(output_dir: Path, block: str) -> tuple:
-    video_dir = output_dir / "videos"
-    return video_dir / f"{block}_review.mp4", video_dir / f"{block}_chapters.csv"
+@dataclass(frozen=True)
+class BlockReview:
+    """One block's touches and the paths of its review video and chapters CSV."""
+    block: BlockInputs
+    touches: List[Touch]
+    video_path: Path
+    chapters_path: Path
 
 
-def render_block(inputs: SessionInputs, block: BlockInputs, options: RenderTaskOptions,
-                 forearm: np.ndarray, forearm_colours: np.ndarray):
-    """Render one block's video and chapters; returns (touches, RenderedVideo)."""
-    started = time.perf_counter()
+def block_review(inputs: SessionInputs, block: BlockInputs,
+                 labels: FilenameLabels) -> BlockReview:
+    """Touches of ``block`` and its output paths, named after its gesture and contact size.
+
+    Raises if the block mixes gestures or contact sizes, or holds a value the
+    YAML ``filename_labels`` mapping does not know.
+    """
     touches = block_touches(inputs.session, block)
+    label = block_touch_label(touches, labels, f"{inputs.session} {block.block}")
+    video_dir = inputs.output_dir / "videos"
+    return BlockReview(block, touches, video_dir / review_video_name(block.block, label),
+                       video_dir / chapters_name(block.block, label))
+
+
+def render_block(inputs: SessionInputs, review: BlockReview, options: RenderTaskOptions,
+                 forearm: np.ndarray, forearm_colours: np.ndarray):
+    """Render one block's video and chapters; returns the RenderedVideo."""
+    started = time.perf_counter()
+    block, touches = review.block, review.touches
     columns = read_review_columns(block.csv, inputs.output_dir / interpolated_csv_name(block.csv))
-    video_path, chapters_path = block_output_paths(inputs.output_dir, block.block)
+    video_path, chapters_path = review.video_path, review.chapters_path
     rgb = SequentialRGBFrames(block.rgb_mp4) if options.include_rgb else None
     clim = block_penetration_clim(block.parquet)
     logger.info("%s %s: penetration colour range %.3f - %.3f mm", inputs.session, block.block,
@@ -275,19 +304,23 @@ def render_block(inputs: SessionInputs, block: BlockInputs, options: RenderTaskO
     logger.info("%s %s: %d touches, %d frames, %.1f min of video, rendered in %.0f s",
                 inputs.session, block.block, len(touches), video.n_frames,
                 video.duration_s / 60, time.perf_counter() - started)
-    return touches, video
+    return video
 
 
 def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions) -> Path:
     index_path = inputs.output_dir / REVIEW_INDEX_NAME
     input_paths = [inputs.forearm_ply]
     output_paths = [index_path]
-    for block in inputs.blocks:
+    # Output names carry the block's gesture and contact size, so the touches
+    # are read before the up-to-date check.
+    reviews = [block_review(inputs, block, options.filename_labels) for block in inputs.blocks]
+    for review in reviews:
+        block = review.block
         input_paths += [block.csv, block.parquet,
                         inputs.output_dir / interpolated_csv_name(block.csv)]
         if options.include_rgb:
             input_paths.append(block.rgb_mp4)
-        output_paths += list(block_output_paths(inputs.output_dir, block.block))
+        output_paths += [review.video_path, review.chapters_path]
     if not should_process_task(input_paths=input_paths, output_paths=output_paths,
                                force=options.force_processing):
         logger.info("%s: review videos up to date", inputs.session)
@@ -298,10 +331,10 @@ def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions)
     forearm = load_forearm_vertices(inputs.forearm_ply)
     forearm_colours = load_forearm_colours(inputs.forearm_ply)  # same file: aligned with vertex_id
     rows = []
-    for block in inputs.blocks:
-        touches, video = render_block(inputs, block, options, forearm, forearm_colours)
-        rows.append(review_index_row(inputs.session, block.block, touches, video.path,
-                                     video.duration_s))
+    for review in reviews:
+        video = render_block(inputs, review, options, forearm, forearm_colours)
+        rows.append(review_index_row(inputs.session, review.block.block, review.touches,
+                                     video.path, video.duration_s))
     write_review_index(rows, index_path)
     logger.info("%s: %d review video(s); index %s", inputs.session, len(rows), index_path)
     return index_path

@@ -36,8 +36,9 @@ tasks:
     depends_on: []
 
   # Step 2: one side-by-side review video per block (first to last Kinect frame,
-  # every touch), videos/<block>_chapters.csv (one row per touch, with its start
-  # and end in the video), and review_index.csv (one row per block) for the verdicts.
+  # every touch), videos/<block>_<gesture>_<contact size>_chapters.csv (one row per
+  # touch, with its start and end in the video), and review_index.csv (one row per
+  # block) for the verdicts. Video: videos/<block>_<gesture>_<contact size>_review.mp4.
   render_review_videos:
     enabled: true
     options:
@@ -57,4 +58,14 @@ tasks:
       # fixed range (from its depth-field parquet), finger patches as rings, and a
       # colour bar; patch = fill by finger patch only.
       colour_by: depth          # depth | patch
+      # Filename slugs of the block's touch characteristics (type_metadata,
+      # contact_area_metadata), e.g. block-order-01_tap_1-finger_review.mp4.
+      # Every value met must be listed; a block mixing values raises.
+      filename_labels:
+        gesture:
+          tap: tap
+          stroke: stroke
+        contact_size:
+          one finger tip: 1-finger
+          whole hand: whole-hand
     depends_on: [interpolate_contacts]
