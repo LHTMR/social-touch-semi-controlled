@@ -1,0 +1,354 @@
+"""Writer/reader pairs of the interpolated contact depth fields of the pipeline stage.
+
+Two artifacts, both parquet (``note-artifact-serialization-formats.md``: long
+form, ragged per row, self-describing, consumed by the analysis repository):
+
+1. **Per block**, ``<block>_contact_depth_field_interpolated_pca-xyz.parquet`` in
+   ``3_merged/<session>/blocks_contact_interpolated/``, schema
+   ``contact_depth_field_interpolated`` version ``2`` (:data:`BLOCK_COLUMN_DTYPES`)::
+
+       row              int32    positional row of the block CSV (the neural timeline)
+       time_nerve       float64  the CSV's time_nerve on that row
+       x, y, z          float32  measured rows: as in the input sidecar; filled rows:
+                                 the forearm PLY vertex
+       signed_depth_mm  float64  negative = penetrating
+       vertex_id        int32    index into the reference forearm PLY
+       is_measured      bool     True on anchor (Kinect-frame) rows
+
+   Measured rows are the input sidecar's rows of that Kinect frame, verbatim and
+   in file order, duplicates included, with ``row`` set to the anchor's CSV row.
+   Filled rows hold one entry per distinct ``(row, vertex_id)`` the contact morph
+   occupies, with the depth blended along the morph (deepest wins). Rows of a
+   gap left empty, and rows outside the nerve-recorded span, have no entry.
+   Version 1 of the same schema name is the standalone depth-field tool's output
+   (``interpolate_depth_field.py``: per-vertex aggregated anchors, its own
+   morph); the two readers refuse each other's version.
+
+2. **Per session**, ``<session>_semicontrolled_aggregated_contact_depth_field_interpolated.parquet``
+   in ``3_merged/<session>/``, schema ``contact_depth_field_interpolated_session``
+   version ``1``: the blocks' tables concatenated in block order, ``row`` kept
+   per block, plus ``source_block_file`` (the block parquet's file name) and
+   ``block_order_id`` (the ``NN`` of ``block-order-NN``, a string, as in the
+   aggregated CSV). The metadata lists the blocks with their gap counts.
+
+Metadata carried from the input sidecar without restamping
+(:data:`CARRIED_KEYS`): ``coordinate_space``, ``reference_ply``,
+``reference_ply_vertex_count``, ``dedup_epsilon``, ``units``,
+``sign_convention``, ``pipeline_stage``. ``coordinate_space`` is
+``pca_calibrated`` for sessions whose RF centring passed the data through
+(``rf_center_origin`` status ``no_cluster_found``) and ``rf_centered``
+otherwise; both are valid in ``blocks_rf_centered/`` and nothing else is.
+
+Writes are atomic (temporary file + ``os.replace``). Readers raise on an
+unknown schema, version, column set, dtype or metadata value, rather than
+decode on a guess. The shared ``contact_depth_field_io`` reader cannot read
+these files (it requires a non-null ``frame_index``), and this module does not
+import it: its package root pulls in Open3D, OpenCV and PyQt5.
+
+This module knows parquet, the schemas and their metadata. It must not know
+sessions, folders, the DAG or the algorithm.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+BLOCK_SCHEMA = "contact_depth_field_interpolated"
+BLOCK_SCHEMA_VERSION = "2"
+SUPPORTED_BLOCK_SCHEMA_VERSIONS = frozenset({BLOCK_SCHEMA_VERSION})
+SESSION_SCHEMA = "contact_depth_field_interpolated_session"
+SESSION_SCHEMA_VERSION = "1"
+SUPPORTED_SESSION_SCHEMA_VERSIONS = frozenset({SESSION_SCHEMA_VERSION})
+PRODUCED_BY = "postprocessing.contact_interpolation.pipeline_stage"
+SESSION_PRODUCED_BY = "_4_merging.aggregate_blocks_session"
+
+UNITS = "mm"
+SIGN_CONVENTION = "negative_is_penetrating"
+# The spaces a blocks_rf_centered sidecar can declare: rf_centered, or
+# pca_calibrated when RF centring passed the session through unchanged.
+COORDINATE_SPACES = frozenset({"pca_calibrated", "rf_centered"})
+CONTACT_MODES = frozenset({"single", "multi", "none"})  # "none": no gap was interpolable
+# Input sidecar metadata carried forward verbatim (Decision M).
+CARRIED_KEYS = ("coordinate_space", "reference_ply", "reference_ply_vertex_count",
+                "dedup_epsilon", "units", "sign_convention", "pipeline_stage")
+BLOCK_REQUIRED_KEYS = CARRIED_KEYS + (
+    "schema", "schema_version", "source_schema_version", "produced_by", "source_commit",
+    "merged_csv", "contact_mode", "gap_counts")
+SESSION_REQUIRED_KEYS = CARRIED_KEYS + ("schema", "schema_version", "produced_by", "blocks")
+
+ROW_COL = "row"
+SOURCE_BLOCK_FILE_COL = "source_block_file"
+BLOCK_ORDER_ID_COL = "block_order_id"
+BLOCK_COLUMN_DTYPES: Dict[str, np.dtype] = {
+    ROW_COL: np.dtype(np.int32),
+    "time_nerve": np.dtype(np.float64),
+    "x": np.dtype(np.float32),
+    "y": np.dtype(np.float32),
+    "z": np.dtype(np.float32),
+    "signed_depth_mm": np.dtype(np.float64),
+    "vertex_id": np.dtype(np.int32),
+    "is_measured": np.dtype(bool),
+}
+_BLOCK_ARROW_SCHEMA = pa.schema([
+    pa.field(ROW_COL, pa.int32()),
+    pa.field("time_nerve", pa.float64()),
+    pa.field("x", pa.float32()),
+    pa.field("y", pa.float32()),
+    pa.field("z", pa.float32()),
+    pa.field("signed_depth_mm", pa.float64()),
+    pa.field("vertex_id", pa.int32()),
+    pa.field("is_measured", pa.bool_()),
+])
+SESSION_COLUMNS = tuple(BLOCK_COLUMN_DTYPES) + (SOURCE_BLOCK_FILE_COL, BLOCK_ORDER_ID_COL)
+_SESSION_ARROW_SCHEMA = pa.schema(list(_BLOCK_ARROW_SCHEMA) + [
+    pa.field(SOURCE_BLOCK_FILE_COL, pa.string()),
+    pa.field(BLOCK_ORDER_ID_COL, pa.string()),
+])
+
+
+# ---------------------------------------------------------------- metadata
+
+def _decode_metadata(schema: pa.Schema) -> Dict[str, str]:
+    raw = schema.metadata or {}
+    return {k.decode(): v.decode() for k, v in raw.items() if k != b"pandas"}
+
+
+def _require_keys(metadata: Mapping[str, str], keys: Sequence[str], source: str) -> None:
+    missing = [key for key in keys if key not in metadata]
+    if missing:
+        raise ValueError(f"{source}: metadata lacks {missing}. Keys found: {sorted(metadata)}")
+
+
+def _require_value(metadata: Mapping[str, str], key: str, allowed, source: str) -> None:
+    allowed = {allowed} if isinstance(allowed, str) else set(allowed)
+    if metadata[key] not in allowed:
+        raise ValueError(f"{source}: metadata declares {key}={metadata[key]!r}, "
+                         f"expected one of {sorted(allowed)}")
+
+
+def _require_carried_values(metadata: Mapping[str, str], source: str) -> None:
+    _require_value(metadata, "units", UNITS, source)
+    _require_value(metadata, "sign_convention", SIGN_CONVENTION, source)
+    _require_value(metadata, "coordinate_space", COORDINATE_SPACES, source)
+
+
+def build_block_metadata(
+    input_metadata: Mapping[str, str],
+    *,
+    merged_csv: str,
+    params: Mapping[str, object],
+    gap_counts: Mapping[str, int],
+    contact_mode: str,
+    source_commit: str,
+    source: str,
+) -> Dict[str, str]:
+    """The metadata of a block table.
+
+    :data:`CARRIED_KEYS` are copied from the input sidecar as they are (a
+    missing one raises; ``units``, ``sign_convention`` and ``coordinate_space``
+    must hold a known value). The input's ``schema_version`` becomes
+    ``source_schema_version``. Parameters are stored as ``param_<name>``.
+    """
+    _require_keys(input_metadata, CARRIED_KEYS + ("schema_version",), source)
+    _require_carried_values(input_metadata, source)
+    if contact_mode not in CONTACT_MODES:
+        raise ValueError(f"{source}: contact_mode {contact_mode!r} not in {sorted(CONTACT_MODES)}")
+    out = {key: str(input_metadata[key]) for key in CARRIED_KEYS}
+    out.update({
+        "schema": BLOCK_SCHEMA,
+        "schema_version": BLOCK_SCHEMA_VERSION,
+        "source_schema_version": str(input_metadata["schema_version"]),
+        "produced_by": PRODUCED_BY,
+        "source_commit": source_commit,
+        "merged_csv": merged_csv,
+        "contact_mode": contact_mode,
+        "gap_counts": json.dumps({k: int(v) for k, v in gap_counts.items()}),
+    })
+    out.update({f"param_{k}": str(v) for k, v in params.items()})
+    return out
+
+
+def _validate_block_metadata(metadata: Mapping[str, str], source: str) -> None:
+    _require_keys(metadata, BLOCK_REQUIRED_KEYS, source)
+    _require_value(metadata, "schema", BLOCK_SCHEMA, source)
+    if metadata["schema_version"] not in SUPPORTED_BLOCK_SCHEMA_VERSIONS:
+        raise ValueError(f"{source}: schema_version {metadata['schema_version']!r} not in "
+                         f"{sorted(SUPPORTED_BLOCK_SCHEMA_VERSIONS)}; refusing to decode it on a guess")
+    _require_carried_values(metadata, source)
+    _require_value(metadata, "contact_mode", CONTACT_MODES, source)
+    counts = json.loads(metadata["gap_counts"])
+    if not isinstance(counts, dict) or not all(isinstance(v, int) for v in counts.values()):
+        raise ValueError(f"{source}: gap_counts {metadata['gap_counts']!r} is not a mapping of counts")
+
+
+# ------------------------------------------------------------------ tables
+
+def _require_columns(frame: pd.DataFrame, dtypes: Mapping[str, np.dtype], source: str) -> None:
+    if list(frame.columns) != list(dtypes):
+        raise ValueError(f"{source}: columns {list(frame.columns)} are not exactly {list(dtypes)}")
+    for column, dtype in dtypes.items():
+        if frame[column].dtype != dtype:
+            raise ValueError(f"{source}: column '{column}' has dtype {frame[column].dtype}, "
+                             f"expected {dtype}")
+
+
+def _validate_block_table(table: pd.DataFrame, source: str) -> None:
+    _require_columns(table, BLOCK_COLUMN_DTYPES, source)
+    rows = table[ROW_COL].to_numpy()
+    if len(rows) and ((rows < 0).any() or (np.diff(rows) < 0).any()):
+        raise ValueError(f"{source}: '{ROW_COL}' must be non-negative and sorted")
+    for column in ("time_nerve", "x", "y", "z", "signed_depth_mm"):
+        if not np.isfinite(table[column].to_numpy()).all():
+            raise ValueError(f"{source}: column '{column}' holds a non-finite value")
+    if (table["vertex_id"].to_numpy() < 0).any():
+        raise ValueError(f"{source}: negative vertex_id")
+
+
+def _write_atomically(arrow: pa.Table, path: Path) -> None:
+    temp = path.with_name(path.name + ".partial")
+    try:
+        pq.write_table(arrow, temp, compression="zstd")
+        os.replace(temp, path)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
+def write_block_depth_field(table: pd.DataFrame, metadata: Mapping[str, str], path: Path) -> None:
+    """Write a block table atomically, refusing anything off-schema.
+
+    Columns must be exactly :data:`BLOCK_COLUMN_DTYPES`, in order and at their
+    dtypes (nothing is cast); the metadata must be str -> str and pass the
+    reader's checks.
+    """
+    path = Path(path)
+    _validate_block_table(table, path.name)
+    for key, value in metadata.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError(f"{path.name}: metadata {key!r}: {value!r} is not str -> str")
+    _validate_block_metadata(metadata, path.name)
+    arrow = pa.Table.from_pandas(table, schema=_BLOCK_ARROW_SCHEMA, preserve_index=False)
+    _write_atomically(arrow.replace_schema_metadata(dict(metadata)), path)
+
+
+def read_block_depth_field_metadata(path: Path) -> Dict[str, str]:
+    """The validated metadata of a block table, without reading its rows."""
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"interpolated depth field not found: {path}")
+    metadata = _decode_metadata(pq.ParquetFile(path).schema_arrow)
+    _validate_block_metadata(metadata, path.name)
+    return metadata
+
+
+def read_block_depth_field(path: Path) -> Tuple[pd.DataFrame, Dict[str, str]]:
+    """Read a block table; raise on an unknown schema, version, column or value."""
+    path = Path(path)
+    metadata = read_block_depth_field_metadata(path)
+    table = pq.read_table(path).to_pandas()
+    _validate_block_table(table, path.name)
+    return table, metadata
+
+
+# ----------------------------------------------------------------- session
+
+def write_session_depth_field(
+    block_parquets: Sequence[Path],
+    block_order_ids: Sequence[str],
+    path: Path,
+) -> Dict[str, str]:
+    """Concatenate block tables into the session table, streaming one block at a time.
+
+    Args:
+        block_parquets: The blocks' interpolated depth fields, in block order.
+        block_order_ids: The ``NN`` of each block (string), same order.
+        path: The session parquet.
+
+    Returns:
+        The metadata written.
+
+    Raises:
+        ValueError: if the lists are empty or of unequal length, a block id is
+            repeated, or the blocks disagree on a carried metadata key (they
+            must describe one forearm in one space).
+    """
+    path = Path(path)
+    if not block_parquets:
+        raise ValueError(f"{path.name}: no block depth field to aggregate")
+    if len(block_parquets) != len(block_order_ids):
+        raise ValueError(f"{path.name}: {len(block_parquets)} block parquet(s) for "
+                         f"{len(block_order_ids)} block id(s)")
+    if len(set(block_order_ids)) != len(block_order_ids):
+        raise ValueError(f"{path.name}: repeated block_order_id in {list(block_order_ids)}")
+
+    block_meta = [read_block_depth_field_metadata(p) for p in block_parquets]
+    carried = {key: block_meta[0][key] for key in CARRIED_KEYS}
+    for parquet, meta in zip(block_parquets, block_meta):
+        differs = [key for key in CARRIED_KEYS if meta[key] != carried[key]]
+        if differs:
+            raise ValueError(f"{Path(parquet).name} disagrees with {Path(block_parquets[0]).name} "
+                             f"on {differs}; the blocks of a session must share them")
+    blocks = [{
+        BLOCK_ORDER_ID_COL: block_id,
+        SOURCE_BLOCK_FILE_COL: Path(parquet).name,
+        "merged_csv": meta["merged_csv"],
+        "contact_mode": meta["contact_mode"],
+        "gap_counts": json.loads(meta["gap_counts"]),
+        "n_rows": int(pq.ParquetFile(parquet).metadata.num_rows),
+    } for parquet, block_id, meta in zip(block_parquets, block_order_ids, block_meta)]
+    metadata = {**carried, "schema": SESSION_SCHEMA, "schema_version": SESSION_SCHEMA_VERSION,
+                "produced_by": SESSION_PRODUCED_BY, "blocks": json.dumps(blocks)}
+    schema = _SESSION_ARROW_SCHEMA.with_metadata(metadata)
+
+    temp = path.with_name(path.name + ".partial")
+    try:
+        with pq.ParquetWriter(temp, schema, compression="zstd") as writer:
+            for parquet, block_id, entry in zip(block_parquets, block_order_ids, blocks):
+                table, _ = read_block_depth_field(parquet)
+                arrow = pa.Table.from_pandas(table, schema=_BLOCK_ARROW_SCHEMA, preserve_index=False)
+                n = arrow.num_rows
+                arrow = arrow.append_column(SOURCE_BLOCK_FILE_COL,
+                                            pa.array([entry[SOURCE_BLOCK_FILE_COL]] * n, pa.string()))
+                arrow = arrow.append_column(BLOCK_ORDER_ID_COL, pa.array([block_id] * n, pa.string()))
+                if n != entry["n_rows"]:
+                    raise RuntimeError(f"{Path(parquet).name}: read {n} rows, footer says {entry['n_rows']}")
+                writer.write_table(arrow.replace_schema_metadata(metadata))
+        os.replace(temp, path)
+    finally:
+        if temp.exists():
+            temp.unlink()
+    return metadata
+
+
+def read_session_depth_field(path: Path) -> Tuple[pd.DataFrame, Dict[str, str]]:
+    """Read a session table; raise on an unknown schema, version, column or value."""
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"aggregated interpolated depth field not found: {path}")
+    arrow = pq.read_table(path)
+    metadata = _decode_metadata(arrow.schema)
+    _require_keys(metadata, SESSION_REQUIRED_KEYS, path.name)
+    _require_value(metadata, "schema", SESSION_SCHEMA, path.name)
+    if metadata["schema_version"] not in SUPPORTED_SESSION_SCHEMA_VERSIONS:
+        raise ValueError(f"{path.name}: schema_version {metadata['schema_version']!r} not in "
+                         f"{sorted(SUPPORTED_SESSION_SCHEMA_VERSIONS)}; refusing to decode it on a guess")
+    _require_carried_values(metadata, path.name)
+    table = arrow.to_pandas()
+    if list(table.columns) != list(SESSION_COLUMNS):
+        raise ValueError(f"{path.name}: columns {list(table.columns)} are not exactly "
+                         f"{list(SESSION_COLUMNS)}")
+    _require_columns(table[list(BLOCK_COLUMN_DTYPES)], BLOCK_COLUMN_DTYPES, path.name)
+    blocks: List[dict] = json.loads(metadata["blocks"])
+    known = {b[BLOCK_ORDER_ID_COL] for b in blocks}
+    found = set(table[BLOCK_ORDER_ID_COL].unique().tolist())
+    if not found <= known:
+        raise ValueError(f"{path.name}: block_order_id(s) {sorted(found - known)} are not "
+                         "listed in the metadata")
+    return table, metadata

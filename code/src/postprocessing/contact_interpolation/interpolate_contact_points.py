@@ -145,6 +145,19 @@ class VertexDepths(NamedTuple):
     signed_depth_mm: np.ndarray  # float64, negative = penetrating
 
 
+class AlignedDepths(NamedTuple):
+    """The measured depth of every anchor contact point (:func:`align_measured_depths`).
+
+    ``vertex_id`` and ``signed_depth_mm`` are aligned with the parsed anchor
+    points (cell order, duplicates kept); ``per_vertex`` holds one
+    :class:`VertexDepths` per anchor.
+    """
+
+    vertex_id: np.ndarray  # int64
+    signed_depth_mm: np.ndarray  # float64
+    per_vertex: List[VertexDepths]
+
+
 @dataclass(frozen=True)
 class MeasuredDepths:
     """The depth-field rows of one block, in the depth field's own row order.
@@ -185,7 +198,7 @@ def interpolate_between(
     *,
     start_depths: VertexDepths,
     end_depths: VertexDepths,
-) -> Tuple[List[List[Point]], List[np.ndarray], int]:
+) -> Tuple[List[np.ndarray], List[np.ndarray], int]:
     """Morph ``start_points`` into ``end_points`` over ``n_inner`` rows.
 
     Depth is carried along each path: the vertex a path reaches at fraction
@@ -195,10 +208,11 @@ def interpolate_between(
     order-independent). Every blended depth must lie within the two anchors'
     measured range.
 
-    Returns the ``n_inner`` point lists (vertices sorted by id), the matching
-    ``n_inner`` signed-depth arrays (one per point, same order) and the number
-    of cluster shares that needed the single-vertex rule (see
-    ``surface_morph.nearest_share``).
+    Returns the ``n_inner`` vertex-id arrays (int64, sorted and unique: the
+    vertices the contacts occupy on that row), the matching ``n_inner``
+    signed-depth arrays (one per vertex, same order) and the number of cluster
+    shares that needed the single-vertex rule (see
+    ``surface_morph.nearest_share``). The positions are ``vertices[ids]``.
     """
     if n_inner <= 0:
         return [], [], 0
@@ -222,16 +236,16 @@ def interpolate_between(
     d_target = depths_at_vertices(np.array([p[-1] for p in paths]), *end_depths, "path end")
     blended = blend_path_depths(d_source, d_target, fractions)
 
-    frames: List[List[Point]] = []
+    step_ids: List[np.ndarray] = []
     depths: List[np.ndarray] = []
     for step in range(n_inner):
         # Sorted unique ids: the same vertex list as sorted(set(landed)).
         ids, values = aggregate_by_key(landed[:, step], blended[:, step], DEPTH_AGGREGATE)
         require_depths_within(values, start_depths.signed_depth_mm, end_depths.signed_depth_mm,
                               f"row {step + 1} of {n_inner}")
-        frames.append([tuple(vertices[i]) for i in ids.tolist()])
+        step_ids.append(ids)
         depths.append(values)
-    return frames, depths, morph.empty_share_single_vertex
+    return step_ids, depths, morph.empty_share_single_vertex
 
 
 def align_measured_depths(
@@ -241,7 +255,7 @@ def align_measured_depths(
     measured: MeasuredDepths,
     tree: cKDTree,
     source: str,
-) -> Tuple[np.ndarray, List[VertexDepths]]:
+) -> "AlignedDepths":
     """Attach the measured depth to every contact point of every anchor.
 
     The depth field holds, for each contacting kinect frame, one row per point
@@ -259,8 +273,9 @@ def align_measured_depths(
         source: Names the block in error messages.
 
     Returns:
-        ``(point_depths, per_vertex)``: the signed depth of each parsed point
-        (aligned with ``coords``), and per anchor its :class:`VertexDepths`
+        :class:`AlignedDepths`: the ``vertex_id`` and signed depth of each
+        parsed point (aligned with ``coords``, i.e. the depth-field rows of
+        each frame in file order), and per anchor its :class:`VertexDepths`
         (duplicate vertices reduced by :data:`DEPTH_AGGREGATE`).
 
     Raises:
@@ -320,7 +335,7 @@ def align_measured_depths(
                                        point_depths[offsets[k]:offsets[k + 1]], DEPTH_AGGREGATE))
         for k in range(len(anchor_frames))
     ]
-    return point_depths, per_vertex
+    return AlignedDepths(ids_aligned, point_depths, per_vertex)
 
 
 _DEPTH_CELL = re.compile(r"\[([^\[\]]*)\]")
@@ -368,7 +383,122 @@ def drop_measured_frames(measured: MeasuredDepths, frames: np.ndarray) -> Tuple[
 
 # --------------------------------------------------------------------- driver
 
-def interpolate_contact_column(
+# Columns of the long-form morph table (:class:`ContactMorph`).
+MORPH_ROW_COL = "row"
+MORPH_VERTEX_COL = "vertex_id"
+MORPH_DEPTH_COL = "signed_depth_mm"
+MORPH_MEASURED_COL = "is_measured"
+MORPH_TABLE_COLUMNS = (MORPH_ROW_COL, MORPH_VERTEX_COL, MORPH_DEPTH_COL, MORPH_MEASURED_COL)
+
+
+@dataclass(frozen=True)
+class ContactMorph:
+    """Everything the contact morph of one block produced.
+
+    ``table`` is the long form, the one record both outputs derive from
+    (Decision M of the plan): one row per contact point, columns
+    :data:`MORPH_TABLE_COLUMNS` (``row`` int64 positional row of the block,
+    ``vertex_id`` int64 forearm vertex, ``signed_depth_mm`` float64,
+    ``is_measured`` bool), stably sorted by ``row``.
+
+    * Measured rows (``is_measured``): every contact point of every anchor
+      inside the nerve-recorded span, in the order of its ``contact_points``
+      cell (= the depth-field rows of that frame, in file order), duplicates
+      kept; ``vertex_id`` and depth as measured.
+    * Filled rows: every row of an interpolated gap, one entry per distinct
+      vertex the morph occupies (ids sorted), with the blended depth.
+
+    ``columns`` holds the three string columns of the review harness
+    (``<column>_interpolated``, ``<column>_is_interpolated`` and the depth
+    column), derived from ``table`` by :func:`contact_cells_from_morph`.
+    ``contact_mode`` is the mode the morph used (``None`` when no gap was
+    interpolable, so no mode was needed or detected).
+    """
+
+    columns: pd.DataFrame
+    table: pd.DataFrame
+    counts: GapReasonCounts
+    contact_mode: Optional[str]
+
+
+def _morph_table(rows: Sequence[np.ndarray], ids: Sequence[np.ndarray],
+                 depths: Sequence[np.ndarray], measured: Sequence[np.ndarray]) -> pd.DataFrame:
+    """Concatenate table parts and sort them stably by row."""
+    row = np.concatenate([np.asarray(r, np.int64) for r in rows])
+    vertex = np.concatenate([np.asarray(v, np.int64) for v in ids])
+    depth = np.concatenate([np.asarray(d, np.float64) for d in depths])
+    flag = np.concatenate([np.asarray(m, bool) for m in measured])
+    if not (len(row) == len(vertex) == len(depth) == len(flag)):
+        raise ValueError(f"morph table parts of unequal length ({len(row)}, {len(vertex)}, "
+                         f"{len(depth)}, {len(flag)})")
+    order = np.argsort(row, kind="stable")
+    return pd.DataFrame({MORPH_ROW_COL: row[order], MORPH_VERTEX_COL: vertex[order],
+                         MORPH_DEPTH_COL: depth[order], MORPH_MEASURED_COL: flag[order]})
+
+
+def contact_cells_from_morph(
+    table: pd.DataFrame,
+    n_rows: int,
+    anchor_rows: np.ndarray,
+    anchor_cells: np.ndarray,
+    vertices: np.ndarray,
+    precision: Optional[int],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The review harness's string cells, derived from the morph table.
+
+    Args:
+        table: :attr:`ContactMorph.table`.
+        n_rows: Rows of the block.
+        anchor_rows: The anchors inside the nerve-recorded span.
+        anchor_cells: Their input ``contact_points`` cells, copied verbatim.
+        vertices: The forearm ``vertex_id`` indexes.
+        precision: Decimals of the filled coordinates (``None`` = full).
+
+    Returns:
+        ``(points, depths, is_interpolated)`` over all ``n_rows`` rows. Anchor
+        rows: the input cell (the same string object) and the measured depths
+        of its points in cell order (``[]`` for an anchor without contact).
+        Filled rows: ``vertices[ids]`` serialised at ``precision`` and the
+        blended depths, and the flag True. Every other row: NaN and False.
+
+    Raises:
+        ValueError: if the table is not sorted by row, mixes measured and
+            filled entries on one row, or has measured entries off an anchor
+            (or filled entries on one).
+    """
+    points = np.full(n_rows, np.nan, dtype=object)
+    depth_cells = np.full(n_rows, np.nan, dtype=object)
+    filled = np.zeros(n_rows, dtype=bool)
+    anchor_rows = np.asarray(anchor_rows, dtype=np.int64)
+    points[anchor_rows] = anchor_cells
+    depth_cells[anchor_rows] = "[]"  # an anchor without contact has no table entry
+
+    row = table[MORPH_ROW_COL].to_numpy(np.int64)
+    ids = table[MORPH_VERTEX_COL].to_numpy(np.int64)
+    depths = table[MORPH_DEPTH_COL].to_numpy(np.float64)
+    measured = table[MORPH_MEASURED_COL].to_numpy(bool)
+    if len(row) and (np.diff(row) < 0).any():
+        raise ValueError("morph table is not sorted by row")
+    starts = np.flatnonzero(np.r_[True, row[1:] != row[:-1]]) if len(row) else np.empty(0, np.int64)
+    stops = np.r_[starts[1:], len(row)].astype(np.int64)
+    is_anchor = np.zeros(n_rows, dtype=bool)
+    is_anchor[anchor_rows] = True
+    for a, b in zip(starts.tolist(), stops.tolist()):
+        r = int(row[a])
+        kinds = measured[a:b]
+        if kinds.all() != kinds.any():
+            raise ValueError(f"row {r}: the morph table mixes measured and filled entries")
+        if bool(kinds[0]) != bool(is_anchor[r]):
+            raise ValueError(f"row {r}: {'measured' if kinds[0] else 'filled'} morph entries, "
+                             f"but the row {'is not' if kinds[0] else 'is'} an anchor")
+        depth_cells[r] = serialize_depths(depths[a:b])
+        if not kinds[0]:
+            points[r] = serialize_contact_points(vertices[ids[a:b]], precision=precision)
+            filled[r] = True
+    return points, depth_cells, filled
+
+
+def interpolate_contact_morph(
     frame: pd.DataFrame,
     anchor_rows: np.ndarray,
     anchor_frames: np.ndarray,
@@ -384,13 +514,16 @@ def interpolate_contact_column(
     measured_depths: MeasuredDepths,
     depth_output_column: str,
     source: str,
-) -> Tuple[pd.DataFrame, GapReasonCounts]:
+) -> ContactMorph:
     """Fill the interpolable gaps of ``frame[column]`` along the forearm surface.
 
     Depth is carried with the positions (Decision G of the plan): every point
     of every anchor gets its measured depth (:func:`align_measured_depths`),
     and every filled point the depth blended along its morph path
-    (:func:`interpolate_between`).
+    (:func:`interpolate_between`). The morph is recorded once, as the long-form
+    table of :class:`ContactMorph`; the string columns are derived from it
+    (:func:`contact_cells_from_morph`), so the pipeline stage's parquet (built
+    from the table) and the review CSV (the columns) cannot disagree.
 
     Args:
         frame: One block, rows in file order. Only ``frame[column]`` is read.
@@ -415,17 +548,16 @@ def interpolate_contact_column(
         source: Names the block in error and log messages.
 
     Returns:
-        A frame with ``frame``'s index and three columns:
-        ``<column>_interpolated`` (anchor rows: the input cell, the same string
-        object; filled rows: the morphed contacts; every other row: the input
-        cell, i.e. NaN), ``<column>_is_interpolated`` (bool, True only on
-        filled rows) and ``depth_output_column`` (the signed depth, mm, of each
-        point of ``<column>_interpolated``, in the same order, as
-        ``[d1 d2 ...]``: the measured depths on anchor rows, the blended
-        depths on filled rows, NaN elsewhere), plus the gap-reason counts.
-        Anchor rows outside the nerve-recorded span are treated like other
-        unfilled rows: NaN in both output columns, flag False. The row count
-        is that of ``frame``.
+        :class:`ContactMorph`. Its ``columns`` frame has ``frame``'s index and
+        three columns: ``<column>_interpolated`` (anchor rows: the input cell,
+        the same string object; filled rows: the morphed contacts; every other
+        row: NaN), ``<column>_is_interpolated`` (bool, True only on filled
+        rows) and ``depth_output_column`` (the signed depth, mm, of each point
+        of ``<column>_interpolated``, in the same order, as ``[d1 d2 ...]``:
+        the measured depths on anchor rows, the blended depths on filled rows,
+        NaN elsewhere). Anchor rows outside the nerve-recorded span are treated
+        like other unfilled rows: NaN in both output columns, flag False, and
+        no table entry. The row count is that of ``frame``.
 
     Raises:
         ValueError: on invalid anchors, a row without a nerve time inside the
@@ -461,8 +593,7 @@ def interpolate_contact_column(
     labels = [f"{source}: row {r} (frame {f})" for r, f in zip(rows.tolist(), frames.tolist())]
     coords, offsets = parse_contact_point_cells(cells[rows], labels=labels)
     counts_per_anchor = np.diff(offsets)
-    point_depths, vertex_depths = align_measured_depths(
-        coords, offsets, frames, measured_depths, surface.tree, source)
+    aligned = align_measured_depths(coords, offsets, frames, measured_depths, surface.tree, source)
 
     def anchor_points(k: int) -> np.ndarray:
         return coords[offsets[k]:offsets[k + 1]]
@@ -470,14 +601,14 @@ def interpolate_contact_column(
     # Classify every gap first, so the mode is detected only when needed.
     reasons, to_fill = classify_gaps(rows, frames, counts_per_anchor)
 
-    output = cells.copy()  # anchor cells stay the very same string objects
-    output[span.excluded_rows] = np.nan  # outside the nerve-recorded span: not carried
-    depth_output = np.full(len(cells), np.nan, dtype=object)
-    for k, r in enumerate(rows.tolist()):  # measured depths, in the cell's point order
-        depth_output[r] = serialize_depths(point_depths[offsets[k]:offsets[k + 1]])
-    filled = np.zeros(len(cells), dtype=bool)
+    # Measured entries: every anchor point, in cell order, duplicates kept.
+    part_rows = [np.repeat(rows, counts_per_anchor)]
+    part_ids = [aligned.vertex_id]
+    part_depths = [aligned.signed_depth_mm]
+    part_measured = [np.ones(len(coords), dtype=bool)]
     n_rows_filled = 0
     n_empty_share_gaps = 0
+    mode_used: Optional[str] = None
 
     if to_fill:
         # One decision per block, held for the whole block.
@@ -488,6 +619,7 @@ def interpolate_contact_column(
             )
         else:
             logger.info("  contact mode forced to '%s'", mode)
+        mode_used = mode
         eps = cluster_eps if mode == "multi" else None
 
         for k in to_fill:
@@ -498,27 +630,34 @@ def interpolate_contact_column(
                                 max_surface_distance_mm, f"{where}, endpoint contacts")
             n_inner = r1 - r0 - 1
             try:
-                inner, inner_depths, n_single_vertex = interpolate_between(
+                step_ids, step_depths, n_single_vertex = interpolate_between(
                     surface.vertices, surface.geodesics, surface.tree,
                     start, end, n_inner, cluster_eps=eps, min_cluster_size=min_cluster_size,
-                    start_depths=vertex_depths[k], end_depths=vertex_depths[k + 1],
+                    start_depths=aligned.per_vertex[k], end_depths=aligned.per_vertex[k + 1],
                 )
             except (ValueError, RuntimeError) as exc:
                 raise type(exc)(f"{where}: {exc}") from exc
             n_empty_share_gaps += int(n_single_vertex > 0)
 
-            emitted = []
-            for offset, (points, depths) in enumerate(zip(inner, inner_depths), start=1):
-                output[r0 + offset] = serialize_contact_points(points, precision=precision)
-                depth_output[r0 + offset] = serialize_depths(depths)
-                emitted.append(np.asarray(points, dtype=np.float64).reshape(-1, 3))
-            emitted_coords = np.vstack(emitted)
+            gap_ids = np.concatenate(step_ids)
+            emitted_coords = surface.vertices[gap_ids]
             if precision is not None:
                 emitted_coords = np.round(emitted_coords, precision)  # as written
             require_on_surface(emitted_coords, surface.tree, max_surface_distance_mm,
                                 f"{where}, interpolated contacts")
-            filled[r0 + 1:r1] = True
+            part_rows.append(np.repeat(np.arange(r0 + 1, r1, dtype=np.int64),
+                                       [len(ids) for ids in step_ids]))
+            part_ids.append(gap_ids)
+            part_depths.append(np.concatenate(step_depths))
+            part_measured.append(np.zeros(len(gap_ids), dtype=bool))
             n_rows_filled += n_inner
+
+    table = _morph_table(part_rows, part_ids, part_depths, part_measured)
+    output, depth_output, filled = contact_cells_from_morph(
+        table, len(cells), rows, cells[rows], surface.vertices, precision)
+    if int(filled.sum()) != n_rows_filled:
+        raise RuntimeError(f"{source}: {int(filled.sum())} row(s) flagged interpolated but "
+                           f"{n_rows_filled} row(s) filled")
 
     counts = GapReasonCounts(interpolated=len(to_fill), rows_interpolated=n_rows_filled,
                              empty_share_single_vertex=n_empty_share_gaps,
@@ -539,12 +678,28 @@ def interpolate_contact_column(
             span.no_nerve_time_anchors, _frame_range(span.excluded_frames),
             n_depth_rows_dropped,
         )
-    result = pd.DataFrame(
+    columns = pd.DataFrame(
         {f"{column}_interpolated": output, f"{column}_is_interpolated": filled,
          depth_output_column: depth_output},
         index=frame.index,
     )
-    return result, counts
+    return ContactMorph(columns=columns, table=table, counts=counts, contact_mode=mode_used)
+
+
+def interpolate_contact_column(
+    frame: pd.DataFrame,
+    anchor_rows: np.ndarray,
+    anchor_frames: np.ndarray,
+    surface: SurfaceModel,
+    **options,
+) -> Tuple[pd.DataFrame, GapReasonCounts]:
+    """:func:`interpolate_contact_morph`, returning only ``(columns, counts)``.
+
+    The review harness's entry point; the keyword arguments are those of
+    :func:`interpolate_contact_morph`, all required.
+    """
+    morph = interpolate_contact_morph(frame, anchor_rows, anchor_frames, surface, **options)
+    return morph.columns, morph.counts
 
 
 def _frame_range(frames: np.ndarray) -> str:

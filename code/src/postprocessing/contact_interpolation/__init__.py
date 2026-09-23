@@ -5,11 +5,15 @@ pipeline's fail-fast rules. Only the numpy/pandas/scipy modules are exported
 here, so importing the package does not pull in OpenCV (``review_video``).
 """
 from .interpolate_contact_points import (
+    AlignedDepths,
+    ContactMorph,
     MeasuredDepths,
     VertexDepths,
     align_measured_depths,
+    contact_cells_from_morph,
     interpolate_between,
     interpolate_contact_column,
+    interpolate_contact_morph,
     parse_depth_cells,
     read_measured_depths,
     read_parquet_metadata,
@@ -21,6 +25,13 @@ from .interpolate_depth_field import (
     read_interpolated_depth_field,
     write_interpolated_depth_field,
 )
+from .interpolated_depth_field_io import (
+    read_block_depth_field,
+    read_session_depth_field,
+    write_block_depth_field,
+    write_session_depth_field,
+)
+from .interpolation_params import InterpolationParams
 from .interpolation_rules import (
     GAP_REASONS,
     GapReasonCounts,
@@ -46,9 +57,12 @@ from .surface_morph import (
 )
 
 __all__ = [
+    "AlignedDepths",
+    "ContactMorph",
     "GAP_REASONS",
     "GapReasonCounts",
     "GeodesicCache",
+    "InterpolationParams",
     "MeasuredDepths",
     "MorphPaths",
     "SurfaceModel",
@@ -60,10 +74,12 @@ __all__ = [
     "check_reference_vertex_count",
     "check_vertex_ids_in_range",
     "classify_gaps",
+    "contact_cells_from_morph",
     "clip_anchors_to_nerve_span",
     "detect_contact_mode",
     "interpolate_between",
     "interpolate_contact_column",
+    "interpolate_contact_morph",
     "interpolate_depth_table",
     "load_depth_field",
     "load_forearm_colours",
@@ -72,10 +88,14 @@ __all__ = [
     "parse_contact_point_cells",
     "parse_contact_points",
     "parse_depth_cells",
+    "read_block_depth_field",
     "read_interpolated_depth_field",
     "read_measured_depths",
     "read_parquet_metadata",
+    "read_session_depth_field",
     "serialize_contact_points",
     "serialize_depths",
+    "write_block_depth_field",
     "write_interpolated_depth_field",
+    "write_session_depth_field",
 ]

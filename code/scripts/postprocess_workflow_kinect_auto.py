@@ -43,6 +43,7 @@ from _5_postprocessing import (
     depth_field_path_for_csv,
     project_contacts_onto_forearm,
     center_on_receptive_field,
+    interpolate_contacts_on_forearm,
     deduplicate_forearm_ply,
     deduplicate_contact_depth_field,
     deduplicate_contact_points_csv,
@@ -359,20 +360,77 @@ def center_on_receptive_field_flow(
     )
 
 
+def interpolate_contacts_on_forearm_flow(
+    input_files: List[Path],
+    forearm_ply_path: Path,
+    output_dir: Path,
+    session_id: str,
+    interpolation_options: Dict[str, Any],
+    force_processing: bool = False,
+    *,
+    input_parquets: Optional[List[Path]] = None,
+) -> Tuple[List[Path], List[Path]]:
+    """Fill the contact gaps of every block along the forearm surface.
+
+    ``interpolation_options`` is the task's DAG options block without
+    ``force_processing``; every interpolation option is required there.
+
+    Returns ``(interpolated_csvs, interpolated_depth_fields)``, bound
+    positionally by the stage's ``outputs`` list.
+    """
+    print(f"[{output_dir.name}] Interpolating contacts of {len(input_files)} blocks...")
+    return interpolate_contacts_on_forearm(
+        input_files, forearm_ply_path, output_dir,
+        session_id=session_id,
+        interpolation_options=interpolation_options,
+        input_parquets=input_parquets,
+        force_processing=force_processing,
+    )
+
+
 def aggregate_session_blocks_flow(
     input_files: List[Path],
+    input_parquets: List[Path],
     output_path: Path,
-    forearm_ply_path: Optional[Path] = None,
+    aggregated_parquet_path: Path,
+    forearm_ply_path: Path,
     force_processing: bool = False,
 ) -> Path:
-    """Aggregate all fully-processed block CSVs into one session-level CSV."""
+    """Aggregate the fully processed block CSVs and interpolated depth fields."""
     print(f"[{output_path.name}] Aggregating {len(input_files)} blocks...")
     return aggregate_session_blocks(
         input_paths=input_files,
         output_path=output_path,
+        input_parquets=input_parquets,
+        aggregated_parquet_path=aggregated_parquet_path,
         forearm_ply_path=forearm_ply_path,
         force_processing=force_processing,
     )
+
+
+def _rf_centered_forearm(session_output_dir: Path, pca_forearm: Optional[Path]) -> Path:
+    """``forearm_rf_centered/<name of the PCA forearm>``; raise without a PCA forearm."""
+    if pca_forearm is None:
+        raise ValueError(
+            "calibrate_pca_xyz returned no forearm PLY, so forearm_rf_centered/ has none; "
+            "interpolate_contacts_on_forearm and aggregate_session need it"
+        )
+    return session_output_dir / "forearm_rf_centered" / Path(pca_forearm).name
+
+
+def require_nonempty_list_params(task_name: str, params: Dict[str, Any]) -> None:
+    """Raise if any list parameter of a stage is empty.
+
+    An empty list used to ``continue`` inside ``with executor:``, which let the
+    executor mark the skipped stage completed and the next stage run on the
+    previous stage's outputs. Raising inside the executor marks it FAILED and
+    aborts the session instead (Decision O).
+    """
+    empty = [name for name, value in params.items() if isinstance(value, list) and len(value) == 0]
+    if empty:
+        raise ValueError(
+            f"Empty input list(s) {empty} for task {task_name}; refusing to run or skip it"
+        )
 
 
 # --- Worker Flow ---
@@ -380,18 +438,12 @@ def aggregate_session_blocks_flow(
 def _nonempty_list(paths: Optional[List[Path]]) -> Optional[List[Path]]:
     """Normalise an optional path list so it can never reach the executor empty.
 
-    The stage-execution loop below skips a task **entirely** — CSVs included —
-    when any of its ``list`` parameters has length zero::
-
-        input_lists = [v for v in params.values() if isinstance(v, list)]
-        if any(len(l) == 0 for l in input_lists):
-            continue
-
-    That guard exists to catch an empty *primary* input, but it does not know
-    which parameter is primary.  An empty list of depth field sidecars would
-    therefore silently cancel the whole stage, and the pipeline would carry on
-    with the previous stage's outputs bound to the next stage's inputs — the
-    quietest possible corruption.
+    The stage-execution loop below fails a task when any of its ``list``
+    parameters has length zero (:func:`require_nonempty_list_params`; it used
+    to skip the stage and let the executor mark it completed). That guard
+    exists to catch an empty *primary* input, but it does not know which
+    parameter is primary.  An optional list that is legitimately absent must
+    therefore reach it as ``None``, not ``[]``.
 
     Passing ``None`` instead means "not supplied": every stage derives the
     sidecar paths from its CSV paths in that case and then *requires* them to
@@ -540,16 +592,35 @@ def run_single_session_postprocessing(
             },
             "outputs": ["rf_files", "rf_depth_fields"]
         },
-        # Step 6: Aggregate fully-processed blocks into one session-level CSV
+        # Step 6: Interpolate contact points along the forearm surface (Decision L)
+        {
+            "name": "interpolate_contacts_on_forearm",
+            "func": interpolate_contacts_on_forearm_flow,
+            "params": lambda: {
+                "input_files": context.get("rf_files"),
+                "input_parquets": _nonempty_list(context.get("rf_depth_fields")),
+                "forearm_ply_path": _rf_centered_forearm(session_output_dir,
+                                                         context.get("pca_forearm")),
+                "output_dir": session_output_dir / "blocks_contact_interpolated",
+                "session_id": session_id,
+            },
+            # The whole options block (minus force_processing) is handed over
+            # and validated by the stage: every interpolation option is required.
+            "options_param": "interpolation_options",
+            "outputs": ["interpolated_files", "interpolated_depth_fields"]
+        },
+        # Step 7: Aggregate fully-processed blocks into session-level files
         {
             "name": "aggregate_session",
             "func": aggregate_session_blocks_flow,
             "params": lambda: {
-                "input_files": context.get("rf_files"),
+                "input_files": context.get("interpolated_files"),
+                "input_parquets": context.get("interpolated_depth_fields"),
                 "output_path": session_output_dir / f"{session_id}_semicontrolled_aggregated_session.csv",
-                "forearm_ply_path": session_output_dir / "forearm_rf_centered" / context.get("pca_forearm").name
-                    if context.get("pca_forearm") is not None
-                    else None,
+                "aggregated_parquet_path": session_output_dir / (
+                    f"{session_id}_semicontrolled_aggregated_contact_depth_field_interpolated.parquet"),
+                "forearm_ply_path": _rf_centered_forearm(session_output_dir,
+                                                         context.get("pca_forearm")),
             },
             "outputs": ["aggregated_file"]
         },
@@ -566,15 +637,13 @@ def run_single_session_postprocessing(
             # Retrieve options from DAG handler (e.g. force_processing)
             options = dag_handler.get_task_options(task_name)
             
-            # Resolve parameters lazily from context
+            # Resolve parameters lazily from context. A failure raises inside
+            # the executor, which records it and aborts the session; it must
+            # never `continue`, which would mark the stage completed.
             try:
                 params = stage["params"]()
             except KeyError as e:
-                 executor.error_msg = f"Missing dependency in context: {e}"
-                 print(f"❌ {executor.error_msg}")
-                 # Logic for failure inside executor context usually requires setting the error 
-                 # and allowing the __exit__ to handle logging
-                 continue
+                raise KeyError(f"Missing dependency in context for {task_name}: {e}") from e
 
             # Inject options into params when supported by the flow
             if 'force_processing' in options:
@@ -583,17 +652,16 @@ def run_single_session_postprocessing(
                 params['monitor'] = options['monitor']
             if 'epsilon' in options:
                 params['epsilon'] = options['epsilon']
-            
-            # Validation: Check if list inputs are empty
-            # Note: We must exclude 'configs' from this check if configs are not lists of files, 
-            # though in this architecture they are a List[KinectConfig], so len() check is valid.
+            if "options_param" in stage:
+                params[stage["options_param"]] = {
+                    key: value for key, value in options.items() if key != "force_processing"
+                }
+
             # Every optional path list above is routed through _nonempty_list(),
-            # which yields None rather than [] — see its docstring: an empty list
-            # here silently cancels the entire stage, CSVs and all.
-            input_lists = [v for v in params.values() if isinstance(v, list)]
-            if any(len(l) == 0 for l in input_lists):
-                 print(f"⚠️ Warning: Empty input list for task {task_name}. Skipping execution.")
-                 continue
+            # which yields None rather than []; an empty required list (the
+            # CSVs, the session configs) raises inside the executor, so the
+            # stage is marked FAILED, never completed while skipped.
+            require_nonempty_list_params(task_name, params)
 
             result = stage["func"](**params)
 
@@ -665,17 +733,33 @@ def run_batch_postprocessing(
     
     logging.info("🚀 Starting postprocessing batch in SEQUENTIAL mode.")
 
+    # A failed session does not stop the batch: the remaining sessions still
+    # run, then the failures are summarised and the batch raises (Decision O).
+    failures: Dict[str, str] = {}
     for session_id, session_configs in session_map.items():
         dag_handler_instance = dag_handler_template.copy()
+        try:
+            result = run_single_session_postprocessing(
+                session_id=session_id,
+                session_configs=session_configs,
+                dag_handler=dag_handler_instance,
+                monitor_queue=monitor_queue,
+                report_file_path=report_file_path
+            )
+        except Exception as exc:
+            logging.error("Session %s raised:\n%s", session_id, traceback.format_exc())
+            failures[session_id] = f"{type(exc).__name__}: {exc}"
+            continue
+        if result.get("status") != "success":
+            failures[session_id] = str(result.get("error"))
 
-        run_single_session_postprocessing(
-            session_id=session_id,
-            session_configs=session_configs,
-            dag_handler=dag_handler_instance,
-            monitor_queue=monitor_queue,
-            report_file_path=report_file_path
+    if failures:
+        summary = "\n".join(f"  {sid}: {error}" for sid, error in failures.items())
+        logging.error("%d of %d session(s) failed:\n%s", len(failures), len(session_map), summary)
+        raise RuntimeError(
+            f"{len(failures)} of {len(session_map)} postprocessing session(s) failed: "
+            f"{sorted(failures)}"
         )
-
     logging.info("✅ All postprocessing tasks finished.")
 
 # --- Main ---

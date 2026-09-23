@@ -1,0 +1,683 @@
+"""Tests of the canonical postprocessing stage ``interpolate_contacts_on_forearm``.
+
+Phase 5 of docs/development/plans/active/contact-interpolation-import.md
+(Decisions L-P). Synthetic fixtures only:
+
+* the stage outputs of one block: the CSV (the input plus one flag column),
+  the byte copy of the measured sidecar, the interpolated depth field (schema
+  ``contact_depth_field_interpolated`` v2) and its reader, CSV <-> parquet
+  consistency, verbatim measured rows, the nerve-span exclusion and the zero
+  head (Decision P);
+* the review harness's outputs stay byte-identical after the morph refactor;
+* ``aggregate_session`` (Decision N) and its raises;
+* the workflow's empty-list guard and batch failure summary (Decision O), and
+  the stage order of the workflow script against its DAG YAML.
+"""
+from __future__ import annotations
+
+import ast
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+pytest.importorskip("pyarrow")
+pytest.importorskip("plyfile")
+
+import pyarrow as pa  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "code" / "src"
+SCRIPTS_DIR = REPO_ROOT / "code" / "scripts"
+WORKFLOW_SCRIPT = SCRIPTS_DIR / "postprocess_workflow_kinect_auto.py"
+WORKFLOW_YAML = REPO_ROOT / "configs" / "postprocess_workflow_kinect_auto_dag.yaml"
+REVIEW_YAML = REPO_ROOT / "configs" / "contact_interpolation_review_dag.yaml"
+for _p in (SRC_DIR, SCRIPTS_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+
+def _load_module(name: str, path: Path):
+    """Load one module from its file, bypassing a heavy package ``__init__``."""
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+# conftest stubs the 'utils' package root; load the real leaf the stage uses.
+_load_module("utils.should_process_task", SRC_DIR / "utils" / "should_process_task.py")
+
+from postprocessing.contact_interpolation import (  # noqa: E402
+    InterpolationParams,
+    build_surface_model,
+    read_block_depth_field,
+    read_session_depth_field,
+)
+from postprocessing.contact_interpolation.interpolation_rules import (  # noqa: E402
+    clip_anchors_to_nerve_span,
+    nerve_recorded_span,
+)
+from postprocessing.contact_interpolation.pipeline_stage import (  # noqa: E402
+    BlockStageOutputs,
+    interpolate_block_on_forearm,
+)
+from postprocessing.depth_field_stage_io import (  # noqa: E402
+    depth_field_path_for_csv,
+    interpolated_depth_field_path_for_csv,
+)
+
+# ------------------------------------------------------------ synthetic block
+
+ROWS_PER_GAP = 33
+GRID_X, GRID_Y = 24, 5
+SPACING = 1.37
+X0, Y0, Z0 = -3.21, 0.46, 12.083
+# Per anchor: grid points in cell order (a repeat = a duplicate contact point).
+ANCHORS = [
+    [],                                   # frame 20: no contact
+    [(2, 2)],                             # 21: onset gap before
+    [(4, 2), (4, 2)],                     # 22: duplicate point
+    [(7, 2), (8, 2)],                     # 23
+    [(11, 2), (11, 3)],                   # 24
+    [(13, 2)],                            # 26: frame skip before
+    [(15, 2), (16, 2), (16, 3)],          # 27
+    [],                                   # 28: offset gap before
+    [(18, 2)],                            # 29
+    [(20, 2)],                            # 30
+]
+FRAMES = [20, 21, 22, 23, 24, 26, 27, 28, 29, 30]
+PARAMS = InterpolationParams(k_neighbours=8, cluster_eps_mm=4.0, min_cluster_size=3,
+                             contact_mode="auto", precision_decimals=1,
+                             max_surface_distance_mm=15.0, geodesic_cache_sources=50)
+# SHA-256 of the review harness's interpolated CSV for build_block(), written by
+# the code before the morph table refactor (Decision M): the review outputs must
+# not change.
+REVIEW_CSV_SHA256 = {
+    "default": "15ba5ca0a7c94f71c0bced6858da04f48e5a175d2c563c81e2beee250bb239ec",
+    "nan_tail_40": "c88fe586637f27bc7daa3f3dd378e386c6e7833019153c320dc8996a2c7cbf28",
+}
+
+
+def strip_vertices() -> np.ndarray:
+    xs, ys = np.meshgrid(np.arange(GRID_X + 1) * SPACING + X0, np.arange(GRID_Y + 1) * SPACING + Y0)
+    zs = Z0 + 0.05 * np.sin(xs)
+    return np.column_stack([xs.ravel(), ys.ravel(), zs.ravel()])
+
+
+def vid(ix: int, iy: int) -> int:
+    return iy * (GRID_X + 1) + ix
+
+
+def depth_of(frame: int, j: int) -> float:
+    return -(0.25 + 0.5 * (frame % 5) + 0.125 * j)
+
+
+def build_block(directory: Path, *, session="S", block="01", lead=3, tail=2,
+                zero_head=0, nan_tail_rows=0, time_start=0.5, meta_overrides=None):
+    """A ``blocks_rf_centered``-like block: CSV + measured sidecar + forearm PLY.
+
+    The first ``zero_head`` rows get a nerve time of exactly 0.0 (anchors among
+    them included); the last ``nan_tail_rows`` rows get a NaN nerve time. Returns
+    ``(csv, parquet, ply, vertices)``.
+    """
+    import plyfile
+
+    vertices = strip_vertices()
+    directory.mkdir(parents=True, exist_ok=True)
+    ply = directory / f"{session}_forearm.ply"
+    data = np.array([tuple(v) for v in vertices], dtype=[("x", "f8"), ("y", "f8"), ("z", "f8")])
+    plyfile.PlyData([plyfile.PlyElement.describe(data, "vertex")]).write(str(ply))
+
+    n_rows = lead + (len(ANCHORS) - 1) * (ROWS_PER_GAP + 1) + 1 + tail
+    contact = np.full(n_rows, np.nan, dtype=object)
+    frame_index = np.full(n_rows, np.nan)
+    records = []
+    for k, (points, f) in enumerate(zip(ANCHORS, FRAMES)):
+        row = lead + k * (ROWS_PER_GAP + 1)
+        coords = [vertices[vid(*p)] for p in points]
+        contact[row] = "[" + " ".join(f"[{x:.1f} {y:.1f} {z:.1f}]" for x, y, z in coords) + "]"
+        frame_index[row] = f
+        for j, p in enumerate(points):
+            records.append((f, vid(*p), depth_of(f, j)))
+    times = time_start + np.arange(n_rows) / 1000.0
+    times[:zero_head] = 0.0
+    if nan_tail_rows:
+        times[-nan_tail_rows:] = np.nan
+    frame = pd.DataFrame({
+        "time_nerve": times,
+        "frame_index": frame_index,
+        "contact_points": contact,
+        "Nerve_spike": (np.arange(n_rows) % 7 == 0).astype(int),
+        "contact_depth": np.where(pd.isna(frame_index), np.nan, 1.23456789),
+    })
+    stem = f"{session}_semicontrolled_block-order-{block}"
+    csv = directory / f"{stem}_merged_data_pca-xyz.csv"
+    frame.to_csv(csv, index=False)
+
+    f = np.array([r[0] for r in records], np.int32)
+    v = np.array([r[1] for r in records], np.int32)
+    # Measured positions are not exactly the vertices (as on real data).
+    xyz = (vertices[v.astype(np.int64)] + 0.01).astype(np.float32)
+    table = pd.DataFrame({"frame_index": f, "time_s": f / 30.0, "x": xyz[:, 0], "y": xyz[:, 1],
+                          "z": xyz[:, 2], "signed_depth_mm": np.array([r[2] for r in records]),
+                          "vertex_id": v})
+    meta = {"schema_version": "2", "coordinate_space": "pca_calibrated", "units": "mm",
+            "sign_convention": "negative_is_penetrating",
+            "produced_by": "compute_somatosensory_characteristics",
+            "pipeline_stage": "postprocessing", "reference_ply": ply.name,
+            "reference_ply_vertex_count": str(len(vertices)), "dedup_epsilon": "0.5",
+            **(meta_overrides or {})}
+    parquet = depth_field_path_for_csv(csv)
+    arrow = pa.Table.from_pandas(table, preserve_index=False)
+    pq.write_table(arrow.replace_schema_metadata(meta), parquet)
+    return csv, parquet, ply, vertices
+
+
+def _surface(vertices):
+    return build_surface_model(vertices, k=PARAMS.k_neighbours,
+                               max_cached_sources=PARAMS.geodesic_cache_sources)
+
+
+def _outputs(csv: Path, parquet: Path, out_dir: Path) -> BlockStageOutputs:
+    out_csv = out_dir / csv.name
+    return BlockStageOutputs(csv=out_csv, depth_field=out_dir / parquet.name,
+                             interpolated_depth_field=interpolated_depth_field_path_for_csv(out_csv),
+                             report=out_dir / f"{csv.stem}_interpolation_report.json")
+
+
+def run_stage(tmp_path: Path, **block_kwargs):
+    csv, parquet, ply, vertices = build_block(tmp_path / "blocks_rf_centered", **block_kwargs)
+    outputs = _outputs(csv, parquet, tmp_path / "blocks_contact_interpolated")
+    counts = interpolate_block_on_forearm(csv, parquet, ply, _surface(vertices), PARAMS, outputs,
+                                          session="S", block="block-order-01")
+    return csv, parquet, ply, vertices, outputs, counts
+
+
+def review_cells(csv: Path, parquet: Path, ply: Path, vertices, out_dir: Path) -> pd.DataFrame:
+    """The review harness's interpolated CSV for the same block."""
+    from postprocessing.contact_interpolation.review_tasks import interpolate_block_contacts
+
+    out = out_dir / "review.csv"
+    interpolate_block_contacts(csv, parquet, ply, _surface(vertices), PARAMS, out,
+                               out_dir / "review.json", session="S", block="block-order-01")
+    return out
+
+
+# ------------------------------------------------------------- stage outputs
+
+def test_stage_csv_is_the_input_plus_one_flag_column(tmp_path):
+    csv, _, _, _, outputs, counts = run_stage(tmp_path)
+    source_lines = csv.read_bytes().decode("utf-8").splitlines(keepends=True)
+    out_lines = outputs.csv.read_bytes().decode("utf-8").splitlines(keepends=True)
+    assert len(out_lines) == len(source_lines)
+    for src, out in zip(source_lines, out_lines):
+        body = src.rstrip("\r\n")
+        assert out.startswith(body + ",")  # every input byte kept
+        assert out[len(body) + 1:].rstrip("\r\n") in (
+            ("contact_points_is_interpolated",) if src is source_lines[0] else ("True", "False"))
+        assert out.endswith(src[len(body):])  # same terminator
+
+    written = pd.read_csv(outputs.csv, dtype={"contact_points": object})
+    original = pd.read_csv(csv, dtype={"contact_points": object})
+    assert list(written.columns) == list(original.columns) + ["contact_points_is_interpolated"]
+    assert written["contact_points_is_interpolated"].dtype == bool
+    pd.testing.assert_series_equal(written["contact_points"], original["contact_points"])
+    assert int(written["contact_points_is_interpolated"].sum()) == counts.rows_interpolated == 165
+    # Anchors are never flagged.
+    assert not written.loc[original["frame_index"].notna(), "contact_points_is_interpolated"].any()
+
+
+def test_stage_copies_the_measured_sidecar_byte_for_byte(tmp_path):
+    _, parquet, _, _, outputs, _ = run_stage(tmp_path)
+    assert outputs.depth_field.name == parquet.name
+    assert outputs.depth_field.read_bytes() == parquet.read_bytes()
+    # The new folder keeps the CSV <-> sidecar pairing.
+    assert depth_field_path_for_csv(outputs.csv) == outputs.depth_field
+
+
+def test_interpolated_depth_field_name():
+    csv = Path("x/S_semicontrolled_block-order-01_merged_data_pca-xyz.csv")
+    assert interpolated_depth_field_path_for_csv(csv).name == (
+        "S_semicontrolled_block-order-01_contact_depth_field_interpolated_pca-xyz.parquet")
+    with pytest.raises(ValueError):
+        interpolated_depth_field_path_for_csv(Path("x/unrelated.csv"))
+
+
+def test_interpolated_depth_field_schema_and_metadata(tmp_path):
+    csv, parquet, _, vertices, outputs, counts = run_stage(tmp_path)
+    table, meta = read_block_depth_field(outputs.interpolated_depth_field)
+    assert list(table.columns) == ["row", "time_nerve", "x", "y", "z", "signed_depth_mm",
+                                   "vertex_id", "is_measured"]
+    assert [str(t) for t in table.dtypes] == ["int32", "float64", "float32", "float32", "float32",
+                                              "float64", "int32", "bool"]
+    assert meta["schema"] == "contact_depth_field_interpolated" and meta["schema_version"] == "2"
+    assert meta["source_schema_version"] == "2"
+    source_meta = {k.decode(): v.decode() for k, v in pq.read_schema(parquet).metadata.items()}
+    for key in ("coordinate_space", "reference_ply", "reference_ply_vertex_count",
+                "dedup_epsilon", "units", "sign_convention", "pipeline_stage"):
+        assert meta[key] == source_meta[key]  # carried, not restamped
+    assert meta["coordinate_space"] == "pca_calibrated"
+    assert json.loads(meta["gap_counts"]) == counts.as_dict()
+    assert "empty_share_single_vertex" in json.loads(meta["gap_counts"])
+    assert "no_nerve_time_rows" in json.loads(meta["gap_counts"])
+    assert meta["contact_mode"] == "single" and meta["source_commit"] == "e4c2649"
+    assert meta["merged_csv"] == csv.name
+    assert meta["param_k_neighbours"] == "8" and meta["param_contact_mode"] == "auto"
+    times = pd.read_csv(csv)["time_nerve"].to_numpy()
+    np.testing.assert_array_equal(table["time_nerve"].to_numpy(), times[table["row"].to_numpy()])
+    report = json.loads(outputs.report.read_text())
+    assert report["gap_counts"] == counts.as_dict() and report["source_commit"] == "e4c2649"
+
+
+def _rewrite_metadata(path: Path, **changes):
+    arrow = pq.read_table(path)
+    meta = {**{k.decode(): v.decode() for k, v in arrow.schema.metadata.items()}, **changes}
+    pq.write_table(arrow.replace_schema_metadata(meta), path)
+
+
+@pytest.mark.parametrize("changes, message", [
+    ({"schema_version": "3"}, "schema_version"),
+    ({"schema_version": "1"}, "schema_version"),
+    ({"schema": "contact_depth_field"}, "schema"),
+    ({"coordinate_space": "kinect_native"}, "coordinate_space"),
+    ({"units": "m"}, "units"),
+    ({"contact_mode": "both"}, "contact_mode"),
+])
+def test_interpolated_depth_field_reader_raises_on_unknown_values(tmp_path, changes, message):
+    _, _, _, _, outputs, _ = run_stage(tmp_path)
+    _rewrite_metadata(outputs.interpolated_depth_field, **changes)
+    with pytest.raises(ValueError, match=message):
+        read_block_depth_field(outputs.interpolated_depth_field)
+
+
+def test_interpolated_depth_field_reader_raises_on_a_wrong_dtype(tmp_path):
+    _, _, _, _, outputs, _ = run_stage(tmp_path)
+    arrow = pq.read_table(outputs.interpolated_depth_field)
+    arrow = arrow.set_column(0, "row", arrow.column("row").cast(pa.int64()))
+    pq.write_table(arrow, outputs.interpolated_depth_field)
+    with pytest.raises(ValueError, match="dtype"):
+        read_block_depth_field(outputs.interpolated_depth_field)
+
+
+def test_measured_rows_are_the_sidecar_rows_verbatim_with_duplicates(tmp_path):
+    csv, parquet, _, _, outputs, _ = run_stage(tmp_path)
+    table, _ = read_block_depth_field(outputs.interpolated_depth_field)
+    measured = table[table["is_measured"]].reset_index(drop=True)
+    source = pq.read_table(parquet).to_pandas()
+    frame = pd.read_csv(csv)
+    row_of_frame = {int(f): r for r, f in zip(np.flatnonzero(frame["frame_index"].notna()),
+                                              frame["frame_index"].dropna())}
+    assert len(measured) == len(source)
+    np.testing.assert_array_equal(measured["row"], [row_of_frame[f] for f in source["frame_index"]])
+    for column in ("x", "y", "z", "signed_depth_mm", "vertex_id"):
+        np.testing.assert_array_equal(measured[column].to_numpy(), source[column].to_numpy())
+    # The duplicate point of frame 22 is kept as two rows.
+    dup = measured[measured["row"] == row_of_frame[22]]
+    assert len(dup) == 2 and dup["vertex_id"].nunique() == 1
+
+
+def test_parquet_and_csv_describe_the_same_contacts(tmp_path):
+    """Per row: flagged rows = filled rows; vertex sets = the review harness's cells."""
+    from postprocessing.contact_interpolation import parse_contact_point_cells
+
+    csv, parquet, ply, vertices, outputs, _ = run_stage(tmp_path)
+    table, _ = read_block_depth_field(outputs.interpolated_depth_field)
+    flags = pd.read_csv(outputs.csv)["contact_points_is_interpolated"].to_numpy()
+    filled = table[~table["is_measured"]]
+    np.testing.assert_array_equal(np.flatnonzero(flags), np.unique(filled["row"]))
+    assert not filled.duplicated(["row", "vertex_id"]).any()  # unique (row, vertex)
+
+    review = pd.read_csv(review_cells(csv, parquet, ply, vertices, tmp_path))
+    for row, group in filled.groupby("row"):
+        cell = review.loc[row, "contact_points_interpolated"]
+        coords, _ = parse_contact_point_cells([cell], [f"row {row}"])
+        expected = np.round(vertices[group["vertex_id"].to_numpy()], 1)
+        assert sorted(map(tuple, coords)) == sorted(map(tuple, expected))
+        depths = np.array(review.loc[row, "contact_depths_interpolated"].strip("[]").split(),
+                          dtype=np.float64)
+        np.testing.assert_array_equal(depths, group["signed_depth_mm"].to_numpy())
+        # Filled positions are the vertices themselves.
+        np.testing.assert_array_equal(
+            group[["x", "y", "z"]].to_numpy(),
+            vertices[group["vertex_id"].to_numpy()].astype(np.float32))
+    measured = table[table["is_measured"]]
+    counts = measured.groupby("row").size()
+    for row, n in counts.items():
+        cell = pd.read_csv(csv).loc[row, "contact_points"]
+        assert n == len(parse_contact_point_cells([cell], ["r"])[0])
+
+
+@pytest.mark.parametrize("kwargs, key", [({}, "default"), ({"nan_tail_rows": 40}, "nan_tail_40")])
+def test_review_outputs_are_byte_identical_after_the_refactor(tmp_path, kwargs, key):
+    csv, parquet, ply, vertices = build_block(tmp_path / "blocks_rf_centered", **kwargs)
+    out = review_cells(csv, parquet, ply, vertices, tmp_path)
+    assert hashlib.sha256(out.read_bytes()).hexdigest() == REVIEW_CSV_SHA256[key]
+
+
+def test_rows_outside_the_nerve_span_are_not_emitted(tmp_path):
+    csv, _, _, _, outputs, counts = run_stage(tmp_path, nan_tail_rows=40)
+    frame = pd.read_csv(csv)
+    first_nan = int(np.flatnonzero(frame["time_nerve"].isna())[0])
+    table, meta = read_block_depth_field(outputs.interpolated_depth_field)
+    assert table["row"].max() < first_nan
+    assert (counts.no_nerve_time_rows, counts.no_nerve_time_anchors) == (40, 2)
+    assert json.loads(meta["gap_counts"])["no_nerve_time_rows"] == 40
+    flags = pd.read_csv(outputs.csv)["contact_points_is_interpolated"]
+    assert not flags.iloc[first_nan:].any()
+
+
+# ---------------------------------------------------------------- zero head
+
+def test_zero_head_counts_as_no_nerve_time():
+    times = np.r_[np.zeros(5), 2.6e-05 + np.arange(10) / 1000.0]
+    assert nerve_recorded_span(times, "b") == (5, 15)
+    rows, frames = np.array([2, 7, 12]), np.array([1, 2, 3])
+    span = clip_anchors_to_nerve_span(times, rows, frames, "b")
+    assert span.rows.tolist() == [7, 12] and span.excluded_frames.tolist() == [1]
+    assert (span.no_nerve_time_rows, span.no_nerve_time_anchors) == (5, 1)
+
+
+def test_zero_head_after_a_nan_head_and_with_a_nan_tail():
+    times = np.r_[np.full(2, np.nan), np.zeros(3), 1.0 + np.arange(4), np.full(3, np.nan)]
+    assert nerve_recorded_span(times, "b") == (5, 9)
+
+
+def test_a_single_leading_zero_is_an_ordinary_first_sample():
+    times = np.arange(10) / 1000.0  # starts at exactly 0.0
+    assert nerve_recorded_span(times, "b") == (0, 10)
+
+
+@pytest.mark.parametrize("times, match", [
+    (np.r_[0.5, 0.6, 0.0, 0.0, 0.7, 0.8], "zero run"),              # zeros mid-block
+    (np.r_[0.5, 0.6, 0.7, 0.0, 0.0], "zero run"),                   # zeros at the tail
+    (np.r_[0.0, 0.0, 0.3, 0.2, 0.4], "strictly increasing"),        # head, then not increasing
+    (np.r_[0.0, 0.0, -0.1, 0.1], "strictly increasing"),            # head, then negative
+    (np.zeros(4), "0.0"),                                           # nothing but zeros
+])
+def test_zero_run_elsewhere_raises(times, match):
+    with pytest.raises(ValueError, match=match):
+        nerve_recorded_span(times, "b")
+
+
+def test_stage_on_a_zero_head_block(tmp_path):
+    # Anchors at rows 3 (frame 20, no contact), 37 (frame 21), 71 (frame 22), ...
+    _, _, _, _, outputs, counts = run_stage(tmp_path / "short", zero_head=3)
+    assert (counts.no_nerve_time_rows, counts.no_nerve_time_anchors) == (3, 0)
+    _, _, _, _, head_outputs, head = run_stage(tmp_path / "long", zero_head=40)
+    # The head covers the anchors of frames 20 and 21: the gap 21 -> 22 is no
+    # longer formed and frame 21's measured rows are not emitted.
+    assert (head.no_nerve_time_rows, head.no_nerve_time_anchors) == (40, 2)
+    assert head.interpolated == counts.interpolated - 1
+    assert head.onset == counts.onset - 1  # the onset gap 20 -> 21 went with them
+    table, meta = read_block_depth_field(head_outputs.interpolated_depth_field)
+    assert table["row"].min() == 71 and (table["time_nerve"] > 0).all()
+    assert json.loads(meta["gap_counts"])["no_nerve_time_anchors"] == 2
+    flags = pd.read_csv(head_outputs.csv)["contact_points_is_interpolated"]
+    assert not flags.iloc[:71].any()
+
+
+# ------------------------------------------------------------- stage driver
+
+def _driver():
+    return _load_module("_5_postprocessing_interpolate_contacts_on_forearm",
+                        SCRIPTS_DIR / "_5_postprocessing" / "interpolate_contacts_on_forearm.py")
+
+
+def _options(**changes):
+    return {**{"k_neighbours": 8, "cluster_eps_mm": 4.0, "min_cluster_size": 3,
+               "contact_mode": "auto", "precision_decimals": 1,
+               "max_surface_distance_mm": 15.0, "geodesic_cache_sources": 50}, **changes}
+
+
+def test_driver_writes_all_outputs_and_is_idempotent(tmp_path):
+    driver = _driver()
+    csv, parquet, ply, _ = build_block(tmp_path / "blocks_rf_centered")
+    out_dir = tmp_path / "blocks_contact_interpolated"
+    csvs, parquets = driver.interpolate_contacts_on_forearm(
+        [csv], ply, out_dir, session_id="S", interpolation_options=_options(),
+        force_processing=False)
+    assert csvs == [out_dir / csv.name]
+    assert parquets == [interpolated_depth_field_path_for_csv(out_dir / csv.name)]
+    expected = {csv.name, parquet.name, parquets[0].name,
+                f"{csv.stem}_interpolation_report.json"}
+    assert {p.name for p in out_dir.iterdir()} == expected
+    stamp = parquets[0].stat().st_mtime_ns
+    driver.interpolate_contacts_on_forearm([csv], ply, out_dir, session_id="S",
+                                           interpolation_options=_options(),
+                                           force_processing=False)
+    assert parquets[0].stat().st_mtime_ns == stamp  # up to date: not rewritten
+
+
+@pytest.mark.parametrize("options, error", [
+    (_options(k_neighbours=None), KeyError),
+    ({k: v for k, v in _options().items() if k != "contact_mode"}, KeyError),
+    (_options(extra=1), KeyError),
+    (_options(k_neighbours=True), TypeError),
+    (_options(cluster_eps_mm="4"), TypeError),
+    (_options(contact_mode="both"), ValueError),
+    (_options(max_surface_distance_mm=0.0), ValueError),
+])
+def test_driver_rejects_invalid_options(tmp_path, options, error):
+    csv, _, ply, _ = build_block(tmp_path / "blocks_rf_centered")
+    with pytest.raises(error):
+        _driver().interpolate_contacts_on_forearm([csv], ply, tmp_path / "out", session_id="S",
+                                                  interpolation_options=options,
+                                                  force_processing=False)
+
+
+def test_driver_raises_on_no_block_and_missing_inputs(tmp_path):
+    driver = _driver()
+    csv, parquet, ply, _ = build_block(tmp_path / "blocks_rf_centered")
+    with pytest.raises(ValueError, match="no block CSV"):
+        driver.interpolate_contacts_on_forearm([], ply, tmp_path / "out", session_id="S",
+                                               interpolation_options=_options(),
+                                               force_processing=False)
+    parquet.unlink()
+    with pytest.raises(FileNotFoundError):
+        driver.interpolate_contacts_on_forearm([csv], ply, tmp_path / "out", session_id="S",
+                                               interpolation_options=_options(),
+                                               force_processing=False)
+
+
+def test_shipped_options_match_the_review_options():
+    from ruamel.yaml import YAML
+
+    yaml = YAML(typ="rt")
+    stage = dict(yaml.load(WORKFLOW_YAML.read_text(encoding="utf-8"))["tasks"]
+                 ["interpolate_contacts_on_forearm"]["options"])
+    review = dict(yaml.load(REVIEW_YAML.read_text(encoding="utf-8"))["tasks"]
+                  ["interpolate_contacts"]["options"])
+    assert stage.pop("force_processing") is False
+    review.pop("force_processing")
+    assert stage == review
+    InterpolationParams.from_options(stage, "shipped")  # every option present and valid
+
+
+# ---------------------------------------------------------- aggregate_session
+
+def _aggregate_module():
+    return _load_module("_4_merging_aggregate_blocks_session",
+                        SCRIPTS_DIR / "_4_merging" / "aggregate_blocks_session.py")
+
+
+def _two_block_session(tmp_path: Path):
+    driver = _driver()
+    blocks_dir = tmp_path / "blocks_rf_centered"
+    inputs = [build_block(blocks_dir, block=b)[:3] for b in ("01", "04")]
+    ply = inputs[0][2]
+    csvs, parquets = driver.interpolate_contacts_on_forearm(
+        [i[0] for i in inputs], ply, tmp_path / "blocks_contact_interpolated", session_id="S",
+        interpolation_options=_options(), force_processing=False)
+    return csvs, parquets, ply
+
+
+def test_aggregate_session_concatenates_csvs_and_depth_fields(tmp_path):
+    aggregate = _aggregate_module()
+    csvs, parquets, ply = _two_block_session(tmp_path)
+    out_csv = tmp_path / "S_semicontrolled_aggregated_session.csv"
+    out_parquet = tmp_path / "S_semicontrolled_aggregated_contact_depth_field_interpolated.parquet"
+    aggregate.aggregate_session_blocks(csvs, out_csv, input_parquets=parquets,
+                                       aggregated_parquet_path=out_parquet, forearm_ply_path=ply)
+    merged = pd.read_csv(out_csv, dtype={"block_order_id": str})
+    blocks = [pd.read_csv(p) for p in csvs]
+    assert len(merged) == sum(len(b) for b in blocks)
+    assert merged["block_order_id"].tolist() == ["01"] * len(blocks[0]) + ["04"] * len(blocks[1])
+    assert set(merged["source_block_file"]) == {p.name for p in csvs}
+    assert "contact_points_is_interpolated" in merged.columns
+
+    table, meta = read_session_depth_field(out_parquet)
+    per_block = [read_block_depth_field(p)[0] for p in parquets]
+    assert len(table) == sum(len(t) for t in per_block)
+    assert table["block_order_id"].tolist() == ["01"] * len(per_block[0]) + ["04"] * len(per_block[1])
+    assert set(table["source_block_file"]) == {p.name for p in parquets}
+    np.testing.assert_array_equal(table.loc[table["block_order_id"] == "04", "row"].to_numpy(),
+                                  per_block[1]["row"].to_numpy())  # row kept per block
+    listed = json.loads(meta["blocks"])
+    assert [b["block_order_id"] for b in listed] == ["01", "04"]
+    assert all("gap_counts" in b and b["n_rows"] > 0 for b in listed)
+    assert meta["coordinate_space"] == "pca_calibrated"
+    assert (tmp_path / "S_forearm.ply").read_bytes() == ply.read_bytes()
+
+    stamp = out_parquet.stat().st_mtime_ns
+    aggregate.aggregate_session_blocks(csvs, out_csv, input_parquets=parquets,
+                                       aggregated_parquet_path=out_parquet, forearm_ply_path=ply)
+    assert out_parquet.stat().st_mtime_ns == stamp  # up to date, PLY copy included
+
+
+def test_aggregate_session_raises_instead_of_skipping(tmp_path):
+    aggregate = _aggregate_module()
+    csvs, parquets, ply = _two_block_session(tmp_path)
+    out_csv = tmp_path / "S_semicontrolled_aggregated_session.csv"
+    out_parquet = tmp_path / "S_agg.parquet"
+
+    def run(inputs=csvs, sidecars=parquets, forearm=ply, force=True):
+        aggregate.aggregate_session_blocks(inputs, out_csv, input_parquets=sidecars,
+                                           aggregated_parquet_path=out_parquet,
+                                           forearm_ply_path=forearm, force_processing=force)
+
+    with pytest.raises(ValueError, match="no block CSV"):
+        run(inputs=[], sidecars=[])
+    with pytest.raises(FileNotFoundError, match="forearm PLY"):
+        run(forearm=tmp_path / "missing.ply")
+    renamed = csvs[1].with_name("S_semicontrolled_block_merged_data_pca-xyz.csv")
+    csvs[1].rename(renamed)
+    with pytest.raises(ValueError, match="block-order-NN"):
+        run(inputs=[csvs[0], renamed])
+    renamed.rename(csvs[1])
+    csvs[1].write_bytes(b"\xff\xfe\x00 not a csv \x00")
+    with pytest.raises(RuntimeError, match="failed to read block"):
+        run()
+
+
+# ----------------------------------------------------------------- workflow
+
+def _stage_names_in_script() -> list:
+    tree = ast.parse(WORKFLOW_SCRIPT.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "pipeline_stages" for t in node.targets):
+            names = []
+            for element in node.value.elts:
+                for key, value in zip(element.keys, element.values):
+                    if isinstance(key, ast.Constant) and key.value == "name":
+                        names.append(value.value)
+            return names
+    raise AssertionError("pipeline_stages not found")
+
+
+def test_stage_order_matches_the_dag_yaml():
+    from ruamel.yaml import YAML
+
+    tasks = YAML(typ="rt").load(WORKFLOW_YAML.read_text(encoding="utf-8"))["tasks"]
+    script = _stage_names_in_script()
+    assert script == list(tasks)
+    i = script.index("interpolate_contacts_on_forearm")
+    assert script[i - 1] == "center_on_receptive_field" and script[i + 1] == "aggregate_session"
+    for previous, name in zip(script, script[1:]):  # a chain: each depends on the one before
+        assert list(tasks[name]["depends_on"]) == [previous]
+
+
+def test_stage_loop_never_continues_inside_the_executor():
+    """Only the can_run check may skip a stage; a skip must never be marked completed."""
+    tree = ast.parse(WORKFLOW_SCRIPT.read_text(encoding="utf-8"))
+    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "run_single_session_postprocessing")
+    withs = [n for n in ast.walk(function) if isinstance(n, ast.With)]
+    assert len(withs) == 1
+    continues = [n for n in ast.walk(withs[0]) if isinstance(n, ast.Continue)]
+    assert len(continues) == 1  # `if not executor.can_run: continue`
+
+
+_PROBE = r'''
+import json, sys
+import postprocess_workflow_kinect_auto as wf
+
+out = {}
+try:
+    wf.require_nonempty_list_params("t", {"input_files": [], "input_parquets": None})
+    out["guard"] = None
+except ValueError as exc:
+    out["guard"] = str(exc)
+wf.require_nonempty_list_params("t", {"input_files": ["a"], "input_parquets": None})
+
+class Handler:
+    def __init__(self, path): pass
+    def copy(self): return self
+
+class Config:
+    def __init__(self, config_data, database_path):
+        self.session_id = config_data
+
+wf.DagConfigHandler = Handler
+wf.KinectConfig = Config
+wf.KinectConfigFileHandler.load_and_resolve_config = staticmethod(lambda f: f)
+ran = []
+
+def fake_session(session_id, session_configs, dag_handler, **kwargs):
+    ran.append(session_id)
+    if session_id == "A":
+        return {"status": "failed", "error": "task X failed"}
+    if session_id == "B":
+        raise FileNotFoundError("missing CSV")
+    return {"status": "success", "completed_tasks": []}
+
+wf.run_single_session_postprocessing = fake_session
+try:
+    wf.run_batch_postprocessing(["A", "B", "C"], None, None, None, None, parallel=False)
+    out["batch"] = None
+except RuntimeError as exc:
+    out["batch"] = str(exc)
+out["ran"] = ran
+sys.stdout.write("<<<JSON>>>" + json.dumps(out) + "<<<END>>>")
+'''
+
+
+def test_workflow_guard_raises_and_batch_reports_failures():
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(SRC_DIR), str(SCRIPTS_DIR)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    env["PYTHONIOENCODING"] = "utf-8"
+    completed = subprocess.run([sys.executable, "-c", _PROBE], cwd=str(REPO_ROOT), env=env,
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=600)
+    if "<<<JSON>>>" not in (completed.stdout or ""):
+        if "ModuleNotFoundError" in (completed.stderr or ""):
+            pytest.skip(f"workflow script not importable here:\n{completed.stderr[-2000:]}")
+        pytest.fail(f"probe failed\nstdout={completed.stdout}\nstderr={completed.stderr}")
+    result = json.loads(completed.stdout.split("<<<JSON>>>", 1)[1].split("<<<END>>>", 1)[0])
+    assert result["guard"] is not None and "input_files" in result["guard"]
+    assert result["ran"] == ["A", "B", "C"]  # a failure does not stop the batch
+    assert result["batch"] is not None and "2 of 3" in result["batch"]
+    assert "'A'" in result["batch"] and "'B'" in result["batch"]

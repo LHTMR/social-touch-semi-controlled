@@ -264,15 +264,63 @@ Import record: `docs/changelogs/contact-interpolation-import.md`.*
 | `review_video.py` | Haonan's `interpolate_video.py`, renamed | side-by-side review renderer (OpenCV projection, no OpenGL) |
 | `interpolation_rules.py` | Basil | anchor/gap rule, nerve-recorded span, on-surface and vertex checks, depth rules |
 | `review_touches.py`, `review_tasks.py` | Basil | touches, chapters, `review_index.csv`; the two file-level tasks |
+| `interpolation_params.py` | Basil | the seven required interpolation options, validated once (`InterpolationParams.from_options`) |
+| `pipeline_stage.py` | Basil | file-level task of the canonical stage `interpolate_contacts_on_forearm` |
+| `interpolated_depth_field_io.py` | Basil | writer/reader of the stage's parquets (block v2, session v1) |
 
 `interpolate_test.py`, `inspect_rf_centered.py` and `plot_contact_depth_field.py`
 were not imported.
 
+### Pipeline stage `interpolate_contacts_on_forearm`
+
+Since Phase 5 (Basil's decision, Decisions L-S of the plan) interpolation is a
+canonical postprocessing stage of `configs/postprocess_workflow_kinect_auto_dag.yaml`,
+between `center_on_receptive_field` and `aggregate_session`. Driver:
+`code/scripts/_5_postprocessing/interpolate_contacts_on_forearm.py`; task:
+`pipeline_stage.interpolate_block_on_forearm`.
+
+- **Inputs:** `blocks_rf_centered/<block>_merged_data_pca-xyz.csv` + its
+  `_contact_depth_field_pca-xyz.parquet`, and `forearm_rf_centered/<session>_forearm.ply`.
+- **Outputs,** in `3_merged/<session>/blocks_contact_interpolated/`, per block:
+  - the CSV under its input name, byte for byte the input plus one column,
+    `contact_points_is_interpolated` (bool). `contact_points` is never
+    overwritten; no string point or depth column is added;
+  - the measured sidecar, a byte copy under its own name (so
+    `depth_field_path_for_csv` and the viewers keep working);
+  - `<block>_contact_depth_field_interpolated_pca-xyz.parquet`, schema
+    `contact_depth_field_interpolated` v2: `row` int32, `time_nerve` float64,
+    `x/y/z` float32, `signed_depth_mm` float64, `vertex_id` int32, `is_measured`
+    bool. Measured rows are the sidecar's rows of that frame, verbatim and in
+    order (duplicates kept), with `row` = the anchor's CSV row; filled rows hold
+    one entry per `(row, vertex)` of the morph, depth blended deepest-wins. Rows
+    left empty or outside the nerve-recorded span have no entry. Metadata:
+    `coordinate_space`, `reference_ply`, `reference_ply_vertex_count`,
+    `dedup_epsilon`, `units`, `sign_convention`, `pipeline_stage` carried from
+    the sidecar, plus `schema`, `schema_version`, `source_schema_version`,
+    `gap_counts`, `contact_mode`, `param_*`, `source_commit` (`e4c2649`),
+    `merged_csv`. Read with `read_block_depth_field` (raises on an unknown
+    schema, version, column, dtype or value);
+  - `<block>_merged_data_pca-xyz_interpolation_report.json`.
+- The parquet is built from the morph's long-form table
+  (`interpolate_contact_morph` -> `ContactMorph.table`), the same record the
+  review CSV's string cells are derived from; per row, the stage asserts that
+  the parquet's vertex set equals the interpolated cell's and that the measured
+  point count equals the CSV `contact_points` count.
+- `aggregate_session` concatenates the CSVs into
+  `<session>_semicontrolled_aggregated_session.csv` and the interpolated parquets
+  into `<session>_semicontrolled_aggregated_contact_depth_field_interpolated.parquet`
+  (schema `contact_depth_field_interpolated_session` v1, plus `source_block_file`
+  and `block_order_id`, `row` kept per block), and copies the forearm PLY.
+- `coordinate_space` is `pca_calibrated` in sessions where RF centring passed the
+  data through (`no_cluster_found`, 7 of the 11 checked sessions): by design.
+- The up-to-date check compares file times only: set `force_processing: true`
+  on the task after changing an option or the code.
+- `interpolate_depth_field.py` is not used by the stage.
+
 ### Review workflow
 
-Interpolation is not part of the canonical postprocessing chain yet. It runs as
-a separate review workflow that writes only to its own folder, so Basil can
-judge the result by eye before deciding whether it belongs in the pipeline.
+Besides the pipeline stage, interpolation runs as a separate review workflow
+that writes only to its own folder, so Basil can judge the result by eye.
 
 ```bash
 python code/scripts/contact_interpolation_review.py \
@@ -405,7 +453,11 @@ force or trial raises.
   into them, and they are counted as `no_nerve_time_rows` /
   `no_nerve_time_anchors`. A row without a nerve time between two timed rows
   raises. ST13-01 block 04 (799 tail rows) and ST16-05 block 10 (553) have
-  such a tail.
+  such a tail. A **zero head** counts as no nerve time too (Decision P): a
+  leading run of at least two rows with `time_nerve == 0.0` exactly, followed
+  by strictly increasing positive times (ST14-02 block 01: 360 rows; ST14-04
+  block 01: 4 840 rows). A zero run anywhere else raises; a single leading
+  `0.0` is an ordinary first sample.
 - **Depth: deepest wins.** Depths are joined to each anchor's contact points
   by order (count and `vertex_id` asserted), blended linearly along each path
   (`(1 - t) * d_source + t * d_target`), and asserted to lie within the two

@@ -60,9 +60,14 @@ Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` 
    - carry the penetration depth through the contact interpolation, as a parallel column;
    - fill the contacts with inferno by depth on a fixed per-block range, keep finger identity as patch rings, add a colour bar;
    - draw the forearm in its real colours.
+9. **Pipeline integration** (Basil's decision, 2026-09-23; Phase 5, Decisions L–S). Moved here from Out of Scope. Contact interpolation becomes the canonical postprocessing stage `interpolate_contacts_on_forearm`, between `center_on_receptive_field` and `aggregate_session`:
+   - new stage folder `3_merged/<session>/blocks_contact_interpolated/` (CSV + one flag column, byte copy of the measured sidecar, interpolated depth-field parquet v2, report);
+   - `aggregate_session` reads it and also writes the session's interpolated depth-field parquet;
+   - the workflow no longer marks a skipped stage completed, and a failed session fails the batch after the others ran.
+   The postprocessing viewers are not extended in this phase (Decision Q; idea note `viewer-contact-interpolated-stage.md`).
 
 ### Out of Scope
-- Wiring interpolation into the canonical postprocessing chain (`blocks_*` stage folders), or changing any existing stage output. That decision follows Basil's visual review and gets its own plan.
+- Adding the new stage to the postprocessing viewers' stage lists (Decision Q).
 - Comparing against, or replacing, the analysis repository's cubic `limit_area='inside'` 1 kHz interpolation (separate repository).
 - A shaded-mesh PyVista renderer. Haonan's OpenCV projection renderer is extended instead (see Alternatives).
 - Haonan's other scripts. `interpolate_test.py`, `inspect_rf_centered.py` and `plot_contact_depth_field.py` are not imported; the last one was "as received" from a third party and is not his work.
@@ -86,6 +91,14 @@ Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` 
 - [ ] Every interpolated point is ≤ 15 mm from the nearest forearm vertex. This is asserted in code, and the run fails if any point is further away.
 - [ ] `pytest` passes, including the new tests in `code/tests/test_contact_interpolation.py`.
 - [ ] `grep -rn "from analysis\|import analysis" code/` returns zero hits.
+- [x] **Stage order** (Phase 5): the Python stage list of `postprocess_workflow_kinect_auto.py` and the tasks of `configs/postprocess_workflow_kinect_auto_dag.yaml` are the same sequence, with `interpolate_contacts_on_forearm` between `center_on_receptive_field` and `aggregate_session`, each task depending on the one before (test).
+- [x] **Stage CSV:** identical to the `blocks_rf_centered` input, byte for byte, except one appended column `contact_points_is_interpolated` (bool); `contact_points` unchanged. Verified on ST14-04 (3 blocks, scratchpad run).
+- [x] **Sidecar copy:** the measured `_contact_depth_field_pca-xyz.parquet` in `blocks_contact_interpolated/` is byte-identical to the input's.
+- [x] **Interpolated depth field v2:** reads back through `read_block_depth_field`; metadata carried from the sidecar unchanged; measured rows are the sidecar's rows verbatim (duplicates kept); per row, the vertex set equals the interpolated cell's and the flagged rows are exactly the filled rows. On ST14-04 block 03 the filled positions and depths equal the review harness's string cells (24 735 rows, 2 544 699 points).
+- [x] **Review outputs unchanged by the refactor:** the review CSV of a synthetic block has the same SHA-256 as before (test).
+- [x] **aggregate_session:** concatenates CSVs and interpolated parquets (`block_order_id` as a string, `row` per block), copies the PLY, and raises on an empty list, an unreadable block, a name without `block-order-NN` or a missing PLY (tests).
+- [x] **Workflow guard:** an empty list parameter raises inside the executor (stage FAILED, never completed); a failed session does not stop the batch, which then raises with a failure summary (tests).
+- [ ] **Phase 6:** the 11 checked sessions recomputed through the workflow (orchestrator).
 
 ## Definitions
 
@@ -201,6 +214,14 @@ git branch -D import/haonan-contact-interpolation   # local temp ref only
 | `contact_interpolation/interpolate_depth_field.py` (hardened in Phase 3b) | Fill interpolable gaps of a per-vertex depth field; read/write its parquet | depth table + anchor rows + frame indices + times + surface model + params → long-form table (`is_measured`) + gap-reason counts + contact mode; CLI: required paths → one parquet per block | `postprocessing.gui`, `preprocessing` (heavy package roots), session layout, rendering, DAG |
 | `code/scripts/contact_interpolation_review.py` | Orchestration: resolve sessions and stage paths, run the two tasks, idempotency; choose each session's camera once (override, or `auto_pca` from the forearm and the distinct contact positions of all its blocks) and pass it to every block's render | DAG YAML → files under `contact_interpolation_review/` | algorithm internals |
 | `configs/contact_interpolation_review_dag.yaml` | Declare sessions, `source_stage`, render and interpolation options (`camera: {mode: auto_pca, overrides: {}}`, Decision K) | — | — |
+| `contact_interpolation/interpolate_contact_points.py` (Phase 5 addition) | `interpolate_contact_morph` returns a `ContactMorph`: the long-form table (`row`, `vertex_id`, `signed_depth_mm`, `is_measured`) plus the review string columns derived from it (`contact_cells_from_morph`); `interpolate_contact_column` is a thin wrapper returning `(columns, counts)` | as above → table + columns + counts + resolved contact mode | file paths, parquet schemas, DAG |
+| `contact_interpolation/interpolation_params.py` (Phase 5) | The seven interpolation options, exact key set and types validated (`InterpolationParams.from_options`); shared by the review harness and the stage | options mapping → `InterpolationParams` | files, DAG handler, algorithm |
+| `contact_interpolation/interpolated_depth_field_io.py` (Phase 5) | Writer/reader of the block table (`contact_depth_field_interpolated` v2) and the session table (`contact_depth_field_interpolated_session` v1): schema, dtypes, carried metadata, atomic writes, raises on unknown values | table + metadata → parquet; parquet → validated table + metadata | sessions, folders, DAG, algorithm |
+| `contact_interpolation/pipeline_stage.py` (Phase 5) | File-level task of the stage: one `blocks_rf_centered` block → CSV + flag (text-level append), sidecar byte copy, v2 parquet from the morph table, report; per-row CSV↔parquet assertions | resolved paths + surface + params → 4 files | idempotency, folder layout, session discovery, DAG |
+| `code/scripts/_5_postprocessing/interpolate_contacts_on_forearm.py` (Phase 5) | Stage driver: option validation, input checks, per-block `should_process_task` / `clean_task_outputs`, lazy surface build, output naming | CSV list + sidecars + PLY + options → output CSVs + interpolated parquets | algorithm internals |
+| `postprocessing/depth_field_stage_io.py` (Phase 5 addition) | `interpolated_depth_field_path_for_csv`: `<block>_merged_data_pca-xyz.csv` → `<block>_contact_depth_field_interpolated_pca-xyz.parquet` | path → path | stages, DAG |
+| `code/scripts/_4_merging/aggregate_blocks_session.py` (Phase 5) | Session CSV + session interpolated parquet + PLY copy; fail-fast on every input | block CSVs + parquets + PLY → 3 files | algorithm |
+| `code/scripts/postprocess_workflow_kinect_auto.py` + `configs/postprocess_workflow_kinect_auto_dag.yaml` (Phase 5) | Stage list and DAG with the new task; empty-list guard raises; batch continues past a failed session then raises | DAG YAML → stage outputs | algorithm internals |
 
 ```
 code/src/postprocessing/contact_interpolation/
@@ -323,7 +344,7 @@ code/tests/test_contact_interpolation.py
 
 **Phase 3b notes:**
 - Known discrepancy (documented, not fixed): the depth tool clusters unique vertex ids after aggregation, the contact tool clusters raw CSV points (duplicates, ≤ 0.1 mm offsets). Whole-hand blocks differ on ~3% of interpolated rows; single-finger blocks agree exactly.
-- The ST13-01 `blocks_rf_centered` parquets declare `coordinate_space: pca_calibrated`, yet their points pass the ≤ 15 mm check against the `forearm_rf_centered` PLY vertices their ids name. The tool carries the input's value forward unchanged. The label looks stale upstream; not investigated.
+- The ST13-01 `blocks_rf_centered` parquets declare `coordinate_space: pca_calibrated`, yet their points pass the ≤ 15 mm check against the `forearm_rf_centered` PLY vertices their ids name. The tool carries the input's value forward unchanged. *Corrected in Phase 5 (Decision R):* the label is not stale. RF centring found no cluster for ST13-01 (`rf_center_origin.json` status `no_cluster_found`) and passed the data through untranslated, sidecar byte-copied, so `pca_calibrated` is the correct declaration by design; this holds for 7 of the 11 checked sessions.
 - Block 02 holds one row with `signed_depth_mm = +7.6e-6`. The sign convention is therefore asserted on the metadata, not as `signed_depth_mm <= 0` per row.
 - The pure function is named `interpolate_depth_table` so that the package export does not shadow the `interpolate_depth_field` submodule.
 
@@ -360,6 +381,50 @@ code/tests/test_contact_interpolation.py
 - [ ] 4.2 Documentation (see Documentation Plan).
 
 **Dependencies:** Phases 2–3. Tests for Phase 2 are written alongside it where practical.
+
+### Phase 5: Pipeline integration
+**Started:** 2026-09-23
+**Completed:** 2026-09-23 (code, tests, ST14-04 smoke into the scratchpad; the in-place workflow run is part of Phase 6)
+**Goal:** Contact interpolation is the canonical postprocessing stage `interpolate_contacts_on_forearm` (Decisions L–S).
+
+- [x] 5.1 Morph table (Decision M): `interpolate_between` returns vertex ids instead of point tuples; `interpolate_contact_morph` returns `ContactMorph` (long-form table + the review columns derived from it by `contact_cells_from_morph`); `interpolate_contact_column` wraps it. `align_measured_depths` returns `AlignedDepths` (per-point ids kept). Review CSV byte-identical (synthetic SHA-256 test).
+- [x] 5.2 `interpolation_params.py`: `InterpolationParams` moved out of `review_tasks` (still importable there), `from_options` with exact keys and types.
+- [x] 5.3 `interpolated_depth_field_io.py`: block schema v2 and session schema v1, atomic writers, readers raising on unknown schema, version, columns, dtypes, `coordinate_space`, `units`, `sign_convention`, `contact_mode`.
+- [x] 5.4 `depth_field_stage_io.interpolated_depth_field_path_for_csv`.
+- [x] 5.5 `pipeline_stage.py`: the file-level task (CSV + flag appended as text, sidecar byte copy, v2 parquet, report) with the per-row assertions.
+- [x] 5.6 Stage driver `code/scripts/_5_postprocessing/interpolate_contacts_on_forearm.py`, exported from `_5_postprocessing`.
+- [x] 5.7 `aggregate_blocks_session.py` (Decision N): interpolated inputs, session parquet, PLY copy kept, four silent paths → raises, parquets and PLY in the up-to-date check.
+- [x] 5.8 Workflow (Decision O): stage wired between RF centring and aggregation; the whole options block (minus `force_processing`) is handed to the stage (`options_param`); empty-list guard and missing-context `continue` → raises; the batch continues past a failed session, logs a summary and raises.
+- [x] 5.9 DAG YAML: new task with the review YAML's option names and values; `aggregate_session` depends on it.
+- [x] 5.10 Zero head (Decision P) in `interpolation_rules.nerve_recorded_span`.
+- [x] 5.11 Tests: `code/tests/test_postprocess_contact_interpolation_stage.py` (40 tests).
+- [x] 5.12 Idea note `docs/development/plans/ideas/viewer-contact-interpolated-stage.md` (Decision Q); plan Phase 3b note corrected (Decision R); README *In-repo usage* updated.
+- [x] 5.13 Smoke on ST14-04 (details in the Phase 5 notes).
+
+**Files Modified:** `contact_interpolation/interpolate_contact_points.py`, `interpolation_rules.py`, `review_tasks.py`, `__init__.py`, `README.md`; new `contact_interpolation/interpolation_params.py`, `interpolated_depth_field_io.py`, `pipeline_stage.py`; `postprocessing/depth_field_stage_io.py`; new `code/scripts/_5_postprocessing/interpolate_contacts_on_forearm.py`, `_5_postprocessing/__init__.py`; `code/scripts/_4_merging/aggregate_blocks_session.py`; `code/scripts/postprocess_workflow_kinect_auto.py`; `configs/postprocess_workflow_kinect_auto_dag.yaml`; new `code/tests/test_postprocess_contact_interpolation_stage.py`; new `docs/development/plans/ideas/viewer-contact-interpolated-stage.md`.
+
+**Phase 5 notes:**
+- **Byte copies use `shutil.copyfile`, not `copy2`.** `copy2` keeps the source's modification time; the copy (sidecar in the stage, PLY in `aggregate_session`) would then be older than the stage's newest input and `should_process_task` would see it as stale forever.
+- **The workflow was not run in place on ST14-04.** A read-only preflight of every earlier stage's up-to-date check found `center_on_receptive_field` *would re-run*: in a passthrough session it copies its outputs with `copy2`, so they keep the PCA stage's times (block 01 CSV 17:13:01.47) while its input forearm PLY is newer (17:13:07.99). The RF stage is therefore permanently stale for the passthrough sessions (7 of 11) and re-runs on every workflow run; its re-run rewrites identical bytes with the same old times, so it does not trigger the new stage, but the stop condition of the smoke run applied. Candidate fix (not made, outside Phase 5): `copyfile` in the RF passthrough. The orchestrator decides before Phase 6.
+- **ST14-04 smoke, into the scratchpad** (driver + `aggregate_session_blocks` on the real `blocks_rf_centered/` inputs, options from the shipped YAML, `scratchpad/pipeline/smoke/`): 3 blocks, 135 s for the stage (block 01 52 s single, 02 64 s multi with 83 empty-share gaps, 03 19 s single) + 10 s aggregation. Rows 73 333 / 49 400 / 34 900 (aggregated CSV 157 633); interpolated rows 27 810 / 17 754 / 24 735; v2 parquets 6.70 M / 7.71 M / 2.64 M rows (60 / 74 / 24 MB; session parquet 17.05 M rows, 159 MB; aggregated CSV 40 MB). Block 01: zero head of 4 840 rows (146 anchors, no sidecar row), NaN tail of 1 086 rows → `no_nerve_time_rows` 5 926, `no_nerve_time_anchors` 178; 16 311 sidecar rows fall in the tail and are not emitted. All checks passed: CSV text identity + flag, flag = filled rows, sidecar byte copy, v2 reader, carried metadata (`coordinate_space: pca_calibrated`, passthrough session), measured rows verbatim, `time_nerve`, block 03 filled positions and depths equal to the review harness's cells, aggregated CSV/parquet, PLY copy.
+- **Size:** the interpolated parquets are ~20–25× the measured sidecars (a finger patch covers ~100–400 vertices on every filled 1 kHz row). Budget for Phase 6: ~0.16 GB per 3-block session; ST16-05 (16 blocks, 17 929 vertices) will be several GB.
+- **Zero head length:** the rule requires at least two leading zeros; a single leading `0.0` is kept as a first sample (no real block has one; the synthetic test blocks do).
+- The batch runner's `Failed to load config` path still logs and drops a config silently; out of Decision O's scope, not changed.
+
+**Dependencies:** Phases 3, 3b, 3c.
+
+### Phase 6: Recompute all checked sessions (orchestrator)
+**Started:** —
+**Completed:** —
+**Goal:** The 11 `valid_configs_ST*` sessions of the postprocess DAG YAML (Decision S; list unchanged) have `blocks_contact_interpolated/`, the session interpolated parquet and a refreshed aggregated CSV.
+
+- [ ] 6.1 Decide on the RF-passthrough `copy2` staleness (Phase 5 notes) before the run.
+- [ ] 6.2 Check free disk space against the Phase 5 size estimate.
+- [ ] 6.3 Run `postprocess_workflow_kinect_auto.py` with the shipped DAG YAML; confirm in the log which stages ran.
+- [ ] 6.4 Check each session's reports (`gap_counts`, `no_nerve_time_*`, ST14-02 block 01 zero head of 360 rows) and read back every parquet with its reader.
+- [ ] 6.5 Tick the Phase 6 success criterion; move the plan to `completed/` when Basil accepts.
+
+**Dependencies:** Phase 5.
 
 ---
 
@@ -417,7 +482,7 @@ code/tests/test_contact_interpolation.py
 
 1. **Before merging into `dev`:** delete `feature/contact-interpolation`. Nothing else in the repository has changed, and Haonan's branch was never touched.
 2. **After merging into `dev`:** `git revert -m 1 <merge-into-dev>`. The files are removed, and the history stays as an unreachable-looking side branch, which is harmless.
-3. **Data:** outputs sit only under `3_merged/<session>/contact_interpolation_review/`, and deleting that folder is the complete data rollback. No canonical stage folder is written.
+3. **Data:** the review outputs sit only under `3_merged/<session>/contact_interpolation_review/`. From Phase 6, the pipeline stage writes `3_merged/<session>/blocks_contact_interpolated/` and `<session>_semicontrolled_aggregated_contact_depth_field_interpolated.parquet`, and rewrites the aggregated CSV (now with the flag column) and the PLY copy. Rollback: delete those, revert the code, and re-run `aggregate_session` with `force_processing: true`. No earlier stage folder is written.
 
 ---
 
@@ -478,6 +543,15 @@ code/tests/test_contact_interpolation.py
   - Before/after check (single frames of one INTERPOLATED row inside a touch, scratchpad `review-frames/cam_<session>_<old|auto>.png`): ST13-01 block 01 — `auto_pca` shows the forearm from above across the panel width, the contact patch round instead of smeared; at least as readable as the old view, so no override. ST16-05 block 02 — the old view showed an oblique, foreshortened sliver; `auto_pca` shows the skin surface facing the viewer and filling the panel. Both sessions ship `auto_pca`, `overrides: {}`. Noted: in ST16-05 the hand end lies on the left of the panel while the RGB shows it on the right (a 180° turn, not a mirror); the rule does not try to match the RGB.
   - Idempotency: the render task's up-to-date check does not see a camera change; set `force_processing: true` on `render_review_videos` (or delete the videos) to re-render existing ones with the new camera.
 
+- **L. Pipeline stage** (Basil, 2026-09-23). New task `interpolate_contacts_on_forearm` between `center_on_receptive_field` and `aggregate_session`, in both the Python stage list and the DAG YAML; `depends_on: [center_on_receptive_field]`; options `force_processing: false` plus the review YAML's interpolation options with the same names and values (`k_neighbours`, `cluster_eps_mm`, `min_cluster_size`, `contact_mode`, `precision_decimals`, `max_surface_distance_mm`, `geodesic_cache_sources`), all required, no code defaults. `aggregate_session` depends on it. Inputs: `blocks_rf_centered/` CSV + sidecar and `forearm_rf_centered/<sid>_forearm.ply`; output folder `blocks_contact_interpolated/`; no new forearm folder.
+- **M. Per-block outputs** (Basil, 2026-09-23). (1) The CSV under its input name, identical except one added column `contact_points_is_interpolated`; `contact_points` never overwritten; no string point or depth column. (2) The measured sidecar as a byte copy under its name. (3) `<...>_contact_depth_field_interpolated_pca-xyz.parquet`, schema `contact_depth_field_interpolated` v2 (`row` int32, `time_nerve` float64, `x/y/z` float32, `signed_depth_mm` float64, `vertex_id` int32, `is_measured` bool): measured rows = the sidecar's rows of that frame verbatim, in order, duplicates included, `row` = anchor CSV row; filled rows unique `(row, vertex)` with vertex coordinates and deepest-wins blended depth; rows excluded by the nerve-span rule not emitted; metadata carried without restamping plus `schema`, `schema_version=2`, `source_schema_version`, `gap_counts`, `contact_mode`, `param_*`, `source_commit=e4c2649`, `merged_csv`; a matching reader raising on unknown values; atomic write. (4) `<...>_interpolation_report.json`. The parquet is built from the contact morph itself (long-form table), the review string cells are derived from the same table, and CSV/parquet consistency is asserted per row. Haonan's `interpolate_depth_field.py` is not used by the pipeline.
+- **N. aggregate_session** (Basil, 2026-09-23). Reads `blocks_contact_interpolated/` CSVs; also writes `<sid>_semicontrolled_aggregated_contact_depth_field_interpolated.parquet` (blocks concatenated, `block_order_id` as in the CSV, `source_block_file`, `row` per block; metadata lists blocks and per-block gap counts); keeps the PLY copy; parquets and PLY in the up-to-date check; the four silent paths raise.
+- **O. Workflow fixes** (Basil, 2026-09-23). The empty-list guard raises instead of `continue`, so no stage is marked completed while skipped; `run_batch_postprocessing` runs the remaining sessions after a failure, then logs a summary and exits non-zero.
+- **P. Zero head** (Basil, 2026-09-23). Extends Decision J: a leading run of `time_nerve == 0.0` exactly, followed by strictly increasing positive times, counts as no nerve time (head only), in the same `no_nerve_time_*` counters; a zero run elsewhere raises. ST14-02 block 01 (360 rows) and ST14-04 block 01 (4 840 rows). Implementation: a run means at least two rows (Phase 5 notes).
+- **Q. Viewers not extended** (Basil, 2026-09-23). The stage is not added to the postprocessing viewer stage lists in this phase; idea note `viewer-contact-interpolated-stage.md`.
+- **R. Plan fix** (Basil, 2026-09-23). The Phase 3b note calling the ST13-01 `coordinate_space: pca_calibrated` label stale is corrected: RF-centring passthrough by design (`no_cluster_found`), 7 of 11 sessions.
+- **S. Checked sessions** (Basil, 2026-09-23). The 11 `valid_configs_ST*` folders already listed in the postprocess DAG YAML's `kinect_configs`; the list is not changed.
+
 ## Noted, out of scope
 
 - `find_single_touches.py:37-43` silently fills in `tap` / `normal` when metadata columns are missing, which breaks the fail-fast rule. It did not trigger for these two sessions. Recorded in an idea note, `docs/development/plans/ideas/fail-fast-single-touch-metadata.md`.
@@ -493,6 +567,8 @@ code/tests/test_contact_interpolation.py
 | Phase 3 — review harness + run | 1–1.5 days | Phase 2 |
 | Phase 3b — harden depth-field tool | 0.5 day | Phase 2 |
 | Phase 4 — tests & docs | 0.5–1 day | Phases 2–3 |
+| Phase 5 — pipeline integration (2026-09-23) | 1 day | Phases 3, 3b, 3c |
+| Phase 6 — recompute the 11 checked sessions (2026-09-23 or later) | 0.5 day + run time | Phase 5 |
 
 ---
 

@@ -41,8 +41,14 @@ row without a nerve time between two rows that have one raises. Anchors outside
 the span are excluded from the anchor set before the gap rule runs, so no gap is
 formed across or into the head or tail. The rows and anchors left out are
 counted (``no_nerve_time_rows``, ``no_nerve_time_anchors``). One rule
-(:func:`clip_anchors_to_nerve_span`), used by both gap-filling tools and by the
-review render.
+(:func:`clip_anchors_to_nerve_span`), used by both gap-filling tools, the
+review render and the pipeline stage ``interpolate_contacts_on_forearm``.
+
+A *zero head* counts as no nerve time too (Decision P): a leading run of at
+least two rows whose nerve time is exactly ``0.0``, followed by strictly
+increasing positive times (ST14-02 and ST14-04 block 01 start with 360 and
+4 840 such rows). Its rows and anchors are counted in the same
+``no_nerve_time_*`` counters. A zero run anywhere else raises.
 
 This module knows arrays, counts and a metadata mapping. It must not know
 column names, file paths, sessions or the DAG.
@@ -62,6 +68,10 @@ AGGREGATES = ("min", "max", "mean")
 # A blended depth (1 - t) * a + t * b can round one ULP past [a, b]; the bound
 # check allows this much (1 pm) and no more.
 DEPTH_BOUND_TOLERANCE_MM = 1e-9
+# A zero head (Decision P) is a *flat* run of 0.0 nerve times: at least two rows.
+# A single 0.0 followed by increasing times is a recording starting at t = 0.
+# This is the definition of the case, not a tunable parameter.
+ZERO_HEAD_MIN_ROWS = 2
 
 
 # ---------------------------------------------------------------- anchors
@@ -187,15 +197,33 @@ class NerveSpanAnchors:
         return int(len(self.excluded_rows))
 
 
+def _zero_runs(values: np.ndarray) -> List[Tuple[int, int]]:
+    """Half-open ``(start, stop)`` of every run of at least
+    :data:`ZERO_HEAD_MIN_ROWS` consecutive values equal to exactly 0.0."""
+    is_zero = np.r_[False, values == 0.0, False].astype(np.int8)
+    edges = np.flatnonzero(np.diff(is_zero))
+    runs = zip(edges[0::2].tolist(), edges[1::2].tolist())
+    return [(a, b) for a, b in runs if b - a >= ZERO_HEAD_MIN_ROWS]
+
+
 def nerve_recorded_span(times: Sequence[float], source: str) -> Tuple[int, int]:
-    """``(start, stop)``: the half-open row range from the first to the last timed row.
+    """``(start, stop)``: the half-open row range of the rows that have a nerve time.
 
     A row without a nerve time is NaN. Such rows may form a head and/or a tail
     of the block only.
 
+    A **zero head** also counts as no nerve time (Decision P): a run of at least
+    :data:`ZERO_HEAD_MIN_ROWS` rows whose time is exactly ``0.0``, at the start
+    of the timed rows, followed by strictly increasing positive times. The span
+    then starts after it. A run of zeros anywhere else raises. A single leading
+    ``0.0`` is an ordinary first sample, not a head: one value cannot be told
+    apart from a recording that starts at t = 0.
+
     Raises:
         ValueError: if ``times`` is not 1-D, holds an infinite value, has no
-            timed row, or has a row without a nerve time inside the span.
+            timed row, has a row without a nerve time inside the span, has a
+            zero head not followed by strictly increasing positive times, or
+            has a zero run that is not at the head.
     """
     values = np.asarray(times, dtype=np.float64)
     if values.ndim != 1:
@@ -214,6 +242,28 @@ def nerve_recorded_span(times: Sequence[float], source: str) -> Tuple[int, int]:
             f"{source}: {int(hole.sum())} row(s) without a nerve time inside the "
             f"nerve-recorded span (rows {start}-{stop - 1}; first at row {first}). Rows "
             "without a nerve time are expected only as a head or tail of the block."
+        )
+    runs = [(start + a, start + b) for a, b in _zero_runs(values[start:stop])]
+    if runs and runs[0][0] == start:
+        head_stop = runs[0][1]
+        after = values[head_stop:stop]
+        if after.size == 0:
+            raise ValueError(f"{source}: every timed row (rows {start}-{stop - 1}) has a "
+                             "nerve time of 0.0")
+        if not (after > 0.0).all() or (after.size > 1 and not (np.diff(after) > 0.0).all()):
+            raise ValueError(
+                f"{source}: rows {start}-{head_stop - 1} have a nerve time of 0.0, but the "
+                f"times after them (rows {head_stop}-{stop - 1}) are not strictly increasing "
+                "and positive, so the zeros are not a head without a nerve time"
+            )
+        start = head_stop
+        runs = runs[1:]
+    if runs:
+        a, b = runs[0]
+        raise ValueError(
+            f"{source}: {b - a} consecutive rows (rows {a}-{b - 1}) have a nerve time of "
+            "exactly 0.0 inside the nerve-recorded span; a zero run is expected only as "
+            "the head of the block"
         )
     return start, stop
 

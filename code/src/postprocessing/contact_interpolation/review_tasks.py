@@ -34,6 +34,7 @@ from .interpolate_contact_points import (
     read_measured_depths,
     read_parquet_metadata,
 )
+from .interpolation_params import InterpolationParams  # noqa: F401  (re-exported for the review script)
 from .interpolation_rules import (
     GapReasonCounts,
     anchor_rows_from_frame_index,
@@ -57,19 +58,6 @@ INTERPOLATED_COL = f"{CONTACT_COL}_interpolated"
 IS_INTERPOLATED_COL = f"{CONTACT_COL}_is_interpolated"
 DEPTH_COL = "contact_depths_interpolated"  # signed depth (mm) of each interpolated-column point
 SOURCE_COMMIT = "e4c2649"  # tip of Haonan's origin/dev-haonan-interpolate-contact-point
-
-
-@dataclass(frozen=True)
-class InterpolationParams:
-    """Interpolation options; all come from the review DAG YAML."""
-
-    k_neighbours: int
-    cluster_eps_mm: float
-    min_cluster_size: int
-    contact_mode: str
-    precision_decimals: int
-    max_surface_distance_mm: float
-    geodesic_cache_sources: int
 
 
 def interpolated_csv_name(block_csv: Path) -> str:

@@ -91,6 +91,7 @@ __all__ = [
     "CONTACT_DEPTH_COLUMN",
     "DEPTH_FIELD_MARKER",
     "DEPTH_FIELD_SUFFIX",
+    "INTERPOLATED_DEPTH_FIELD_MARKER",
     "MERGED_CSV_MARKER",
     "MERGED_CSV_SUFFIX",
     "PIPELINE_STAGE_POSTPROCESSING",
@@ -110,6 +111,7 @@ __all__ = [
     "csv_contact_depth_by_frame",
     "csv_contact_point_counts_by_frame",
     "depth_field_path_for_csv",
+    "interpolated_depth_field_path_for_csv",
     "field_max_depth_magnitude_by_frame",
     "field_row_counts_by_frame",
 ]
@@ -153,6 +155,10 @@ _DEPTH_AGREEMENT_ATOL: float = 1e-9
 #: sidecar the same way — ``<block>_contact_depth_field_pca-xyz.parquet``.
 MERGED_CSV_MARKER: str = "_merged_data"
 DEPTH_FIELD_MARKER: str = "_contact_depth_field"
+#: The interpolated depth field written by ``interpolate_contacts_on_forearm``
+#: beside its CSV (and beside the byte copy of the measured sidecar):
+#: ``<block>_contact_depth_field_interpolated_pca-xyz.parquet``.
+INTERPOLATED_DEPTH_FIELD_MARKER: str = f"{DEPTH_FIELD_MARKER}_interpolated"
 MERGED_CSV_SUFFIX: str = f"{MERGED_CSV_MARKER}.csv"
 DEPTH_FIELD_SUFFIX: str = f"{DEPTH_FIELD_MARKER}.parquet"
 
@@ -1184,3 +1190,23 @@ def depth_field_path_for_csv(csv_path: Path) -> Path:
         + ".parquet"
     )
     return csv_path.with_name(parquet_name)
+
+
+def interpolated_depth_field_path_for_csv(csv_path: Path) -> Path:
+    """Return the interpolated contact depth field that belongs to *csv_path*.
+
+    Same pairing rule as :func:`depth_field_path_for_csv`, with the
+    :data:`INTERPOLATED_DEPTH_FIELD_MARKER` in place of the
+    :data:`DEPTH_FIELD_MARKER`: ``<block>_merged_data_pca-xyz.csv`` pairs with
+    ``<block>_contact_depth_field_interpolated_pca-xyz.parquet`` in the same
+    directory. Written by the ``interpolate_contacts_on_forearm`` stage in
+    ``blocks_contact_interpolated/``, where the measured sidecar keeps its own
+    name, so both files sit beside the CSV.
+
+    Raises:
+        ValueError: as :func:`depth_field_path_for_csv`.
+    """
+    measured = depth_field_path_for_csv(csv_path)
+    return measured.with_name(
+        measured.name.replace(DEPTH_FIELD_MARKER, INTERPOLATED_DEPTH_FIELD_MARKER, 1)
+    )
