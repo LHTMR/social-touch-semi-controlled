@@ -1519,3 +1519,249 @@ def test_review_render_covers_the_nerve_span_only(tmp_path):
     assert chapters["single_touch_id"].tolist() == [1, 2]  # touch 3 lies in the tail
     assert chapters.loc[1, "n_anchors"] == 2  # touch 2 truncated to anchors 2-3
     assert chapters.loc[1, "video_end"] == format_video_time(len(expected_rows) / 30.0)
+
+
+# ============================================================ Phase 4
+# Testing Plan items not covered above: parser parity, patch merge/split,
+# a single-frame touch between empty frames, whole-hand mode detection, and a
+# single-forearm session whose stage paths resolve.
+
+# ------------------------------------------------------------ parser parity
+
+PARITY_CELLS = [
+    "[]",
+    "[ ]",
+    "[[1.0 2.0 3.0]]",
+    "[[-1.5 0.25 1e1]\n [4, 5, 6]]",
+    "[[ 20.00 2.0 0.0 ] [19.0 2.0 0.0]]",
+    "[[1.2345678 -0.0 3e-3] [-12.5 7.25 -0.1]]",
+    "  [[0.1 0.2 0.3]]  ",
+]
+
+
+@pytest.mark.parametrize("cell", PARITY_CELLS)
+def test_parser_matches_the_pipeline_parser_on_well_formed_cells(cell):
+    """Haonan's hardened parser reads every well-formed cell as the pipeline does."""
+    transformer = pytest.importorskip(
+        "preprocessing.forearm_extraction.registration.csv_spatial_transformer")
+    assert parse_contact_points(cell) == transformer.parse_contact_points(cell)
+    coords, offsets = parse_contact_point_cells([cell])
+    expected = np.array(transformer.parse_contact_points(cell), dtype=np.float64).reshape(-1, 3)
+    np.testing.assert_array_equal(coords[offsets[0]:offsets[1]], expected)
+
+
+def test_parser_reads_what_the_pipeline_serialiser_writes():
+    transformer = pytest.importorskip(
+        "preprocessing.forearm_extraction.registration.csv_spatial_transformer")
+    cell = transformer.serialize_contact_points([(1.25, -3.0, 0.5), (10.0, 20.04, -7.96)])
+    assert parse_contact_points(cell) == transformer.parse_contact_points(cell)
+
+
+@pytest.mark.parametrize("cell", ["[[1.0 2.0]]", "[[1.0 2.0 x]]", np.nan])
+def test_parser_raises_where_the_pipeline_parser_skips(cell):
+    """The one intended difference: a malformed cell raises instead of being dropped."""
+    transformer = pytest.importorskip(
+        "preprocessing.forearm_extraction.registration.csv_spatial_transformer")
+    assert transformer.parse_contact_points(cell) == []
+    with pytest.raises(ValueError):
+        parse_contact_points(cell)
+
+
+# ------------------------------------------------------- patch merge / split
+
+def _line_model():
+    """A line of 41 vertices 1 mm apart: vertex id == x coordinate."""
+    vertices = _strip(length=40, width=0)
+    return vertices, _model(vertices)
+
+
+def _xs(*xs):
+    return [(float(x), 0.0, 0.0) for x in xs]
+
+
+def test_patch_merge_keeps_each_finger_on_its_own_side():
+    from postprocessing.contact_interpolation.surface_morph import morph_paths
+
+    vertices, model = _line_model()
+    left, right = {0, 1, 2}, {10, 11, 12}
+    # Two fingers (x = 0..2 and 10..12) merge into one patch (x = 4..8). The
+    # merged patch is divided on the geodesic nearest-cluster boundary: 4-6 go
+    # to the left finger (6 is a tie, resolved to the first claimant), 7-8 to
+    # the right one.
+    morph = morph_paths(vertices, model.geodesics, model.tree,
+                        _xs(0, 1, 2, 10, 11, 12), _xs(4, 5, 6, 7, 8), cluster_eps=4.0)
+
+    assert morph.empty_share_single_vertex == 0
+    assert {path[0] for path in morph.paths} == left | right
+    assert {path[-1] for path in morph.paths} == {4, 5, 6, 7, 8}
+    for path in morph.paths:
+        if path[0] in left:
+            assert max(path) <= 6, path  # never enters the right finger's share
+        else:
+            assert min(path) >= 7, path
+
+
+def test_patch_split_keeps_each_finger_on_its_own_side():
+    from postprocessing.contact_interpolation.surface_morph import morph_paths
+
+    vertices, model = _line_model()
+    left, right = {0, 1, 2}, {10, 11, 12}
+    morph = morph_paths(vertices, model.geodesics, model.tree,
+                        _xs(4, 5, 6, 7, 8), _xs(0, 1, 2, 10, 11, 12), cluster_eps=4.0)
+
+    assert morph.empty_share_single_vertex == 0
+    assert {path[-1] for path in morph.paths} == left | right
+    for path in morph.paths:
+        if path[-1] in left:
+            assert path[0] <= 6 and max(path) <= 6, path
+        else:
+            assert path[0] >= 7 and min(path) >= 7, path
+
+
+def test_two_fingers_moving_never_fill_the_gap_between_them():
+    vertices, _ = _line_model()
+    before = _cell(*_xs(0, 1, 2, 20, 21, 22))
+    after = _cell(*_xs(3, 4, 5, 23, 24, 25))
+    frame = _block([before, after], [0, 1])
+
+    result, counts = _run(frame, vertices, contact_mode="multi")
+
+    assert counts.interpolated == 1
+    for cell in result["contact_points_interpolated"].iloc[1:1 + ROWS_PER_GAP]:
+        xs = np.array([p[0] for p in parse_contact_points(cell)])
+        assert ((xs <= 5) | (xs >= 20)).all(), cell  # nothing between the fingers
+        assert (xs <= 5).any() and (xs >= 20).any(), cell  # both fingers still present
+
+
+# ------------------------------------------------------ single-frame touch
+
+def test_single_frame_touch_between_empty_frames_is_left_unfilled():
+    frame = _block(["[]", _cell((5.0, 2.0, 0.0)), "[]"], [0, 1, 2], lead=3, tail=3)
+
+    result, counts = _run(frame, _strip())
+
+    assert (counts.interpolated, counts.onset, counts.offset) == (0, 1, 1)
+    assert counts.rows_interpolated == 0
+    assert not result["contact_points_is_interpolated"].any()
+    anchors = frame.index[frame["frame_index"].notna()]
+    assert result["contact_points_interpolated"][anchors[1]] == frame["contact_points"][anchors[1]]
+    off_anchor = ~frame["frame_index"].notna().to_numpy()
+    assert result["contact_points_interpolated"][off_anchor].isna().all()
+
+
+# ---------------------------------------------- whole-hand mode detection
+
+def _two_fingers():
+    return _xs(0, 1, 2, 20, 21, 22)
+
+
+def test_detect_contact_mode_whole_hand_is_multi():
+    from postprocessing.contact_interpolation.surface_morph import detect_contact_mode
+
+    one_finger = _xs(0, 1, 2, 3)
+    assert detect_contact_mode([_two_fingers()] * 10, 4.0, 3) == "multi"
+    assert detect_contact_mode([one_finger] * 10, 4.0, 3) == "single"
+    # A whole hand collapses to one patch at the start and end of a tap; the
+    # block stays multi while >= 25 % of its contacting frames hold >= 2 patches.
+    assert detect_contact_mode([_two_fingers()] * 3 + [one_finger] * 7, 4.0, 3) == "multi"
+    assert detect_contact_mode([_two_fingers()] * 2 + [one_finger] * 8, 4.0, 3) == "single"
+    # Empty frames are not inspected.
+    assert detect_contact_mode([[]] * 50 + [_two_fingers()], 4.0, 3) == "multi"
+    with pytest.raises(ValueError, match="cannot detect the contact mode"):
+        detect_contact_mode([[], []], 4.0, 3)
+
+
+def test_auto_mode_detects_a_whole_hand_block_as_multi(caplog):
+    import logging
+
+    vertices = _strip(length=40, width=0)
+    two_fingers = _cell(*_xs(0, 1, 2, 20, 21, 22))
+    one_patch_far_right = _cell(*_xs(30, 31, 32))
+    frame = _block([two_fingers, one_patch_far_right, two_fingers], [0, 1, 2])
+
+    with caplog.at_level(logging.INFO):
+        auto, auto_counts = _run(frame, vertices, contact_mode="auto")
+    multi, multi_counts = _run(frame, vertices, contact_mode="multi")
+    _, single_counts = _run(frame, vertices, contact_mode="single")
+
+    assert "-> multi" in caplog.text
+    assert auto_counts == multi_counts
+    assert auto_counts.empty_share_single_vertex == 2  # only the multi path splits patches
+    assert single_counts.empty_share_single_vertex == 0
+    pd.testing.assert_frame_equal(auto, multi)
+
+
+# --------------------------------------------- single-forearm session paths
+
+def _load_script(monkeypatch, name: str, relative: str):
+    """Import a workflow script by path, with the stubbed ``utils`` root filled in.
+
+    conftest stubs the ``utils`` package root, so the names the scripts import
+    from it are set to placeholders; only the path logic is exercised here.
+    """
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    utils = sys.modules["utils"]
+    for attribute in ("DagConfigHandler", "TaskExecutor", "path_tools"):
+        monkeypatch.setattr(utils, attribute, object(), raising=False)
+    path = Path(__file__).resolve().parents[1] / "scripts" / relative
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("stage", ["rf_centered", "pca_calibrated"])
+def test_single_forearm_session_stage_paths_resolve(tmp_path, monkeypatch, stage):
+    """A session with one forearm (no unified registered PLY, ICP skipped).
+
+    fetch_forearm_of_reference names the forearm ``<session>_forearm.ply``
+    whichever PLY it found, and every later stage keeps that name, which is
+    the name the review workflow looks for.
+    """
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    fetch = _load_script(monkeypatch, "_ci_fetch_forearm",
+                         "_5_postprocessing/fetch_forearm_of_reference.py")
+    review = _load_script(monkeypatch, "_ci_review_script", "contact_interpolation_review.py")
+
+    session = "2099-01-01_ST99-01"
+    processed = tmp_path / "2_processed" / session
+    merged = tmp_path / "3_merged" / session
+    (processed / "forearm_pointclouds").mkdir(parents=True)
+    # The session's only forearm, under a per-block name (no unified PLY).
+    (processed / "forearm_pointclouds" / f"{session}_block-order-01_forearm.ply").write_bytes(b"ply")
+    config = SimpleNamespace(
+        session_id=session, block_id="block-order-01",
+        session_processed_output_dir=processed, session_merged_output_dir=merged,
+        video_primary_output_dir=tmp_path / "1_primary",
+        source_video=Path(f"{session}_semicontrolled_block-order01_kinect.mkv"),
+    )
+
+    fetched = fetch.fetch_forearm_of_reference([config], merged / "forearm_source")
+    assert fetched.name == f"{session}_forearm.ply"
+
+    # The later stages write the forearm under the fetched name.
+    (merged / f"forearm_{stage}").mkdir()
+    (merged / f"forearm_{stage}" / fetched.name).write_bytes(b"ply")
+    blocks = merged / f"blocks_{stage}"
+    blocks.mkdir()
+    csv = blocks / f"{session}_semicontrolled_block-order-01_merged_data_pca-xyz.csv"
+    csv.write_text("frame_index\n")
+    parquet = blocks / f"{session}_semicontrolled_block-order-01_contact_depth_field_pca-xyz.parquet"
+    parquet.write_bytes(b"")
+
+    inputs = review.resolve_session_inputs(session, [config], stage, include_rgb=False)
+
+    assert inputs.forearm_ply == merged / f"forearm_{stage}" / fetched.name
+    assert [(b.block, b.csv, b.parquet) for b in inputs.blocks] == [
+        ("block-order-01", csv, parquet)]
+    assert inputs.output_dir == merged / "contact_interpolation_review"
+
+    parquet.unlink()
+    with pytest.raises(FileNotFoundError, match="contact_depth_field_pca-xyz.parquet"):
+        review.resolve_session_inputs(session, [config], stage, include_rgb=False)

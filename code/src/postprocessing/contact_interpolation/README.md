@@ -244,3 +244,226 @@ conda activate social-touch
 > `environment.yml` installs numpy from **pip**, not conda-forge. This is deliberate — the
 > conda build links the environment's shared BLAS shim and segfaults on any matmul once
 > that shim drifts out of step. See the comments in the file.
+
+---
+
+## In-repo usage
+
+*Added by Basil, 2026-09-23. Everything above is Haonan's README as imported
+(source commit `e4c2649`). It describes his standalone layout (`code/`, `data/`,
+`plot/`, `--max-gap`). In this repository the tool lives in
+`code/src/postprocessing/contact_interpolation/`, has no data folder, and follows
+the rules below. Plan: `docs/development/plans/active/contact-interpolation-import.md`.
+Import record: `docs/changelogs/contact-interpolation-import.md`.*
+
+| module | origin | role |
+|---|---|---|
+| `surface_morph.py` | Haonan, hardened | graph, on-demand geodesics, clustering, matching, the morph |
+| `interpolate_contact_points.py` | Haonan, hardened | fills the gaps of `contact_points` and carries each point's depth |
+| `interpolate_depth_field.py` | Haonan, hardened | fills the gaps of the per-vertex depth field (standalone tool, not wired) |
+| `review_video.py` | Haonan's `interpolate_video.py`, renamed | side-by-side review renderer (OpenCV projection, no OpenGL) |
+| `interpolation_rules.py` | Basil | anchor/gap rule, nerve-recorded span, on-surface and vertex checks, depth rules |
+| `review_touches.py`, `review_tasks.py` | Basil | touches, chapters, `review_index.csv`; the two file-level tasks |
+
+`interpolate_test.py`, `inspect_rf_centered.py` and `plot_contact_depth_field.py`
+were not imported.
+
+### Review workflow
+
+Interpolation is not part of the canonical postprocessing chain yet. It runs as
+a separate review workflow that writes only to its own folder, so Basil can
+judge the result by eye before deciding whether it belongs in the pipeline.
+
+```bash
+python code/scripts/contact_interpolation_review.py \
+    --dag-config configs/contact_interpolation_review_dag.yaml
+```
+
+In the GUI (`python code/scripts/launch_pipeline_gui.py`) it is
+**Postprocess → Contact Interpolation [Review]** (`configs/launcher.yaml`).
+
+Two tasks run per session, each guarded by `should_process_task`:
+
+1. `interpolate_contacts`: every block CSV → interpolated CSV + report JSON.
+2. `render_review_videos` (depends on 1): one review video and one chapters CSV
+   per block, and `review_index.csv` for the session.
+
+### DAG options
+
+Every option is required; the code has no defaults. From
+`configs/contact_interpolation_review_dag.yaml`:
+
+| key | shipped value | meaning |
+|---|---|---|
+| `parameters.kinect_configs` | `[valid_configs_ST13-01, valid_configs_ST16-05]` | sessions, resolved under `configs/kinect_configs/` |
+| `parameters.source_stage` | `rf_centered` | `rf_centered` or `pca_calibrated` (see *Source stages*) |
+| `interpolate_contacts.options.force_processing` | `false` | re-run even if the outputs are up to date |
+| `k_neighbours` | `10` | kNN surface graph |
+| `cluster_eps_mm` | `4.0` | single-linkage distance that separates finger patches |
+| `min_cluster_size` | `3` | smaller patches are absorbed into their nearest neighbour |
+| `contact_mode` | `auto` | `auto`, `single` or `multi`; `auto` decides once per block |
+| `precision_decimals` | `1` | decimals of the filled coordinates (anchors are copied verbatim) |
+| `max_surface_distance_mm` | `15.0` | every morph endpoint and filled point must lie this close to a vertex |
+| `geodesic_cache_sources` | `6000` | single-source geodesic rows kept (LRU); ~1.3 GB at 17 929 vertices; results do not depend on it |
+| `render_review_videos.options.force_processing` | `false` | as above |
+| `include_rgb` | `true` | third panel with the Kinect RGB frame (the primary MP4 must exist) |
+| `sample_every_n_rows` | `3` | rows advanced per video frame |
+| `playback_fps` | `30` | slow-motion factor = `playback_fps × sample_every_n_rows / 1000` = 0.09× (~11× slower) |
+| `view_elev_deg`, `view_azim_deg` | `22.0`, `-58.0` | camera of the point panels |
+| `colour_by` | `depth` | `depth`: inferno fill by penetration, patch rings, colour bar; `patch`: fill by finger patch |
+| `filename_labels` | `gesture: {tap: tap, stroke: stroke}`, `contact_size: {one finger tip: 1-finger, whole hand: whole-hand}` | slugs for the output names; an unmapped value raises |
+
+The patch colours of the video reuse `cluster_eps_mm` and `min_cluster_size`.
+
+### Source stages
+
+The tool reads three artefacts of **one** postprocessing stage, so the contacts,
+the forearm and the depth field share one coordinate space:
+
+| artefact | path under `3_merged/<session>/` |
+|---|---|
+| block CSV | `blocks_<stage>/<session>_semicontrolled_<block>_merged_data_pca-xyz.csv` |
+| depth field | `blocks_<stage>/<session>_semicontrolled_<block>_contact_depth_field_pca-xyz.parquet` |
+| forearm | `forearm_<stage>/<session>_forearm.ply` |
+
+`<stage>` is `rf_centered` or `pca_calibrated`. A missing file raises before
+anything runs. The PLY's vertex count must equal the parquet's
+`reference_ply_vertex_count`. Haonan's example paired raw-space CSVs with the
+registered `_unified_registered.ply`, which is a different space; that pairing
+is not offered. Sessions with a single forearm (ICP skipped) resolve the same
+way, because `fetch_forearm_of_reference` names the forearm
+`<session>_forearm.ply` whichever PLY it found.
+
+### Outputs
+
+Everything goes to `3_merged/<session>/contact_interpolation_review/`. No
+canonical stage folder is written, and deleting that folder is a complete
+rollback.
+
+| file | content |
+|---|---|
+| `<block-csv-stem>_contact-interpolated.csv` | same row count as the input: `time_nerve`, `frame_index`, `contact_points_interpolated`, `contact_points_is_interpolated`, `contact_depths_interpolated` |
+| `<block-csv-stem>_interpolation_report.json` | `session`, `block`, `created`, `runtime_s`, `source_commit` (`e4c2649`), `inputs`, `forearm_vertex_count`, `n_rows`, `n_anchor_rows`, `gap_counts`, `params`, `depth`, `output_csv` |
+| `videos/<block>_<gesture>_<contact size>_review.mp4` | one whole-block review video, e.g. `block-order-01_tap_1-finger_review.mp4` |
+| `videos/<block>_<gesture>_<contact size>_chapters.csv` | one row per touch: `single_touch_id`, `trial`, `gesture`, `contact_size`, `speed_cm_s`, `force`, `video_start`, `video_end` (`mm:ss.s`), `n_anchors` |
+| `review_index.csv` | one row per block video: `session`, `block`, `gesture`, `contact_size`, `video_path`, `video_duration`, and the empty `verdict` and `notes` for the reviewer |
+
+The interpolated columns:
+
+- `contact_points_interpolated`: on anchor rows, the input cell byte for byte;
+  on filled rows, the morphed contacts rounded to `precision_decimals`; on every
+  other row, NaN.
+- `contact_points_is_interpolated`: `True` only on filled rows.
+- `contact_depths_interpolated`: `[d1 d2 ...]`, the signed depth (mm, negative
+  is penetrating) of each point of `contact_points_interpolated`, in the same
+  order, at full float64 precision. Anchor rows carry the measured depths from
+  the parquet; filled rows carry the depths blended along each morph path.
+
+`gap_counts` in the report holds `interpolated`, `onset`, `offset`,
+`frame_skip`, `no_contact`, `rows_interpolated`, `empty_share_single_vertex`,
+`no_nerve_time_rows` and `no_nerve_time_anchors` (see the rules below).
+
+The review video shows three panels side by side: the held original (the last
+measured Kinect frame), the interpolated contacts and the Kinect RGB frame.
+Each frame has a header with the time, the Kinect frame index, the current
+touch (id, trial, speed, force) or "no touch", and a MEASURED / INTERPOLATED /
+NOT FILLED badge. The video runs from the block's first to its last anchor;
+use the chapters CSV to jump to a touch. The render refuses to overwrite a
+`review_index.csv` that holds a verdict or a note.
+
+A block must hold exactly one gesture and one contact size over its touches.
+A touch with more than one value (or none) of gesture, contact size, speed,
+force or trial raises.
+
+### Rules adapted from Haonan's version
+
+- **Anchors are Kinect frames.** An anchor is a row whose `frame_index` is not
+  null. Anchor rows are copied through verbatim (not re-rounded) and never
+  modified. Nothing is extrapolated before the first or after the last anchor.
+- **Gap rule by frame index, not row count.** A gap is filled only when its two
+  anchors have consecutive `frame_index` values (difference exactly 1) and both
+  hold at least one contact. This replaces `--max-gap 33`, which failed on the
+  33-or-34-row spacing. Every other gap stays empty and is counted by reason:
+  `onset` (the earlier anchor is empty), `offset` (the later one is empty),
+  `frame_skip` (a Kinect frame is missing) or `no_contact` (both are empty).
+- **15 mm on-surface check.** Every morph endpoint and every filled point, as
+  written, must lie within `max_surface_distance_mm` (15 mm) of a forearm
+  vertex, or the run raises.
+- **Empty-share single-vertex exception.** When two finger patches merge (or
+  one splits), the shared patch is divided on a geodesic nearest-cluster
+  boundary. If a claimant's share is empty, it gets the single geodesically
+  nearest vertex (Haonan's rule). This is a documented exception to the
+  fail-fast rule (Decision A of the plan): it happens in ~29 % of the
+  whole-hand gaps of ST13-01 block 02. It is counted per gap as
+  `empty_share_single_vertex`, a subset of `interpolated`. The alternative,
+  leaving such gaps unfilled, is kept in
+  `docs/development/plans/ideas/empty-share-leave-unfilled.md`.
+- **Nerve-recorded span.** Only the rows from the block's first to its last
+  row with a `time_nerve` are used. Rows without a nerve time may form a head
+  or a tail of the block (the Kinect recording can start earlier or run
+  longer). Their anchors are left out before the gap rule, so no gap is formed
+  into them, and they are counted as `no_nerve_time_rows` /
+  `no_nerve_time_anchors`. A row without a nerve time between two timed rows
+  raises. ST13-01 block 04 (799 tail rows) and ST16-05 block 10 (553) have
+  such a tail.
+- **Depth: deepest wins.** Depths are joined to each anchor's contact points
+  by order (count and `vertex_id` asserted), blended linearly along each path
+  (`(1 - t) * d_source + t * d_target`), and asserted to lie within the two
+  anchors' range. Where several points or paths land on one vertex, the
+  deepest (minimum signed depth) is kept, whatever the order. This is the
+  depth-field viewers' convention.
+- **Fail fast.** Haonan's silent fallbacks now raise: a non-string or
+  malformed cell, an unreachable geodesic, a non-finite matching cost, a
+  missing time column. The one other degenerate case kept by design is in
+  `cluster_points` (every cluster below `min_cluster_size` → one patch).
+- **Geodesics on demand.** The all-pairs matrices (~4 GB for the 17 929-vertex
+  ST16-05 forearm) are replaced by single-source Dijkstra rows in a bounded
+  LRU cache. The values are identical.
+
+### Standalone CLIs
+
+Both of Haonan's tools remain as thin CLIs, with required paths and no default
+data location. Run them from the repository root after `pip install -e .`:
+
+```bash
+# contact points (+ their depth), one CSV per block
+python -m postprocessing.contact_interpolation.interpolate_contact_points \
+    --ply <forearm.ply> --contacts <block_merged_data_pca-xyz.csv> ... \
+    --depth-fields <block_contact_depth_field_pca-xyz.parquet> ... --outdir <dir>
+
+# depth field, one <parquet-stem>_interpolated.parquet per block
+python -m postprocessing.contact_interpolation.interpolate_depth_field \
+    --ply <forearm.ply> --fields <block_contact_depth_field_pca-xyz.parquet> ... \
+    --merged <block_merged_data_pca-xyz.csv> ... --outdir <dir>
+```
+
+The depth-field tool pairs `--fields` and `--merged` by order and raises if
+their block tags differ. Its optional arguments are `-k`,
+`--geodesic-cache-sources`, `--contact-mode`, `--cluster-eps`,
+`--min-cluster-size`, `--max-surface-distance-mm` and `--aggregate` (`min` =
+deepest, the default; `mean`; `max`). It requires the input's
+`units == "mm"`, `sign_convention == "negative_is_penetrating"`, a known schema
+version and a matching vertex count. Its output schema is
+`contact_depth_field_interpolated` v1, long form, with `row`, `time_nerve`,
+`x`, `y`, `z`, `signed_depth_mm`, `vertex_id` and `is_measured`. It carries the
+input's metadata forward, with the parameters, the gap counts and the source
+commit.
+
+### Known limitations
+
+- **Whole-hand vertex sets differ between the two tools on ~3 % of rows.** The
+  depth-field tool clusters unique vertex ids after aggregation; the contact
+  tool clusters the raw CSV points (with duplicates and ≤ 0.1 mm offsets). On
+  ST13-01 block 02 (whole hand) the vertex sets differ on 1670 of 56 361 filled
+  rows (2.96 %, median Jaccard 0.944). Single-finger blocks agree exactly
+  (block 01: 28 515 of 28 515 rows). This is documented, not fixed; see
+  `docs/development/plans/ideas/harden-depth-field-interpolation.md`.
+- **Stale `coordinate_space` label.** The ST13-01 `blocks_rf_centered`
+  parquets declare `coordinate_space: pca_calibrated`, yet their points pass
+  the 15 mm check against the `forearm_rf_centered` vertices their ids name.
+  The label looks stale upstream. The depth-field tool carries it forward
+  unchanged. Not investigated.
+- **Large files.** The depth column is written at full precision so the anchor
+  depths survive bit for bit, which roughly doubles the interpolated CSV
+  (ST13-01 block 01: 50 MB → 96 MB). A whole-block video lasts ~19 min and
+  takes ~660 MB (mp4v).
