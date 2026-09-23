@@ -23,12 +23,11 @@ from typing import Callable, Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from .interpolate_contact_points import (
+from .interpolate_contact_points import interpolate_contact_column, read_parquet_metadata
+from .interpolation_rules import (
     GapReasonCounts,
     anchor_rows_from_frame_index,
     check_reference_vertex_count,
-    interpolate_contact_column,
-    read_parquet_metadata,
 )
 from .review_touches import Touch, anchor_labels, block_labels, chapters_table
 from .review_video import RenderParams, RenderedVideo, render_block_review

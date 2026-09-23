@@ -49,13 +49,16 @@ Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` 
    - For each block, it writes one side-by-side review mp4 covering the whole block (every touch, speed and force), plus a chapters CSV that places each touch in the video (Decision D, replacing the earlier stratified touch choice).
    - It writes one review index per session (one row per block video), where Basil records his verdicts.
 6. **Launcher.** Register the workflow in `configs/launcher.yaml` under Postprocess.
+7. **Harden `interpolate_depth_field.py`** (Basil's decision, 2026-09-23; Phase 3b, Decision F). Moved here from Out of Scope. It is hardened as a standalone tool to the standard of `interpolate_contact_points.py`:
+   - order-independent aggregation (true mean; `min` = deepest as default),
+   - mandatory `units`, sign convention and vertex-count checks,
+   - silent skips replaced by raises,
+   - the shared anchor/gap rule.
+
+   The review video does not use it; depth for the video is carried through the contact morph in a later step.
 
 ### Out of Scope
 - Wiring interpolation into the canonical postprocessing chain (`blocks_*` stage folders), or changing any existing stage output. That decision follows Basil's visual review and gets its own plan.
-- Hardening `interpolate_depth_field.py`. It is imported for history only and nothing calls it. Its known defects are listed in its module docstring and in a follow-up idea note:
-  - the order-dependent `--aggregate mean`,
-  - the `units` default,
-  - the vertex-count check being optional.
 - Comparing against, or replacing, the analysis repository's cubic `limit_area='inside'` 1 kHz interpolation (separate repository).
 - A shaded-mesh PyVista renderer. Haonan's OpenCV projection renderer is extended instead (see Alternatives).
 - Haonan's other scripts. `interpolate_test.py`, `inspect_rf_centered.py` and `plot_contact_depth_field.py` are not imported; the last one was "as received" from a third party and is not his work.
@@ -183,7 +186,8 @@ git branch -D import/haonan-contact-interpolation   # local temp ref only
 | `contact_interpolation/review_video.py` (from Haonan's `interpolate_video.py`) | Draw side-by-side frames and encode mp4 | original + interpolated `DataFrame`, forearm vertices, optional RGB frame source, render params → mp4 path | interpolation algorithm, session layout, DAG |
 | `contact_interpolation/review_touches.py` (added in Phase 3) | Touches from anchor rows (label checks), per-anchor header labels, chapters table, `review_index.csv` and its reviewer protection | block `DataFrame` + anchor rows → touches; touches + sampled rows → chapters; rows → CSV | file locations, DAG, algorithm, rendering |
 | `contact_interpolation/review_tasks.py` (added in Phase 3) | File-level tasks: one block CSV → interpolated CSV + report JSON; one block → one mp4 + chapters CSV | resolved paths + params → files | DAG, idempotency, session discovery |
-| `contact_interpolation/interpolate_depth_field.py` | Imported as-is (history only) | — | — (nothing calls it; documented as not hardened) |
+| `contact_interpolation/interpolation_rules.py` (added in Phase 3b) | Rules shared by both gap-filling tools: anchor and gap rule, gap-reason counts, on-surface check, reference-forearm vertex-count and id-range checks | anchor rows + frame indices + contact counts → gap reasons; points + KD-tree → raise; metadata / ids + vertex count → raise | column names, file paths, sessions, DAG |
+| `contact_interpolation/interpolate_depth_field.py` (hardened in Phase 3b) | Fill interpolable gaps of a per-vertex depth field; read/write its parquet | depth table + anchor rows + frame indices + times + surface model + params → long-form table (`is_measured`) + gap-reason counts + contact mode; CLI: required paths → one parquet per block | `postprocessing.gui`, `preprocessing` (heavy package roots), session layout, rendering, DAG |
 | `code/scripts/contact_interpolation_review.py` | Orchestration: resolve sessions and stage paths, run the two tasks, idempotency | DAG YAML → files under `contact_interpolation_review/` | algorithm internals |
 | `configs/contact_interpolation_review_dag.yaml` | Declare sessions, `source_stage`, render and interpolation options | — | — |
 
@@ -193,7 +197,8 @@ code/src/postprocessing/contact_interpolation/
 ├── README.md                       # Haonan (imported), + Basil note on in-repo usage
 ├── surface_morph.py                # Haonan → hardened
 ├── interpolate_contact_points.py   # Haonan → hardened, frame-index anchor rule
-├── interpolate_depth_field.py      # Haonan, imported unchanged (not wired)
+├── interpolation_rules.py          # Basil (Phase 3b): anchor/gap rule, surface and forearm checks
+├── interpolate_depth_field.py      # Haonan → hardened in Phase 3b (standalone, not wired)
 └── review_video.py                 # Haonan's interpolate_video.py, renamed + side-by-side
 code/scripts/contact_interpolation_review.py
 configs/contact_interpolation_review_dag.yaml
@@ -284,6 +289,31 @@ code/tests/test_contact_interpolation.py
 - Haonan's standalone `review_video` CLI (lenient parser, silent skips, ST13-01 prefix) was removed; the workflow replaces it.
 - The conda env is `social-touch` on this machine (no `social-touch-env`).
 - 3.6 status (2026-09-23): a first run (per-touch design) was stopped after ST13-01 (4 interpolated CSVs + reports, 7 per-touch videos under `videos/<cell>/`, an old-format `review_index.csv`) and ST16-05 blocks 01–03 (interpolated only). The per-touch videos and old index are obsolete under Decision D and were left in place for Basil to delete. The whole-block sample for ST13-01 block 01 is at `videos/block-order-01_review.mp4` (+ `_chapters.csv`): 147 touches, 35 036 frames, 19:28 of video (0.091× real time, 11.0× slower), 586 MB (mp4v), rendered in 293 s. The full run waits for Basil's check; interpolated blocks are skipped as up to date.
+
+**Dependencies:** Phase 2.
+
+### Phase 3b: Harden depth-field tool
+**Started:** 2026-09-23
+**Completed:** 2026-09-23
+**Goal:** `interpolate_depth_field.py` is correct and fail-fast as a standalone tool, to the standard of `interpolate_contact_points.py` (Decision F).
+
+- [x] 3b.1 Move the shared rules to `contact_interpolation/interpolation_rules.py`: anchor validation, the gap rule and `GapReasonCounts`, the on-surface check, `check_reference_vertex_count`, and a new `check_vertex_ids_in_range` (logic of `validate_vertex_ids_against_reference`, copied because `contact_depth_field_io.py` cannot be imported without Open3D, OpenCV and PyQt5). The contact tool uses them unchanged.
+- [x] 3b.2 Aggregation: `aggregate_by_key` (per-vertex sum / count for `mean`; `min` = deepest by default; `max`), order-independent bit for bit. It applies to duplicate `(frame, vertex)` input rows and to converging morph paths. Replaces the order-dependent pairwise fold `0.5 * (prev + depth)`.
+- [x] 3b.3 Input contract in `load_depth_field`: schema version with `vertex_id`, `units == "mm"` and `sign_convention == "negative_is_penetrating"` required (a missing key raises), and column dtypes asserted. Vertex-count check mandatory; `vertex_id` range checked; stored points ≤ 15 mm from their vertex.
+- [x] 3b.4 Silent skips become raises: missing time column, a frame spanning several CSV rows, a contacting frame with no CSV row, a block without its merged CSV (`--fields`/`--merged` paired by order, block tags must match), an empty morph, a non-finite output time.
+- [x] 3b.5 Contact tool's anchor/gap rule (consecutive `frame_index`; `onset`/`offset`/`frame_skip`/`no_contact`), `empty_share_single_vertex`, ≤ 15 mm post-condition, and a per-gap bound check (interpolated depth within the anchors' [min, max]). `--max-frame-gap` removed.
+- [x] 3b.6 Pure `interpolate_depth_table` + thin CLI with required paths. Output schema `contact_depth_field_interpolated` v1 (float64 depth, float32 x/y/z, int32 vertex_id, `is_measured`), atomic write, reader raising on an unknown schema or version; input metadata carried forward, plus parameters, gap counts and source commit `e4c2649`.
+- [x] 3b.7 Tests in `code/tests/test_contact_interpolation.py` (synthetic): order-independent mean, min/deepest, units/sign/version, vertex count and range, the former silent skips, gap reasons, verbatim anchors, depth bounds, writer/reader contract, CLI.
+- [x] 3b.8 Real data, ST13-01 `rf_centered`, outputs in the scratchpad only. Block 01 (single): 882 gaps, 28 515 rows, vertex sets identical to the contact tool on 28 515 / 28 515 rows. Block 02 (multi): 1743 gaps, 56 361 rows (same gap counts as the contact tool), vertex sets differ on 1670 rows (2.96%, median Jaccard 0.944); empty-share gaps 482 vs 498. Measured depths equal the input's per-vertex min on both blocks.
+- [x] 3b.9 Remove the "NOT HARDENED" docstring section; document the remaining discrepancy in the module docstring and in `docs/development/plans/ideas/harden-depth-field-interpolation.md`.
+
+**Files Modified:** `contact_interpolation/interpolate_depth_field.py`, `interpolate_contact_points.py`, `review_tasks.py`, `__init__.py`; new `contact_interpolation/interpolation_rules.py`; `code/tests/test_contact_interpolation.py`; `docs/development/plans/ideas/harden-depth-field-interpolation.md`.
+
+**Phase 3b notes:**
+- Known discrepancy (documented, not fixed): the depth tool clusters unique vertex ids after aggregation, the contact tool clusters raw CSV points (duplicates, ≤ 0.1 mm offsets). Whole-hand blocks differ on ~3% of interpolated rows; single-finger blocks agree exactly.
+- The ST13-01 `blocks_rf_centered` parquets declare `coordinate_space: pca_calibrated`, yet their points pass the ≤ 15 mm check against the `forearm_rf_centered` PLY vertices their ids name. The tool carries the input's value forward unchanged. The label looks stale upstream; not investigated.
+- Block 02 holds one row with `signed_depth_mm = +7.6e-6`. The sign convention is therefore asserted on the metadata, not as `signed_depth_mm <= 0` per row.
+- The pure function is named `interpolate_depth_table` so that the package export does not shadow the `interpolate_depth_field` submodule.
 
 **Dependencies:** Phase 2.
 
@@ -382,6 +412,8 @@ code/tests/test_contact_interpolation.py
 - **D. One video per block** (Basil, 2026-09-23, after the first sample). Each video covers the whole block (first to last anchor: every touch, speed and force); the header shows the current touch or "no touch". 4 videos for ST13-01, 16 for ST16-05, at `videos/<block>_review.mp4`, each with `videos/<block>_chapters.csv` (one row per touch, start/end in the video). `review_index.csv` has one row per block. Stratified selection and its options are removed; the label-consistency checks and the reviewer protection stay.
 - **E. Camera from the RF viewer settings** (Basil, 2026-09-23). Asked: project the point panels with the camera stored by the RF viewers (position, focal point, view-up, view angle), loaded from its source. **Blocked**: the store is `rf_camera_settings.json`, written by the analysis repository's `spatial_set_camera` task to `<data>/4_analysed/spatial_set_camera/` (`camera_position`, `focal_point`, `up_vector` per session; `view_angle` not stored); no such file exists in the data root (or under F:\GitHub, D:\, Documents), and this repository's `forearm_stage_inspector` keeps its per-session camera in memory only. Reading an analysis-stage output from postprocessing would also invert the stage boundary. Until Basil decides, the renderer keeps the configurable elevation/azimuth view, now fitted to the whole forearm.
 
+- **F. Harden the depth-field tool** (Basil, 2026-09-23). `interpolate_depth_field.py` moves from Out of Scope into scope (In Scope item 7, Phase 3b). It is hardened to the standard of `interpolate_contact_points.py` as a standalone tool only. The review video does not use it: depth for the video is carried through the contact morph in a later step. Default aggregation stays `min` (deepest), consistent with the depth-field viewer. The whole-hand vertex-set discrepancy with the contact tool (~3% of rows) is documented, not fixed.
+
 ## Noted, out of scope
 
 - `find_single_touches.py:37-43` silently fills in `tap` / `normal` when metadata columns are missing, which breaks the fail-fast rule. It did not trigger for these two sessions. Recorded in an idea note, `docs/development/plans/ideas/fail-fast-single-touch-metadata.md`.
@@ -395,6 +427,7 @@ code/tests/test_contact_interpolation.py
 | Phase 1 — history import | 0.5 day | None |
 | Phase 2 — fail-fast adaptation | 1–1.5 days | Phase 1 |
 | Phase 3 — review harness + run | 1–1.5 days | Phase 2 |
+| Phase 3b — harden depth-field tool | 0.5 day | Phase 2 |
 | Phase 4 — tests & docs | 0.5–1 day | Phases 2–3 |
 
 ---

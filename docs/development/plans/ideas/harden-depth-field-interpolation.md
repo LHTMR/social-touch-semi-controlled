@@ -1,36 +1,68 @@
 # Idea: Harden Depth-Field Interpolation
 
 **Date:** 2026-09-23
-**Status:** Idea
+**Status:** Hardening done (plan `contact-interpolation-import.md`, Phase 3b, 2026-09-23). One known discrepancy remains, documented below.
 
 ## Summary
 
 `code/src/postprocessing/contact_interpolation/interpolate_depth_field.py`
 (Haonan) morphs the per-vertex contact depth field across the Kinect→neural
-merge gaps. It came in with the contact-interpolation import for history only:
-nothing calls it, and it breaks the fail-fast rule in several places. It has to
-be hardened before any workflow uses it.
+merge gaps. It came in with the contact-interpolation import for history only,
+and broke the fail-fast rule in several places. Basil decided on 2026-09-23 to
+harden it as a standalone tool, to the standard of `interpolate_contact_points.py`.
+The review video does not use it: depth for the video is carried through the
+contact morph in a later step.
 
-## Rough Approach
+## What was done (Phase 3b)
 
-- Replace `--aggregate mean` with a true mean. At present, when several paths
-  land on one vertex the depths are folded pairwise (`0.5 * (previous + depth)`),
-  so the result depends on path order and is not the mean.
-- `load_depth_field`: raise when the `units` metadata key is missing instead of
-  defaulting it to `"mm"`.
-- Make the PLY vs `reference_ply_vertex_count` check mandatory. Reuse
-  `check_reference_vertex_count` from `interpolate_contact_points.py`, or
-  `validate_vertex_ids_against_reference` in `contact_depth_field_io.py`, which
-  also checks the id range.
-- Replace the silent skips with raises: a parquet with no matching merged CSV, a
-  contacting frame with no merged-CSV row, a missing time column (NaN times),
-  an empty morph.
-- Use the frame-index anchor rule and gap-reason counts from
-  `interpolate_contact_points.py`, and add an `is_interpolated` flag and
-  on-surface checks to match it.
-- Split the pure logic from the CLI, as was done for the contact tool.
+- **Aggregation.** `--aggregate mean` is a true per-vertex sum / count. `min`
+  (deepest, the default) and `max` are kept. All three sort each vertex's values
+  before reducing them, so the result does not depend on row or path order, bit
+  for bit. The same rule applies to duplicate `(frame, vertex)` input rows and
+  to several morph paths landing on one vertex. `min` of signed depth equals the
+  `np.maximum.at` on penetration in `stage_depth_field.py`.
+- **Input contract.** Reading raises if `units` is missing or not `mm`, if
+  `sign_convention` is missing or not `negative_is_penetrating`, if the schema
+  version does not carry `vertex_id`, or if a column is missing or has another
+  dtype. The PLY vertex count check is mandatory (`check_reference_vertex_count`),
+  every `vertex_id` must be in range, and every stored point must lie ≤ 15 mm
+  from the vertex its id names.
+- **Silent skips became raises:** missing time column, a frame spanning several
+  CSV rows, a contacting frame with no CSV row, a block without its merged CSV
+  (the CLI pairs `--fields` and `--merged` by order and checks the block tags),
+  an empty morph, a non-finite time on an output row.
+- **Shared rules.** The anchor and gap rule (consecutive `frame_index`; reasons
+  `onset`/`offset`/`frame_skip`/`no_contact`), the `empty_share_single_vertex`
+  counter, the ≤ 15 mm on-surface check and the reference-forearm checks moved to
+  `contact_interpolation/interpolation_rules.py`, used by both tools.
+- **Structure.** Pure `interpolate_depth_table` plus a thin CLI with required
+  paths. Output parquet: schema `contact_depth_field_interpolated` v1,
+  `signed_depth_mm` float64, `x/y/z` float32, `vertex_id` int32, `is_measured`
+  (True on anchor rows, False on interpolated rows), atomic write; the reader
+  raises on an unknown schema or version. The input metadata is carried forward,
+  with the parameters, gap counts and source commit `e4c2649` added. The writer
+  of `contact_depth_field_io.py` is not reused: its package root imports Open3D,
+  OpenCV and PyQt5, and its schema is per-frame, not per-row.
+
+## Known discrepancy (not fixed)
+
+The depth tool clusters the **unique vertex ids** of a frame, after aggregation.
+The contact tool clusters the **raw CSV points**, including duplicates and
+≤ 0.1 mm offsets. Patch clustering, the minimum patch size and the matching
+therefore see slightly different point sets.
+
+- Whole-hand blocks: the two tools land on different vertex sets in ~3% of the
+  interpolated rows. ST13-01 block 02: 1670 of 56 361 rows (2.96%), median
+  Jaccard 0.944 on the rows that differ. The empty-share count also differs
+  (482 gaps here vs 498 in the contact tool).
+- Single-finger blocks agree exactly: ST13-01 block 01, 28 515 of 28 515 rows.
+
+Possible fix if the two must agree: morph the depth field on the same raw point
+set as the contact tool (carry each raw point's depth), or cluster the contact
+tool on unique vertices too. Neither is needed while the depth tool stays
+standalone.
 
 ## Notes
 
-- The known defects are also listed in the module docstring.
-- Source: plan `contact-interpolation-import.md` (Out of Scope, task 2.7).
+- The known limitation is also stated in the module docstring.
+- Source: plan `contact-interpolation-import.md` (task 2.7; Phase 3b; Decision F).

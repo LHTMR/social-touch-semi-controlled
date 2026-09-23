@@ -622,3 +622,356 @@ def test_review_tasks_end_to_end_on_a_synthetic_session(tmp_path):
     assert chapters["single_touch_id"].tolist() == [3]
     assert chapters.loc[0, "n_anchors"] == 3
     assert chapters.loc[0, "video_start"] == "00:00.4"  # video frame 11 at 30 fps
+
+
+# ============================================================ depth field
+# Phase 3b: interpolate_depth_field.py hardened to the contact tool's rules.
+
+from postprocessing.contact_interpolation import (  # noqa: E402
+    aggregate_by_key,
+    interpolate_depth_table,
+    load_depth_field,
+    read_interpolated_depth_field,
+    write_interpolated_depth_field,
+)
+from postprocessing.contact_interpolation import interpolate_depth_field as depth_module  # noqa: E402
+
+DEPTH_PARAMS = dict(
+    aggregate="min",
+    contact_mode="single",
+    cluster_eps=4.0,
+    min_cluster_size=3,
+    max_surface_distance_mm=15.0,
+    source="synthetic-depth-block",
+)
+DEPTH_META = {
+    "schema_version": "2",
+    "coordinate_space": "rf_centered",
+    "units": "mm",
+    "sign_convention": "negative_is_penetrating",
+    "produced_by": "compute_somatosensory_characteristics",
+    "reference_ply": "S_forearm.ply",
+    "reference_ply_vertex_count": "105",
+    "dedup_epsilon": "0.5",
+}
+
+
+def _vid(x: int, y: int) -> int:
+    """Vertex id of grid point (x, y) on the default ``_strip()``."""
+    return y * 21 + x
+
+
+def _depth_block(contacts, frames, vertices, lead: int = 0, tail: int = 0):
+    """A depth table plus merged-CSV anchors and times, ROWS_PER_GAP rows apart.
+
+    ``contacts`` holds, per anchor, a list of ``(vertex_id, signed_depth_mm)``.
+    """
+    n_rows = lead + (len(contacts) - 1) * (ROWS_PER_GAP + 1) + 1 + tail
+    rows = lead + np.arange(len(contacts), dtype=np.int64) * (ROWS_PER_GAP + 1)
+    records = [(f, v, d) for f, cs in zip(frames, contacts) for v, d in cs]
+    f = np.array([r[0] for r in records], dtype=np.int32)
+    v = np.array([r[1] for r in records], dtype=np.int32)
+    d = np.array([r[2] for r in records], dtype=np.float64)
+    xyz = vertices[v.astype(np.int64)].astype(np.float32).reshape(-1, 3)
+    table = pd.DataFrame({"frame_index": f, "time_s": f / 30.0, "x": xyz[:, 0], "y": xyz[:, 1],
+                          "z": xyz[:, 2], "signed_depth_mm": d, "vertex_id": v})
+    times = np.arange(n_rows, dtype=np.float64) / 1000.0
+    return table, rows, np.asarray(frames, dtype=np.int64), times
+
+
+def _run_depth(table, rows, frames, times, vertices, **overrides):
+    return interpolate_depth_table(table, rows, frames, times, _model(vertices),
+                                   **{**DEPTH_PARAMS, **overrides})
+
+
+def _write_depth_parquet(path, table, meta):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    arrow = pa.Table.from_pandas(table, preserve_index=False)
+    pq.write_table(arrow.replace_schema_metadata(meta), path)
+
+
+def test_aggregate_by_key_is_order_independent_bit_for_bit():
+    rng = np.random.default_rng(7)
+    keys = rng.integers(0, 20, 2000)
+    values = rng.normal(size=2000) * 1e3
+    for how in ("min", "max", "mean"):
+        k1, v1 = aggregate_by_key(keys, values, how)
+        perm = rng.permutation(len(keys))
+        k2, v2 = aggregate_by_key(keys[perm], values[perm], how)
+        np.testing.assert_array_equal(k1, k2)
+        np.testing.assert_array_equal(v1.view(np.int64), v2.view(np.int64))  # bit for bit
+    k, mean = aggregate_by_key(keys, values, "mean")
+    expected = pd.Series(values).groupby(keys).mean()
+    np.testing.assert_allclose(mean, expected.loc[k].to_numpy(), rtol=1e-12)
+
+
+def test_depth_mean_is_order_independent_for_duplicates_and_converging_paths():
+    vertices = _strip()
+    # Duplicates at the start; three start vertices converge onto one end vertex.
+    start = [(_vid(2, 1), -1.0), (_vid(2, 1), -2.5), (_vid(2, 2), -0.3),
+             (_vid(2, 3), -1.7), (_vid(2, 2), -0.1)]
+    end = [(_vid(6, 2), -4.0)]
+    table, rows, frames, times = _depth_block([start, end], [0, 1], vertices, lead=2, tail=2)
+
+    result, _, _ = _run_depth(table, rows, frames, times, vertices, aggregate="mean")
+    shuffled = table.iloc[np.random.default_rng(3).permutation(len(table))].reset_index(drop=True)
+    again, _, _ = _run_depth(shuffled, rows, frames, times, vertices, aggregate="mean")
+    pd.testing.assert_frame_equal(result, again, check_exact=True)
+
+    measured = result[result["is_measured"]].set_index("vertex_id")["signed_depth_mm"]
+    assert measured[_vid(2, 1)] == pytest.approx(-1.75)
+    assert measured[_vid(2, 2)] == pytest.approx(-0.2)
+    # The last filled row: all three paths have reached the end vertex, and the
+    # value is their mean, not a pairwise fold.
+    last = result[result["row"] == rows[1] - 1]
+    assert last["vertex_id"].tolist() == [_vid(6, 2)]
+    t = ROWS_PER_GAP / (ROWS_PER_GAP + 1)
+    expected = (1 - t) * np.mean([-1.75, -0.2, -1.7]) + t * -4.0
+    assert last["signed_depth_mm"].iloc[0] == pytest.approx(expected, abs=1e-12)
+
+
+@pytest.mark.parametrize("how, expected", [("min", -3.0), ("max", -1.0), ("mean", -2.0)])
+def test_depth_duplicate_rows_aggregate(how, expected):
+    vertices = _strip()
+    v = _vid(5, 2)
+    table, rows, frames, times = _depth_block([[(v, -1.0), (v, -3.0), (v, -2.0)]], [4], vertices)
+    result, _, _ = _run_depth(table, rows, frames, times, vertices, aggregate=how)
+    assert result["signed_depth_mm"].tolist() == [pytest.approx(expected)]
+
+
+def test_depth_min_is_deepest_and_matches_the_viewer_rule():
+    """min(signed) == -max(penetration), the np.maximum.at rule of stage_depth_field."""
+    rng = np.random.default_rng(11)
+    ids = rng.integers(0, 30, 500)
+    signed = -rng.uniform(0, 8, 500)
+    keys, deepest = aggregate_by_key(ids, signed, "min")
+    penetration = np.full(30, -np.inf)
+    np.maximum.at(penetration, ids, -signed)
+    np.testing.assert_array_equal(deepest, -penetration[keys])
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"units": None}, "no 'units'"),
+    ({"units": "m"}, "units='m'"),
+    ({"sign_convention": None}, "no 'sign_convention'"),
+    ({"sign_convention": "positive_is_penetrating"}, "sign_convention="),
+    ({"schema_version": "1"}, "schema_version"),
+])
+def test_depth_load_requires_units_sign_and_version(tmp_path, change, message):
+    vertices = _strip()
+    table, *_ = _depth_block([[(_vid(3, 2), -1.0)]], [0], vertices)
+    meta = {k: v for k, v in {**DEPTH_META, **change}.items() if v is not None}
+    path = tmp_path / "block-order-01_contact_depth_field.parquet"
+    _write_depth_parquet(path, table, meta)
+    with pytest.raises(ValueError, match=message):
+        load_depth_field(path)
+
+
+def test_depth_load_rejects_a_downcast_depth(tmp_path):
+    vertices = _strip()
+    table, *_ = _depth_block([[(_vid(3, 2), -1.0)]], [0], vertices)
+    table["signed_depth_mm"] = table["signed_depth_mm"].astype(np.float32)
+    path = tmp_path / "block-order-01_contact_depth_field.parquet"
+    _write_depth_parquet(path, table, DEPTH_META)
+    with pytest.raises(ValueError, match="signed_depth_mm"):
+        load_depth_field(path)
+
+
+def test_depth_vertex_id_out_of_range_raises():
+    vertices = _strip()
+    table, rows, frames, times = _depth_block([[(_vid(3, 2), -1.0)]], [0], vertices)
+    table.loc[0, "vertex_id"] = len(vertices)
+    with pytest.raises(ValueError, match=r"outside \[0, 105\)"):
+        _run_depth(table, rows, frames, times, vertices)
+
+
+def test_depth_contacting_frame_without_an_anchor_row_raises():
+    vertices = _strip()
+    table, rows, frames, times = _depth_block([[(_vid(3, 2), -1.0)], [(_vid(4, 2), -1.0)]],
+                                              [0, 1], vertices)
+    table.loc[1, "frame_index"] = 9
+    with pytest.raises(ValueError, match="no anchor row"):
+        _run_depth(table, rows, frames, times, vertices)
+
+
+def test_depth_frame_spanning_two_csv_rows_raises():
+    vertices = _strip()
+    table, rows, _, times = _depth_block([[(_vid(3, 2), -1.0)], [(_vid(4, 2), -1.0)]],
+                                         [0, 1], vertices)
+    column = np.full(len(times), np.nan)
+    column[rows] = 0  # frame 0 on two rows
+    anchor_rows, anchor_frames = anchor_rows_from_frame_index(column, "synthetic")
+    with pytest.raises(ValueError, match="not strictly increasing"):
+        _run_depth(table, anchor_rows, anchor_frames, times, vertices)
+
+
+def test_depth_non_finite_time_on_an_output_row_raises():
+    vertices = _strip()
+    table, rows, frames, times = _depth_block([[(_vid(3, 2), -1.0)], [(_vid(4, 2), -2.0)]],
+                                              [0, 1], vertices)
+    times[rows[0] + 5] = np.nan
+    with pytest.raises(ValueError, match="time column is not finite"):
+        _run_depth(table, rows, frames, times, vertices)
+
+
+def test_depth_point_off_its_vertex_raises():
+    vertices = _strip()
+    table, rows, frames, times = _depth_block([[(_vid(3, 2), -1.0)]], [0], vertices)
+    table["x"] += np.float32(20.0)
+    with pytest.raises(ValueError, match="not in the same coordinate space"):
+        _run_depth(table, rows, frames, times, vertices)
+
+
+def test_depth_the_four_gap_reasons_are_left_empty_and_counted():
+    vertices = _strip()
+    p, q = [(_vid(5, 2), -1.0)], [(_vid(6, 2), -2.0)]
+    #          onset  interp interp  frame_skip  offset  no_contact
+    contacts = [[], p, q, p, q, [], []]
+    frames = [0, 1, 2, 3, 5, 6, 7]
+    table, rows, anchor_frames, times = _depth_block(contacts, frames, vertices)
+
+    result, counts, mode = _run_depth(table, rows, anchor_frames, times, vertices)
+
+    assert counts.as_dict() == {"interpolated": 2, "onset": 1, "offset": 1, "frame_skip": 1,
+                                "no_contact": 1, "rows_interpolated": 2 * ROWS_PER_GAP,
+                                "empty_share_single_vertex": 0}
+    assert mode == "single"
+    filled = set(result.loc[~result["is_measured"], "row"].tolist())
+    expected = set(range(rows[1] + 1, rows[2])) | set(range(rows[2] + 1, rows[3]))
+    assert filled == expected
+    assert set(result.loc[result["is_measured"], "row"].tolist()) == set(rows[1:5].tolist())
+
+
+def test_depth_nothing_to_fill_returns_no_mode():
+    vertices = _strip()
+    table, rows, frames, times = _depth_block([[(_vid(5, 2), -1.0)], []], [0, 1], vertices)
+    result, counts, mode = _run_depth(table, rows, frames, times, vertices, contact_mode="auto")
+    assert mode is None and counts.offset == 1 and result["is_measured"].all()
+
+
+def test_depth_anchor_rows_carry_the_input_depths_verbatim():
+    vertices = _strip()
+    start = [(_vid(2, 2), -1.2345678901234567), (_vid(3, 2), -0.1), (_vid(2, 3), -7.000000000000001)]
+    end = [(_vid(9, 2), -2.5), (_vid(10, 2), -0.3333333333333333)]
+    table, rows, frames, times = _depth_block([start, end], [10, 11], vertices, lead=3, tail=4)
+
+    result, _, _ = _run_depth(table, rows, frames, times, vertices)
+
+    measured = result[result["is_measured"]]
+    got = dict(zip(zip(measured["row"], measured["vertex_id"]), measured["signed_depth_mm"]))
+    want = {(int(rows[k]), v): d for k, cs in enumerate([start, end]) for v, d in cs}
+    assert got.keys() == want.keys()
+    for key, depth in want.items():
+        assert np.float64(got[key]).tobytes() == np.float64(depth).tobytes()  # byte for byte
+    assert list(result.columns) == list(depth_module.OUTPUT_COLUMN_DTYPES)
+    assert result.dtypes.to_dict() == depth_module.OUTPUT_COLUMN_DTYPES
+    np.testing.assert_array_equal(result["time_nerve"], times[result["row"]])
+    assert not ((result["row"] < rows[0]) | (result["row"] > rows[-1])).any()  # no extrapolation
+
+
+def test_depth_interpolated_values_lie_between_the_anchor_depths():
+    vertices = _strip()
+    rng = np.random.default_rng(5)
+    start_ids = [_vid(1, 1), _vid(2, 1), _vid(1, 2), _vid(2, 2), _vid(1, 3)]
+    end_ids = [_vid(12, 2), _vid(13, 2), _vid(12, 3)]
+    start = [(v, float(d)) for v, d in zip(start_ids, -rng.uniform(0.5, 3.0, len(start_ids)))]
+    end = [(v, float(d)) for v, d in zip(end_ids, -rng.uniform(4.0, 9.0, len(end_ids)))]
+    table, rows, frames, times = _depth_block([start, end], [0, 1], vertices)
+    depths = [d for _, d in start + end]
+
+    for how in ("min", "max", "mean"):
+        result, counts, _ = _run_depth(table, rows, frames, times, vertices, aggregate=how)
+        filled = result[~result["is_measured"]]
+        assert counts.rows_interpolated == ROWS_PER_GAP == filled["row"].nunique()
+        assert filled["signed_depth_mm"].between(min(depths), max(depths)).all()
+
+
+def test_depth_single_path_blends_linearly_along_the_geodesic():
+    vertices = _strip()
+    a, b = _vid(0, 2), _vid(20, 2)
+    table, rows, frames, times = _depth_block([[(a, -1.0)], [(b, -5.0)]], [0, 1], vertices)
+    result, _, _ = _run_depth(table, rows, frames, times, vertices)
+    filled = result[~result["is_measured"]]
+    t = (filled["row"].to_numpy() - rows[0]) / (ROWS_PER_GAP + 1)
+    np.testing.assert_allclose(filled["signed_depth_mm"], (1 - t) * -1.0 + t * -5.0, rtol=0, atol=1e-12)
+    assert (np.diff(filled["signed_depth_mm"]) < 0).all()  # deeper as it slides
+    assert (filled["y"] == 2.0).all() and (np.diff(filled["x"]) >= 0).all()  # on the geodesic
+
+
+def test_interpolated_depth_writer_and_reader_contract(tmp_path):
+    vertices = _strip()
+    table, rows, frames, times = _depth_block([[(_vid(3, 2), -1.0)], [(_vid(8, 2), -2.0)]],
+                                              [0, 1], vertices)
+    result, counts, mode = _run_depth(table, rows, frames, times, vertices)
+    meta = depth_module.build_output_metadata(
+        DEPTH_META, interpolated_from="in.parquet", merged_csv="in.csv", n_csv_rows=len(times),
+        params={"aggregate": "min"}, counts=counts, contact_mode=mode)
+    assert meta["source_commit"] == "e4c2649" and meta["source_schema_version"] == "2"
+    assert meta["sign_convention"] == "negative_is_penetrating" and meta["units"] == "mm"
+
+    path = tmp_path / "out.parquet"
+    write_interpolated_depth_field(result, meta, path)
+    back, back_meta = read_interpolated_depth_field(path)
+    pd.testing.assert_frame_equal(back, result, check_exact=True)
+    assert back_meta == meta
+
+    with pytest.raises(ValueError, match="dtype"):
+        write_interpolated_depth_field(result.astype({"signed_depth_mm": np.float32}), meta, path)
+    with pytest.raises(ValueError, match="zero-row"):
+        write_interpolated_depth_field(result.iloc[:0], meta, path)
+    import pyarrow.parquet as pq
+    arrow = pq.read_table(path)
+    pq.write_table(arrow.replace_schema_metadata({**meta, "schema_version": "99"}), path)
+    with pytest.raises(ValueError, match="refusing to decode"):
+        read_interpolated_depth_field(path)
+
+
+def _depth_session(tmp_path, *, meta=None, time_column="time_nerve", csv_block="01"):
+    """PLY + depth parquet + merged CSV on disk, for the CLI."""
+    plyfile = pytest.importorskip("plyfile")
+    vertices = _strip()
+    ply = tmp_path / "S_forearm.ply"
+    data = np.array([tuple(v) for v in vertices], dtype=[("x", "f8"), ("y", "f8"), ("z", "f8")])
+    plyfile.PlyData([plyfile.PlyElement.describe(data, "vertex")]).write(str(ply))
+    table, rows, frames, times = _depth_block([[(_vid(3, 2), -1.0)], [(_vid(8, 2), -2.0)]],
+                                              [0, 1], vertices, lead=2, tail=2)
+    parquet = tmp_path / "S_block-order-01_contact_depth_field_pca-xyz.parquet"
+    _write_depth_parquet(parquet, table, DEPTH_META if meta is None else meta)
+    frame_index = np.full(len(times), np.nan)
+    frame_index[rows] = frames
+    csv = tmp_path / f"S_block-order-{csv_block}_merged_data_pca-xyz.csv"
+    pd.DataFrame({"frame_index": frame_index, time_column: times}).to_csv(csv, index=False)
+    return ["--ply", str(ply), "--fields", str(parquet), "--merged", str(csv),
+            "--outdir", str(tmp_path / "out"), "-k", "8"]
+
+
+def test_depth_cli_writes_a_readable_parquet(tmp_path):
+    assert depth_module.main(_depth_session(tmp_path)) == 0
+    back, meta = read_interpolated_depth_field(
+        tmp_path / "out" / "S_block-order-01_contact_depth_field_pca-xyz_interpolated.parquet")
+    assert back["is_measured"].sum() == 2 and (~back["is_measured"]).sum() > 0
+    assert meta["param_aggregate"] == "min" and meta["contact_mode"] in ("single", "multi")
+
+
+@pytest.mark.parametrize("meta, message", [
+    ({k: v for k, v in DEPTH_META.items() if k != "reference_ply_vertex_count"},
+     "no 'reference_ply_vertex_count'"),
+    ({**DEPTH_META, "reference_ply_vertex_count": "104"}, "104 vertices"),
+])
+def test_depth_cli_vertex_count_missing_or_mismatched_raises(tmp_path, meta, message):
+    with pytest.raises(ValueError, match=message):
+        depth_module.main(_depth_session(tmp_path, meta=meta))
+
+
+def test_depth_cli_missing_time_column_raises(tmp_path):
+    with pytest.raises(KeyError, match="time_nerve"):
+        depth_module.main(_depth_session(tmp_path, time_column="time_kinect"))
+
+
+def test_depth_cli_block_without_its_merged_csv_raises(tmp_path):
+    with pytest.raises(SystemExit):
+        depth_module.main(_depth_session(tmp_path, csv_block="02"))
+    with pytest.raises(ValueError, match="block-order-NN"):
+        depth_module.block_tag(tmp_path / "S_merged_data.csv")

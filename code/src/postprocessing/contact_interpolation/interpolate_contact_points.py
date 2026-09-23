@@ -32,6 +32,9 @@ contact point. Every other gap is left as it is and counted by reason:
 * ``offset``     - adjacent frames, the later one has no contact;
 * ``no_contact`` - adjacent frames, neither has a contact.
 
+The rule is implemented once, in ``interpolation_rules.py``, and shared with
+``interpolate_depth_field.py``.
+
 Rows before the first and after the last anchor are never filled (no
 extrapolation). Anchor rows are copied through verbatim, and the
 ``<column>_is_interpolated`` flag marks the filled rows.
@@ -55,14 +58,22 @@ from __future__ import annotations
 
 import argparse
 import logging
-from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import List, Mapping, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
 
+from .interpolation_rules import (
+    GAP_REASONS,
+    GapReasonCounts,
+    anchor_rows_from_frame_index,
+    check_reference_vertex_count,
+    classify_gaps,
+    require_on_surface,
+    validate_anchors,
+)
 from .surface_morph import (
     DEFAULT_CLUSTER_EPS,
     DEFAULT_K,
@@ -91,9 +102,7 @@ DEFAULT_TIME_COL = "time_nerve"  # dense (neural-rate) time column carried into 
 # knowledge-base note bug-rf-explorer-nearest-vertex-distance.md.
 DEFAULT_MAX_SURFACE_DISTANCE_MM = 15.0
 DEFAULT_GEODESIC_CACHE_SOURCES = 2000  # ~430 MB of cached rows at 17 929 vertices
-REFERENCE_VERTEX_COUNT_KEY = "reference_ply_vertex_count"  # depth-field parquet metadata
 CONTACT_MODES = ("auto", "single", "multi")
-GAP_REASONS = ("onset", "offset", "frame_skip", "no_contact")
 
 
 def interpolate_between(
@@ -133,112 +142,6 @@ def interpolate_between(
         reached = {landed[step] for landed in per_path}
         frames.append([tuple(vertices[i]) for i in sorted(reached)])
     return frames, morph.empty_share_single_vertex
-
-
-# ---------------------------------------------------------------- anchors
-
-@dataclass(frozen=True)
-class GapReasonCounts:
-    """How the gaps between consecutive anchors of one block were handled.
-
-    Counts are of gaps (spans with at least one row between two anchors), plus
-    the number of rows filled. A gap is counted under exactly one of
-    ``interpolated``, ``onset``, ``offset``, ``frame_skip`` and ``no_contact``.
-    ``empty_share_single_vertex`` is a subset of ``interpolated``: the gaps
-    whose morph gave at least one cluster the single-vertex rule of
-    ``surface_morph.nearest_share``.
-    """
-
-    interpolated: int
-    onset: int
-    offset: int
-    frame_skip: int
-    no_contact: int
-    rows_interpolated: int
-    empty_share_single_vertex: int
-
-    def as_dict(self) -> dict:
-        return asdict(self)
-
-
-def anchor_rows_from_frame_index(
-    frame_index: Sequence[float],
-    source: str,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Anchor rows and their kinect frame indices from a frame-index column.
-
-    An anchor row is a row whose frame index is not null (the 1 kHz rows
-    between kinect frames carry NaN). The column is passed in as values, so
-    this function does not know the column's name.
-
-    Returns ``(rows, frames)``: int64 positional rows, strictly increasing, and
-    the int64 frame index of each.
-
-    Raises:
-        ValueError: if rows exist but none is an anchor, or if a frame index is
-            not integer-valued.
-    """
-    values = pd.to_numeric(pd.Series(np.asarray(frame_index)), errors="raise").to_numpy(np.float64)
-    rows = np.flatnonzero(~np.isnan(values)).astype(np.int64)
-    if rows.size == 0 and values.size > 0:
-        raise ValueError(
-            f"{source}: {values.size} row(s) but no kinect frame index on any of "
-            "them, so no row anchors a kinect frame"
-        )
-    frames = values[rows]
-    fractional = frames != np.round(frames)
-    if fractional.any():
-        row = int(rows[np.flatnonzero(fractional)[0]])
-        raise ValueError(f"{source}: row {row}: kinect frame index {values[row]} is not an integer")
-    return rows, frames.astype(np.int64)
-
-
-def _validate_anchors(
-    n_rows: int, anchor_rows: np.ndarray, anchor_frames: np.ndarray, source: str,
-) -> Tuple[np.ndarray, np.ndarray]:
-    rows = np.asarray(anchor_rows)
-    frames = np.asarray(anchor_frames)
-    if rows.ndim != 1 or frames.ndim != 1 or len(rows) != len(frames):
-        raise ValueError(
-            f"{source}: anchor rows {rows.shape} and frame indices {frames.shape} "
-            "must be 1-D and of equal length"
-        )
-    if not (np.issubdtype(rows.dtype, np.integer) and np.issubdtype(frames.dtype, np.integer)):
-        raise ValueError(
-            f"{source}: anchor rows ({rows.dtype}) and frame indices ({frames.dtype}) "
-            "must be integer arrays"
-        )
-    if rows.size and (rows[0] < 0 or rows[-1] >= n_rows):
-        raise ValueError(f"{source}: anchor rows outside [0, {n_rows})")
-    step = np.diff(rows)
-    if (step <= 0).any():
-        k = int(np.flatnonzero(step <= 0)[0])
-        raise ValueError(f"{source}: anchor rows not strictly increasing at row {int(rows[k + 1])}")
-    frame_step = np.diff(frames)
-    if (frame_step <= 0).any():
-        k = int(np.flatnonzero(frame_step <= 0)[0])
-        raise ValueError(
-            f"{source}: kinect frame index not strictly increasing at row {int(rows[k + 1])} "
-            f"(frame {int(frames[k])} -> {int(frames[k + 1])})"
-        )
-    return rows.astype(np.int64), frames.astype(np.int64)
-
-
-def _require_on_surface(
-    coords: np.ndarray, tree: cKDTree, max_distance_mm: float, what: str,
-) -> None:
-    """Raise unless every point lies within ``max_distance_mm`` of a vertex."""
-    if len(coords) == 0:
-        return
-    distances, _ = tree.query(coords)
-    worst = float(np.max(distances))
-    if worst > max_distance_mm:
-        raise ValueError(
-            f"{what}: {int(np.count_nonzero(distances > max_distance_mm))} point(s) lie "
-            f"more than {max_distance_mm} mm from the nearest forearm vertex "
-            f"(max {worst:.2f} mm). The contacts and the forearm are probably not in "
-            "the same coordinate space."
-        )
 
 
 # --------------------------------------------------------------------- driver
@@ -292,7 +195,7 @@ def interpolate_contact_column(
         raise KeyError(f"{source}: '{column}' not found. Columns: {list(frame.columns)}")
     if contact_mode not in CONTACT_MODES:
         raise ValueError(f"{source}: contact_mode {contact_mode!r} not in {CONTACT_MODES}")
-    rows, frames = _validate_anchors(len(frame), anchor_rows, anchor_frames, source)
+    rows, frames = validate_anchors(len(frame), anchor_rows, anchor_frames, source)
 
     cells = frame[column].to_numpy(dtype=object)
     off_anchor = np.ones(len(cells), dtype=bool)
@@ -313,23 +216,7 @@ def interpolate_contact_column(
         return coords[offsets[k]:offsets[k + 1]]
 
     # Classify every gap first, so the mode is detected only when needed.
-    reasons = {reason: 0 for reason in GAP_REASONS}
-    to_fill: List[int] = []
-    for k in range(len(rows) - 1):
-        if rows[k + 1] - rows[k] - 1 <= 0:
-            continue  # adjacent rows: no gap
-        start_empty = counts_per_anchor[k] == 0
-        end_empty = counts_per_anchor[k + 1] == 0
-        if frames[k + 1] - frames[k] != 1:
-            reasons["frame_skip"] += 1
-        elif start_empty and end_empty:
-            reasons["no_contact"] += 1
-        elif start_empty:
-            reasons["onset"] += 1
-        elif end_empty:
-            reasons["offset"] += 1
-        else:
-            to_fill.append(k)
+    reasons, to_fill = classify_gaps(rows, frames, counts_per_anchor)
 
     output = cells.copy()  # anchor cells stay the very same string objects
     filled = np.zeros(len(cells), dtype=bool)
@@ -351,7 +238,7 @@ def interpolate_contact_column(
             r0, r1, f0, f1 = int(rows[k]), int(rows[k + 1]), int(frames[k]), int(frames[k + 1])
             where = f"{source}: gap rows {r0 + 1}-{r1 - 1} (frames {f0} -> {f1})"
             start, end = anchor_points(k), anchor_points(k + 1)
-            _require_on_surface(np.vstack([start, end]), surface.tree,
+            require_on_surface(np.vstack([start, end]), surface.tree,
                                 max_surface_distance_mm, f"{where}, endpoint contacts")
             n_inner = r1 - r0 - 1
             try:
@@ -370,7 +257,7 @@ def interpolate_contact_column(
             emitted_coords = np.vstack(emitted)
             if precision is not None:
                 emitted_coords = np.round(emitted_coords, precision)  # as written
-            _require_on_surface(emitted_coords, surface.tree, max_surface_distance_mm,
+            require_on_surface(emitted_coords, surface.tree, max_surface_distance_mm,
                                 f"{where}, interpolated contacts")
             filled[r0 + 1:r1] = True
             n_rows_filled += n_inner
@@ -392,30 +279,6 @@ def interpolate_contact_column(
 
 
 # ---------------------------------------------------------------------- I/O
-
-def check_reference_vertex_count(
-    n_vertices: int, metadata: Mapping[str, str], source: str,
-) -> None:
-    """Raise unless ``metadata`` declares exactly ``n_vertices`` PLY vertices."""
-    if REFERENCE_VERTEX_COUNT_KEY not in metadata:
-        raise ValueError(
-            f"{source}: metadata has no '{REFERENCE_VERTEX_COUNT_KEY}', so the forearm "
-            f"PLY cannot be proved to be the one this block was written against. "
-            f"Keys found: {sorted(metadata)}"
-        )
-    raw = metadata[REFERENCE_VERTEX_COUNT_KEY]
-    try:
-        declared = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"{source}: '{REFERENCE_VERTEX_COUNT_KEY}' is {raw!r}, not an integer"
-        ) from exc
-    if declared != n_vertices:
-        raise ValueError(
-            f"{source}: written against a forearm PLY of {declared} vertices, but the "
-            f"PLY given has {n_vertices}. They are not the same forearm."
-        )
-
 
 def read_parquet_metadata(parquet_path: Path) -> dict:
     """The key/value metadata of a parquet file, decoded to str."""
