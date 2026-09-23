@@ -10,7 +10,7 @@ Every interpolated point is an actual vertex of the forearm point cloud, so no
 interpolated contact can ever fall outside the point-cloud domain (no cutting
 through the arm, no floating points).
 
-The surface machinery — kNN graph, all-pairs geodesics, clustering, contact-mode
+The surface machinery — kNN graph, on-demand geodesics, clustering, contact-mode
 detection, cluster pairing and the morph itself — lives in ``surface_morph.py``
 and is shared with ``interpolate_depth_field.py``. See that module for the
 method and for how one-finger and whole-hand blocks are told apart. This file
@@ -35,6 +35,11 @@ contact point. Every other gap is left as it is and counted by reason:
 Rows before the first and after the last anchor are never filled (no
 extrapolation). Anchor rows are copied through verbatim, and the
 ``<column>_is_interpolated`` flag marks the filled rows.
+
+An interpolated gap whose morph needed the single-vertex rule of
+``surface_morph.nearest_share`` (an empty nearest-cluster share, whole-hand
+blocks) is still interpolated, and additionally counted under
+``empty_share_single_vertex``.
 
 Usage
 -----
@@ -62,6 +67,7 @@ from .surface_morph import (
     DEFAULT_CLUSTER_EPS,
     DEFAULT_K,
     DEFAULT_MIN_CLUSTER,
+    GeodesicCache,
     Point,
     SurfaceModel,
     build_surface_model,
@@ -84,6 +90,7 @@ DEFAULT_TIME_COL = "time_nerve"  # dense (neural-rate) time column carried into 
 # Plan contact-interpolation-import, Success Criteria; precedent in the
 # knowledge-base note bug-rf-explorer-nearest-vertex-distance.md.
 DEFAULT_MAX_SURFACE_DISTANCE_MM = 15.0
+DEFAULT_GEODESIC_CACHE_SOURCES = 2000  # ~430 MB of cached rows at 17 929 vertices
 REFERENCE_VERTEX_COUNT_KEY = "reference_ply_vertex_count"  # depth-field parquet metadata
 CONTACT_MODES = ("auto", "single", "multi")
 GAP_REASONS = ("onset", "offset", "frame_skip", "no_contact")
@@ -91,21 +98,25 @@ GAP_REASONS = ("onset", "offset", "frame_skip", "no_contact")
 
 def interpolate_between(
     vertices: np.ndarray,
-    geo_dist: np.ndarray,
-    geo_pred: np.ndarray,
+    geodesics: GeodesicCache,
     tree: cKDTree,
     start_points: Sequence[Point],
     end_points: Sequence[Point],
     n_inner: int,
     cluster_eps: Optional[float] = None,
     min_cluster_size: int = DEFAULT_MIN_CLUSTER,
-) -> List[List[Point]]:
-    """Morph ``start_points`` into ``end_points`` over ``n_inner`` rows."""
-    if n_inner <= 0:
-        return []
+) -> Tuple[List[List[Point]], int]:
+    """Morph ``start_points`` into ``end_points`` over ``n_inner`` rows.
 
-    paths = morph_paths(vertices, geo_dist, geo_pred, tree, start_points, end_points,
+    Returns the ``n_inner`` point lists and the number of cluster shares that
+    needed the single-vertex rule (see ``surface_morph.nearest_share``).
+    """
+    if n_inner <= 0:
+        return [], 0
+
+    morph = morph_paths(vertices, geodesics, tree, start_points, end_points,
                         cluster_eps, min_cluster_size)
+    paths = morph.paths
     if not paths:
         raise ValueError(
             f"no morph path between {len(start_points)} start and {len(end_points)} end "
@@ -121,7 +132,7 @@ def interpolate_between(
     for step in range(n_inner):
         reached = {landed[step] for landed in per_path}
         frames.append([tuple(vertices[i]) for i in sorted(reached)])
-    return frames
+    return frames, morph.empty_share_single_vertex
 
 
 # ---------------------------------------------------------------- anchors
@@ -131,7 +142,11 @@ class GapReasonCounts:
     """How the gaps between consecutive anchors of one block were handled.
 
     Counts are of gaps (spans with at least one row between two anchors), plus
-    the number of rows filled. A gap is counted under exactly one field.
+    the number of rows filled. A gap is counted under exactly one of
+    ``interpolated``, ``onset``, ``offset``, ``frame_skip`` and ``no_contact``.
+    ``empty_share_single_vertex`` is a subset of ``interpolated``: the gaps
+    whose morph gave at least one cluster the single-vertex rule of
+    ``surface_morph.nearest_share``.
     """
 
     interpolated: int
@@ -140,6 +155,7 @@ class GapReasonCounts:
     frame_skip: int
     no_contact: int
     rows_interpolated: int
+    empty_share_single_vertex: int
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -318,6 +334,7 @@ def interpolate_contact_column(
     output = cells.copy()  # anchor cells stay the very same string objects
     filled = np.zeros(len(cells), dtype=bool)
     n_rows_filled = 0
+    n_empty_share_gaps = 0
 
     if to_fill:
         # One decision per block, held for the whole block.
@@ -338,12 +355,13 @@ def interpolate_contact_column(
                                 max_surface_distance_mm, f"{where}, endpoint contacts")
             n_inner = r1 - r0 - 1
             try:
-                inner = interpolate_between(
-                    surface.vertices, surface.geo_dist, surface.geo_pred, surface.tree,
+                inner, n_single_vertex = interpolate_between(
+                    surface.vertices, surface.geodesics, surface.tree,
                     start, end, n_inner, cluster_eps=eps, min_cluster_size=min_cluster_size,
                 )
             except (ValueError, RuntimeError) as exc:
                 raise type(exc)(f"{where}: {exc}") from exc
+            n_empty_share_gaps += int(n_single_vertex > 0)
 
             emitted = []
             for offset, points in enumerate(inner, start=1):
@@ -358,10 +376,12 @@ def interpolate_contact_column(
             n_rows_filled += n_inner
 
     counts = GapReasonCounts(interpolated=len(to_fill), rows_interpolated=n_rows_filled,
-                             **reasons)
+                             empty_share_single_vertex=n_empty_share_gaps, **reasons)
     logger.info(
-        "%s: %d anchors; %d gaps interpolated (%d rows); left empty: %s",
+        "%s: %d anchors; %d gaps interpolated (%d rows; %d with an empty cluster share "
+        "given the single nearest vertex); left empty: %s",
         source, len(rows), counts.interpolated, counts.rows_interpolated,
+        counts.empty_share_single_vertex,
         ", ".join(f"{reason}={reasons[reason]}" for reason in GAP_REASONS),
     )
     result = pd.DataFrame(
@@ -421,6 +441,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help=f"Kinect frame-index column, non-null on anchor rows "
                              f"(default: {DEFAULT_FRAME_COL})")
     parser.add_argument("-k", type=int, default=DEFAULT_K, help=f"kNN neighbours (default: {DEFAULT_K})")
+    parser.add_argument("--geodesic-cache-sources", type=int, default=DEFAULT_GEODESIC_CACHE_SOURCES,
+                        help=f"Single-source geodesic rows kept in memory "
+                             f"(default: {DEFAULT_GEODESIC_CACHE_SOURCES})")
     parser.add_argument("--precision", type=int, default=DEFAULT_PRECISION,
                         help=f"Decimals to round output coords (default: {DEFAULT_PRECISION}; -1 = full precision)")
     parser.add_argument("--time-col", default=DEFAULT_TIME_COL,
@@ -450,7 +473,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     vertices = load_forearm_vertices(args.ply)
     for parquet in args.depth_fields:
         check_reference_vertex_count(len(vertices), read_parquet_metadata(parquet), parquet.name)
-    surface = build_surface_model(vertices, k=args.k)
+    surface = build_surface_model(vertices, k=args.k,
+                                  max_cached_sources=args.geodesic_cache_sources)
 
     args.outdir.mkdir(parents=True, exist_ok=True)
     for csv_path in args.contacts:

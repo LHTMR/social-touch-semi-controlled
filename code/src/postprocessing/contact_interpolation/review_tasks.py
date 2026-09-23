@@ -1,0 +1,194 @@
+"""File-level tasks of the contact-interpolation review workflow.
+
+Pure processors in the sense of the workflow conventions: they receive resolved
+paths and parameters, read their inputs, and write their outputs. Deciding
+*whether* to run (idempotency), where files live, and which sessions to run is
+the workflow's job (``code/scripts/contact_interpolation_review.py``).
+
+* :func:`interpolate_block_contacts` - one block CSV -> the interpolated CSV
+  and the per-block ``interpolation_report.json``;
+* :func:`render_block_video` - one whole block -> one side-by-side mp4 and its
+  chapters CSV (one row per touch).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+
+from .interpolate_contact_points import (
+    GapReasonCounts,
+    anchor_rows_from_frame_index,
+    check_reference_vertex_count,
+    interpolate_contact_column,
+    read_parquet_metadata,
+)
+from .review_touches import Touch, anchor_labels, block_labels, chapters_table
+from .review_video import RenderParams, RenderedVideo, render_block_review
+from .surface_morph import SurfaceModel
+
+logger = logging.getLogger(__name__)
+
+# Merged-CSV schema.
+CONTACT_COL = "contact_points"
+FRAME_COL = "frame_index"  # non-null exactly on Kinect-frame (anchor) rows
+TIME_COL = "time_nerve"
+INTERPOLATED_COL = f"{CONTACT_COL}_interpolated"
+IS_INTERPOLATED_COL = f"{CONTACT_COL}_is_interpolated"
+SOURCE_COMMIT = "e4c2649"  # tip of Haonan's origin/dev-haonan-interpolate-contact-point
+
+
+@dataclass(frozen=True)
+class InterpolationParams:
+    """Interpolation options; all come from the review DAG YAML."""
+
+    k_neighbours: int
+    cluster_eps_mm: float
+    min_cluster_size: int
+    contact_mode: str
+    precision_decimals: int
+    max_surface_distance_mm: float
+    geodesic_cache_sources: int
+
+
+def interpolated_csv_name(block_csv: Path) -> str:
+    return f"{block_csv.stem}_contact-interpolated.csv"
+
+
+def interpolation_report_name(block_csv: Path) -> str:
+    return f"{block_csv.stem}_interpolation_report.json"
+
+
+def interpolate_block_contacts(
+    block_csv: Path,
+    depth_field_parquet: Path,
+    forearm_ply: Path,
+    surface: SurfaceModel,
+    params: InterpolationParams,
+    out_csv: Path,
+    out_report: Path,
+    *,
+    session: str,
+    block: str,
+) -> GapReasonCounts:
+    """Interpolate one block's contacts; write the CSV and the JSON report.
+
+    The CSV holds ``time_nerve``, ``frame_index``, the interpolated column and
+    its flag, row for row with ``block_csv``. The report holds the gap counts
+    (including ``empty_share_single_vertex``), the parameters, the inputs and
+    Haonan's source commit.
+    """
+    started = time.perf_counter()
+    check_reference_vertex_count(len(surface.vertices), read_parquet_metadata(depth_field_parquet),
+                                 depth_field_parquet.name)
+    frame = pd.read_csv(block_csv, low_memory=False)
+    for required in (FRAME_COL, TIME_COL, CONTACT_COL):
+        if required not in frame.columns:
+            raise KeyError(f"'{required}' not found in {block_csv.name}")
+    rows, frames = anchor_rows_from_frame_index(frame[FRAME_COL], block_csv.name)
+    result, counts = interpolate_contact_column(
+        frame, rows, frames, surface,
+        column=CONTACT_COL,
+        precision=int(params.precision_decimals),
+        contact_mode=params.contact_mode,
+        cluster_eps=float(params.cluster_eps_mm),
+        min_cluster_size=int(params.min_cluster_size),
+        max_surface_distance_mm=float(params.max_surface_distance_mm),
+        source=f"{session} {block}",
+    )
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    pd.concat([frame[[TIME_COL, FRAME_COL]], result], axis=1).to_csv(out_csv, index=False)
+
+    report = {
+        "session": session,
+        "block": block,
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "runtime_s": round(time.perf_counter() - started, 1),
+        "source_commit": SOURCE_COMMIT,
+        "inputs": {"block_csv": str(block_csv), "depth_field_parquet": str(depth_field_parquet),
+                   "forearm_ply": str(forearm_ply)},
+        "forearm_vertex_count": int(len(surface.vertices)),
+        "n_rows": int(len(frame)),
+        "n_anchor_rows": int(len(rows)),
+        "gap_counts": counts.as_dict(),
+        "params": asdict(params),
+        "output_csv": str(out_csv),
+    }
+    out_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    logger.info("%s %s: wrote %s and %s (%.0f s)", session, block, out_csv.name, out_report.name,
+                report["runtime_s"])
+    return counts
+
+
+def read_review_columns(block_csv: Path, interpolated_csv: Path) -> pd.DataFrame:
+    """The columns the renderer needs, row-aligned, with an alignment check."""
+    original = pd.read_csv(block_csv, usecols=[TIME_COL, FRAME_COL, CONTACT_COL], low_memory=False)
+    filled = pd.read_csv(interpolated_csv, low_memory=False)
+    for required in (TIME_COL, FRAME_COL, INTERPOLATED_COL, IS_INTERPOLATED_COL):
+        if required not in filled.columns:
+            raise KeyError(f"'{required}' not found in {interpolated_csv.name}")
+    if len(original) != len(filled):
+        raise ValueError(f"{interpolated_csv.name} has {len(filled)} rows, "
+                         f"{block_csv.name} has {len(original)}")
+    same_frames = original[FRAME_COL].fillna(-1).to_numpy() == filled[FRAME_COL].fillna(-1).to_numpy()
+    if not same_frames.all():
+        raise ValueError(f"{interpolated_csv.name} and {block_csv.name} disagree on "
+                         f"{FRAME_COL} at row {int(np.flatnonzero(~same_frames)[0])}")
+    if filled[IS_INTERPOLATED_COL].dtype != bool:
+        raise ValueError(f"{IS_INTERPOLATED_COL} of {interpolated_csv.name} is "
+                         f"{filled[IS_INTERPOLATED_COL].dtype}, expected bool")
+    return pd.DataFrame({
+        TIME_COL: original[TIME_COL].to_numpy(np.float64),
+        FRAME_COL: original[FRAME_COL].to_numpy(),
+        CONTACT_COL: original[CONTACT_COL].to_numpy(dtype=object),
+        INTERPOLATED_COL: filled[INTERPOLATED_COL].to_numpy(dtype=object),
+        IS_INTERPOLATED_COL: filled[IS_INTERPOLATED_COL].to_numpy(dtype=bool),
+    })
+
+
+NO_TOUCH_LABEL = "no touch"
+
+
+def render_block_video(
+    session: str,
+    block: str,
+    columns: pd.DataFrame,
+    touches: Sequence[Touch],
+    forearm_vertices: np.ndarray,
+    params: RenderParams,
+    out_video: Path,
+    out_chapters: Path,
+    rgb_frame: Optional[Callable[[int], np.ndarray]],
+) -> RenderedVideo:
+    """Render one whole block and write its chapters table (one row per touch).
+
+    ``columns`` comes from :func:`read_review_columns`; ``touches`` from
+    ``review_touches.touches_from_block`` on the same block.
+    """
+    anchor_rows, anchor_frames = anchor_rows_from_frame_index(columns[FRAME_COL], block)
+    out_video.parent.mkdir(parents=True, exist_ok=True)
+    video = render_block_review(
+        out_video,
+        original_cells=columns[CONTACT_COL].to_numpy(dtype=object),
+        interpolated_cells=columns[INTERPOLATED_COL].to_numpy(dtype=object),
+        is_interpolated=columns[IS_INTERPOLATED_COL].to_numpy(dtype=bool),
+        time_s=columns[TIME_COL].to_numpy(np.float64),
+        anchor_rows=anchor_rows,
+        anchor_frames=anchor_frames,
+        anchor_labels=anchor_labels(anchor_rows, touches, NO_TOUCH_LABEL),
+        forearm_vertices=forearm_vertices,
+        block_line=(f"{session}   {block}   {len(touches)} touches   "
+                    f"{block_labels(touches, 'gesture')} / {block_labels(touches, 'contact_size')}"),
+        params=params,
+        rgb_frame=rgb_frame,
+    )
+    chapters_table(touches, video.sampled_rows, params.playback_fps).to_csv(out_chapters,
+                                                                            index=False)
+    return video

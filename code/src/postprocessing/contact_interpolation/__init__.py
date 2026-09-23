@@ -15,6 +15,8 @@ from .interpolate_contact_points import (
     read_parquet_metadata,
 )
 from .surface_morph import (
+    GeodesicCache,
+    MorphPaths,
     SurfaceModel,
     build_surface_model,
     detect_contact_mode,
@@ -28,6 +30,8 @@ from .surface_morph import (
 __all__ = [
     "GAP_REASONS",
     "GapReasonCounts",
+    "GeodesicCache",
+    "MorphPaths",
     "SurfaceModel",
     "anchor_rows_from_frame_index",
     "build_surface_model",

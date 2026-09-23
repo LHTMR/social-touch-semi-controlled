@@ -1,0 +1,364 @@
+"""Contact-interpolation review workflow: interpolate, then render review videos.
+
+For every session listed in the DAG YAML (``parameters.kinect_configs``) this
+runs two tasks over the matched artefacts of one postprocessing stage
+(``parameters.source_stage``: ``rf_centered`` or ``pca_calibrated``):
+
+1. ``interpolate_contacts`` - every block CSV -> ``<block>_contact-interpolated.csv``
+   and ``<block>_interpolation_report.json``;
+2. ``render_review_videos`` - one side-by-side review mp4 per block (first to
+   last Kinect frame, every touch), a chapters CSV per block (where each touch
+   starts and ends in the video), and ``review_index.csv`` (one row per block)
+   for Basil's verdicts.
+
+Outputs go to ``3_merged/<session>/contact_interpolation_review/``; no
+canonical stage folder is written. Every option is required in the YAML.
+
+Usage (from the repository root)::
+
+    python code/scripts/contact_interpolation_review.py \\
+        --dag-config configs/contact_interpolation_review_dag.yaml
+
+Plan: docs/development/plans/active/contact-interpolation-import.md (Phase 3).
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Mapping, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+
+from utils import DagConfigHandler, TaskExecutor, path_tools
+from utils.pipeline.session_config_resolver import resolve_session_configs
+from utils.should_process_task import clean_task_outputs, should_process_task
+from primary_processing import KinectConfig, KinectConfigFileHandler
+from postprocessing.depth_field_stage_io import depth_field_path_for_csv
+from postprocessing.contact_interpolation import (
+    anchor_rows_from_frame_index,
+    build_surface_model,
+    load_forearm_vertices,
+)
+from postprocessing.contact_interpolation.review_touches import (
+    TOUCH_COLS,
+    Touch,
+    block_id_from_filename,
+    require_no_review_entries,
+    review_index_row,
+    touches_from_block,
+    write_review_index,
+)
+from postprocessing.contact_interpolation.review_tasks import (
+    CONTACT_COL,
+    FRAME_COL,
+    InterpolationParams,
+    interpolate_block_contacts,
+    interpolated_csv_name,
+    interpolation_report_name,
+    read_review_columns,
+    render_block_video,
+)
+from postprocessing.contact_interpolation.review_video import RenderParams
+
+logger = logging.getLogger("contact_interpolation_review")
+
+SOURCE_STAGES = ("rf_centered", "pca_calibrated")
+OUTPUT_FOLDER = "contact_interpolation_review"
+REVIEW_INDEX_NAME = "review_index.csv"
+INTERPOLATE_TASK = "interpolate_contacts"
+RENDER_TASK = "render_review_videos"
+
+
+# ------------------------------------------------------------------- config
+
+def _require(mapping: Mapping, key: str, where: str):
+    if key not in mapping or mapping[key] is None:
+        raise KeyError(f"required option '{key}' missing from {where} of the DAG config")
+    return mapping[key]
+
+
+@dataclass(frozen=True)
+class RenderTaskOptions:
+    include_rgb: bool
+    render: RenderParams
+    force_processing: bool
+
+
+def interpolation_options(dag: DagConfigHandler) -> tuple:
+    options = dag.get_task_options(INTERPOLATE_TASK)
+    where = f"tasks.{INTERPOLATE_TASK}.options"
+    params = InterpolationParams(
+        k_neighbours=int(_require(options, "k_neighbours", where)),
+        cluster_eps_mm=float(_require(options, "cluster_eps_mm", where)),
+        min_cluster_size=int(_require(options, "min_cluster_size", where)),
+        contact_mode=str(_require(options, "contact_mode", where)),
+        precision_decimals=int(_require(options, "precision_decimals", where)),
+        max_surface_distance_mm=float(_require(options, "max_surface_distance_mm", where)),
+        geodesic_cache_sources=int(_require(options, "geodesic_cache_sources", where)),
+    )
+    force = _require(options, "force_processing", where)
+    if not isinstance(force, bool):
+        raise TypeError(f"{where}.force_processing must be a bool, got {force!r}")
+    return params, force
+
+
+def render_options(dag: DagConfigHandler, interpolation: InterpolationParams) -> RenderTaskOptions:
+    options = dag.get_task_options(RENDER_TASK)
+    where = f"tasks.{RENDER_TASK}.options"
+    include_rgb = _require(options, "include_rgb", where)
+    force = _require(options, "force_processing", where)
+    for name, value in (("include_rgb", include_rgb), ("force_processing", force)):
+        if not isinstance(value, bool):
+            raise TypeError(f"{where}.{name} must be a bool, got {value!r}")
+    return RenderTaskOptions(
+        include_rgb=include_rgb,
+        render=RenderParams(
+            sample_every_n_rows=int(_require(options, "sample_every_n_rows", where)),
+            playback_fps=float(_require(options, "playback_fps", where)),
+            view_elev_deg=float(_require(options, "view_elev_deg", where)),
+            view_azim_deg=float(_require(options, "view_azim_deg", where)),
+            # The patch colours use the morph's own clustering parameters.
+            cluster_eps=interpolation.cluster_eps_mm,
+            min_cluster_size=interpolation.min_cluster_size,
+        ),
+        force_processing=force,
+    )
+
+
+# --------------------------------------------------------------- stage paths
+
+@dataclass(frozen=True)
+class BlockInputs:
+    block: str
+    csv: Path
+    parquet: Path
+    rgb_mp4: Path
+
+
+@dataclass(frozen=True)
+class SessionInputs:
+    session: str
+    forearm_ply: Path
+    blocks: List[BlockInputs]
+    output_dir: Path
+
+
+def resolve_session_inputs(session: str, configs: Sequence[KinectConfig], stage: str,
+                           include_rgb: bool) -> SessionInputs:
+    """Every stage file of ``session``; raises if any is missing."""
+    merged_dirs = {c.session_merged_output_dir for c in configs}
+    if len(merged_dirs) != 1 or None in merged_dirs:
+        raise ValueError(f"{session}: configs disagree on session_merged_output_dir: {merged_dirs}")
+    merged = merged_dirs.pop()
+    ply = merged / f"forearm_{stage}" / f"{session}_forearm.ply"
+    missing: List[Path] = [] if ply.exists() else [ply]
+    blocks = []
+    for config in sorted(configs, key=lambda c: c.block_id):
+        csv = (merged / f"blocks_{stage}"
+               / f"{session}_semicontrolled_{config.block_id}_merged_data_pca-xyz.csv")
+        parquet = depth_field_path_for_csv(csv)
+        # Same resolution as hand_tracking/gui/handmesh_overlay_exporter.py.
+        mp4 = config.video_primary_output_dir / f"{config.source_video.stem}.mp4"
+        block = block_id_from_filename(csv.name)
+        if block != config.block_id:
+            raise ValueError(f"{csv.name}: parsed block {block} != config block {config.block_id}")
+        missing += [p for p in (csv, parquet) if not p.exists()]
+        if include_rgb and not mp4.exists():
+            missing.append(mp4)
+        blocks.append(BlockInputs(block, csv, parquet, mp4))
+    if missing:
+        raise FileNotFoundError(f"{session}: stage '{stage}' file(s) missing: "
+                                + ", ".join(str(p) for p in missing))
+    return SessionInputs(session, ply, blocks, merged / OUTPUT_FOLDER)
+
+
+# --------------------------------------------------------------------- tasks
+
+def interpolate_contacts_task(inputs: SessionInputs, params: InterpolationParams,
+                              force: bool) -> None:
+    surface = None
+    totals: Dict[str, int] = defaultdict(int)
+    for block in inputs.blocks:
+        out_csv = inputs.output_dir / interpolated_csv_name(block.csv)
+        out_report = inputs.output_dir / interpolation_report_name(block.csv)
+        if not should_process_task(input_paths=[block.csv, block.parquet, inputs.forearm_ply],
+                                   output_paths=[out_csv, out_report], force=force):
+            logger.info("%s %s: interpolation up to date", inputs.session, block.block)
+            continue
+        clean_task_outputs([out_csv, out_report])
+        if surface is None:  # built once per session, only when a block needs it
+            surface = build_surface_model(load_forearm_vertices(inputs.forearm_ply),
+                                          k=params.k_neighbours,
+                                          max_cached_sources=params.geodesic_cache_sources)
+        counts = interpolate_block_contacts(
+            block.csv, block.parquet, inputs.forearm_ply, surface, params, out_csv, out_report,
+            session=inputs.session, block=block.block,
+        )
+        for key, value in counts.as_dict().items():
+            totals[key] += value
+    if totals:
+        logger.info("%s: gap counts over the (re)processed blocks: %s", inputs.session, dict(totals))
+
+
+def block_touches(session: str, block: BlockInputs) -> List[Touch]:
+    frame = pd.read_csv(block.csv, usecols=[FRAME_COL, *TOUCH_COLS], low_memory=False)
+    rows, _ = anchor_rows_from_frame_index(frame[FRAME_COL], block.csv.name)
+    return touches_from_block(frame, rows, session=session, block=block.block)
+
+
+class SequentialRGBFrames:
+    """Kinect RGB frames of one MP4, read forward only, by frame index.
+
+    A whole block is ~3000 frames, too many to hold at full resolution, and a
+    seek per frame is slow and not guaranteed frame-exact with mp4v; the
+    review asks for frames in non-decreasing order, so one forward pass over
+    ``VideoMP4Manager``'s iterator serves them all.
+    Read-only colour read, not a depth access (the single-path rule is for depth).
+    """
+
+    def __init__(self, mp4: Path):
+        # Imported here so the module imports without the preprocessing tree.
+        from preprocessing.common.data_access.video_mp4_manager import (
+            ColorFormat, VideoMP4Manager,
+        )
+
+        self._video = VideoMP4Manager(mp4, color_format=ColorFormat.RGB)
+        self._name = mp4.name
+        self._frames = iter(self._video)
+        self._position = -1
+        self._image: Optional[np.ndarray] = None
+
+    def __call__(self, frame_index: int) -> np.ndarray:
+        if frame_index < self._position:
+            raise ValueError(f"{self._name}: frame {frame_index} requested after "
+                             f"{self._position}; frames are read forward only")
+        if frame_index >= self._video.total_frames:
+            raise IndexError(f"{self._name} has {self._video.total_frames} frames; "
+                             f"frame {frame_index} requested")
+        while self._position < frame_index:
+            try:
+                self._image = next(self._frames)
+            except StopIteration as exc:
+                raise IOError(f"{self._name}: decoding stopped at frame {self._position}, "
+                              f"frame {frame_index} requested") from exc
+            self._position += 1
+        return self._image
+
+
+def block_output_paths(output_dir: Path, block: str) -> tuple:
+    video_dir = output_dir / "videos"
+    return video_dir / f"{block}_review.mp4", video_dir / f"{block}_chapters.csv"
+
+
+def render_block(inputs: SessionInputs, block: BlockInputs, options: RenderTaskOptions,
+                 forearm: np.ndarray):
+    """Render one block's video and chapters; returns (touches, RenderedVideo)."""
+    started = time.perf_counter()
+    touches = block_touches(inputs.session, block)
+    columns = read_review_columns(block.csv, inputs.output_dir / interpolated_csv_name(block.csv))
+    video_path, chapters_path = block_output_paths(inputs.output_dir, block.block)
+    rgb = SequentialRGBFrames(block.rgb_mp4) if options.include_rgb else None
+    video = render_block_video(inputs.session, block.block, columns, touches, forearm,
+                               options.render, video_path, chapters_path, rgb)
+    logger.info("%s %s: %d touches, %d frames, %.1f min of video, rendered in %.0f s",
+                inputs.session, block.block, len(touches), video.n_frames,
+                video.duration_s / 60, time.perf_counter() - started)
+    return touches, video
+
+
+def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions) -> Path:
+    index_path = inputs.output_dir / REVIEW_INDEX_NAME
+    input_paths = [inputs.forearm_ply]
+    output_paths = [index_path]
+    for block in inputs.blocks:
+        input_paths += [block.csv, inputs.output_dir / interpolated_csv_name(block.csv)]
+        if options.include_rgb:
+            input_paths.append(block.rgb_mp4)
+        output_paths += list(block_output_paths(inputs.output_dir, block.block))
+    if not should_process_task(input_paths=input_paths, output_paths=output_paths,
+                               force=options.force_processing):
+        logger.info("%s: review videos up to date", inputs.session)
+        return index_path
+    require_no_review_entries(index_path)
+    clean_task_outputs(output_paths)
+
+    forearm = load_forearm_vertices(inputs.forearm_ply)
+    rows = []
+    for block in inputs.blocks:
+        touches, video = render_block(inputs, block, options, forearm)
+        rows.append(review_index_row(inputs.session, block.block, touches, video.path,
+                                     video.duration_s))
+    write_review_index(rows, index_path)
+    logger.info("%s: %d review video(s); index %s", inputs.session, len(rows), index_path)
+    return index_path
+
+
+# ------------------------------------------------------------------ workflow
+
+def run_session(session: str, configs: List[KinectConfig], dag: DagConfigHandler,
+                stage: str) -> None:
+    interpolation, interpolation_force = interpolation_options(dag)
+    render = render_options(dag, interpolation)
+    inputs = resolve_session_inputs(session, configs, stage, render.include_rgb)
+    logger.info("%s: %d block(s), stage '%s', outputs in %s", session, len(inputs.blocks),
+                stage, inputs.output_dir)
+    stages = [
+        (INTERPOLATE_TASK, lambda: interpolate_contacts_task(inputs, interpolation,
+                                                             interpolation_force)),
+        (RENDER_TASK, lambda: render_review_videos_task(inputs, render)),
+    ]
+    for task_name, run in stages:
+        executor = TaskExecutor(task_name, session, dag, None)
+        started = time.perf_counter()
+        with executor:
+            if not executor.can_run:
+                logger.warning("%s: task '%s' disabled or its dependencies did not run; "
+                               "skipped", session, task_name)
+                continue
+            run()
+        if executor.error_msg:
+            raise RuntimeError(f"{session}: {executor.error_msg}")
+        logger.info("%s: task '%s' done in %.0f s", session, task_name,
+                    time.perf_counter() - started)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dag-config", type=Path, required=True)
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+    dag = DagConfigHandler(args.dag_config)
+    stage = _require(dag.parameters, "source_stage", "parameters")
+    if stage not in SOURCE_STAGES:
+        raise ValueError(f"parameters.source_stage {stage!r} not in {SOURCE_STAGES}")
+    entries = _require(dag.parameters, "kinect_configs", "parameters")
+    block_files = resolve_session_configs(entries, Path("configs") / "kinect_configs")
+    if not block_files:
+        raise ValueError(f"parameters.kinect_configs {entries!r} resolves to no config file")
+
+    data_root = path_tools.get_project_data_root()
+    if data_root is None:
+        raise RuntimeError("no project data root selected")
+    sessions: Dict[str, List[KinectConfig]] = defaultdict(list)
+    for block_file in block_files:
+        config = KinectConfig(config_data=KinectConfigFileHandler.load_and_resolve_config(block_file),
+                              database_path=data_root)
+        sessions[config.session_id].append(config)
+    logger.info("%d session(s): %s", len(sessions), sorted(sessions))
+
+    started = time.perf_counter()
+    for session, configs in sessions.items():
+        run_session(session, configs, dag.copy(), stage)
+    logger.info("All sessions done in %.0f s", time.perf_counter() - started)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

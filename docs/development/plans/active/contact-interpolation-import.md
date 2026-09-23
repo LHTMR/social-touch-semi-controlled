@@ -46,8 +46,8 @@ Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` 
    - `code/scripts/contact_interpolation_review.py` together with `configs/contact_interpolation_review_dag.yaml`.
    - It runs over the review sessions **2022-06-14_ST13-01** and **2022-06-17_ST16-05**, listed via `kinect_configs`.
    - It writes an interpolated CSV for each block.
-   - For each session, it writes side-by-side review mp4s stratified over the **2 × 2 × 2 review cells**: gesture {tap, stroke} × contact size {one finger tip, whole hand} × speed {average, max}.
-   - It writes one review index per session, where Basil records his verdicts.
+   - For each block, it writes one side-by-side review mp4 covering the whole block (every touch, speed and force), plus a chapters CSV that places each touch in the video (Decision D, replacing the earlier stratified touch choice).
+   - It writes one review index per session (one row per block video), where Basil records his verdicts.
 6. **Launcher.** Register the workflow in `configs/launcher.yaml` under Postprocess.
 
 ### Out of Scope
@@ -66,10 +66,11 @@ Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` 
 - [ ] On `feature/contact-interpolation`, `git log --format='%an <%ae>' -- code/src/postprocessing/contact_interpolation/` lists Haonan for the imported commits. `git blame surface_morph.py` credits him for the lines he wrote that were not changed later.
 - [ ] `git log dev..feature/contact-interpolation --format=%B | grep -ci "co-authored-by"` returns `0`.
 - [ ] No file larger than 1 MB, and no `.csv`/`.ply`/`.obj`/`.png`/`.parquet`, is reachable from `feature/contact-interpolation` that was not already reachable from `dev`. Check: `git rev-list --objects dev..feature/contact-interpolation` combined with `git cat-file --batch-check`.
-- [ ] The workflow runs to completion on ST13-01 and ST16-05. For every review cell it writes `n_touches_per_cell` review videos. The exceptions are cells listed in `expected_missing_cells`: those write none and are logged as missing. At present that is only ST13-01 × stroke × whole hand × 24 cm/s, because the recording was cut short.
-- [ ] Any review cell that has zero touches and is **not** listed in `expected_missing_cells` makes the run raise.
-- [ ] `review_index.csv` has one row per video, with the columns session, block, `single_touch_id`, trial, gesture, contact size, speed (cm/s), force, video path, and the empty columns `verdict` and `notes`.
-- [ ] Every review video shows, on each frame, the time, the Kinect frame index, and a MEASURED/INTERPOLATED label. It plays at a slow-motion factor set in the YAML.
+- [ ] The workflow runs to completion on ST13-01 and ST16-05 and writes one review video and one chapters CSV per block: 4 for ST13-01, 16 for ST16-05.
+- [ ] Each chapters CSV has one row per touch: `single_touch_id`, trial, gesture, contact size, speed (cm/s), force, start and end in the video (`mm:ss.s`) and the number of anchor rows.
+- [ ] A touch with more than one (or no) value of gesture, contact size, speed, force or trial makes the run raise.
+- [ ] `review_index.csv` has one row per block video, with the columns session, block, gesture, contact size, video path, video duration, and the empty columns `verdict` and `notes`. The run refuses to overwrite one that holds a verdict or note.
+- [ ] Every review video shows, on each frame, the time, the Kinect frame index, the current touch (id, trial, speed, force) or "no touch", and a MEASURED/INTERPOLATED/NOT FILLED label. It plays at a slow-motion factor set in the YAML.
 - [ ] Anchor rows in the interpolated CSV match the input `contact_points` byte for byte.
 - [ ] Every interpolated point is ≤ 15 mm from the nearest forearm vertex. This is asserted in code, and the run fails if any point is further away.
 - [ ] `pytest` passes, including the new tests in `code/tests/test_contact_interpolation.py`.
@@ -81,16 +82,8 @@ Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` 
 - **Imported commit:** a commit produced by `git filter-repo` from Haonan's branch. Its author name, email and author date are unchanged. Its tree holds only the kept paths. Its message is unchanged except that `Co-Authored-By:` lines are removed. Commits left empty by the filtering are pruned, so the imported count may be below 15; the merge commit message records the actual count.
 - **Anchor row:** a row of the review-stage CSV where `frame_index` is not null. These are the Kinect-frame rows, about 3% of rows. The 1 kHz neural rows between them have `frame_index`, `trial_id` and `*_metadata` set to NaN. This matches what `kinect_anchor_rows()` uses in `postprocessing/gui/stage_depth_field.py:752`.
 - **Touch:** the anchor rows of one block that share the same `single_touch_id`, where `single_touch_id` is not NaN and not 0. There is no block-id column in the per-block CSVs, so the block id is parsed from the filename with `block-order-(\d+)`, and the script raises if the filename doesn't match. Each touch carries exactly one value for each of `type_metadata`, `contact_area_metadata`, `speed_metadata` and `trial_id`; a touch with more than one value for any of these raises. This was checked on both sessions: 0 violations.
-- **Review cell:** one combination of gesture × contact size × speed:
-  - gesture: `type_metadata` ∈ {`tap`, `stroke`}
-  - contact size: `contact_area_metadata` ∈ {`one finger tip`, `whole hand`}. This is the label column, **not** the measured `contact_area`.
-  - speed: `speed_metadata` equal to one of the levels in the YAML map `speed_levels_cm_s`
-  - Force (`light`, `moderate`, `strong`) is not a stratum. It is shown in the video header and recorded in the review index.
-- **Average speed / max speed:** set explicitly in the YAML as `speed_levels_cm_s: {average: 9.0, max: 24.0}`; the code does not compute them.
-  - *Average* is the median of the full 5-level protocol {1, 3, 9, 18, 24} cm/s. That gives the same level in both sessions, and it does not depend on which levels survived merging.
-  - A mean-based definition was rejected. For ST13-01 the merged levels {3, 9, 18, 24} have mean 13.5, which is exactly between 9 and 18.
-  - *Max* is the highest protocol level.
-- **Expected missing cell:** a (session, gesture, contact size, speed) combination that has no touches in the data for a known reason. Each one is declared in the YAML, with that reason as a comment. The only one at present is `2022-06-14_ST13-01 / stroke / whole hand / 24.0`: block 04 was cut short after 6 trials.
+- **Review video:** one per block, from the block's first to its last anchor row, so it holds every touch and the time between touches. Its header names the current touch (the touch of the last anchor at or before the row) or shows "no touch". Force, speed and trial are shown per touch, not stratified. (Decision D replaces the earlier *review cell* stratification: gesture × contact size × speed, `n_touches_per_cell`, `speed_levels_cm_s`, `expected_missing_cells`.)
+- **Chapters:** per block, one row per touch with its start and end time in the video, so Basil can jump to a given speed (e.g. 9 or 24 cm/s).
 - **Interpolable gap:** the rows strictly between two anchor rows whose Kinect frame indices differ by exactly 1 **and** that both have at least one contact point. Every other gap is left empty, with `is_interpolated = False`, and counted in the log by reason: `onset`, `offset`, `frame_skip` or `no_contact`.
 - **Review stage (source space):** the three matched artefacts of the same postprocessing stage:
   - `3_merged/<session>/blocks_rf_centered/*_merged_data_pca-xyz.csv`
@@ -98,7 +91,7 @@ Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` 
   - the matching `_contact_depth_field_pca-xyz.parquet` (used only for its `reference_ply_vertex_count`)
 
   The stage is set by the required option `source_stage: rf_centered | pca_calibrated`. There is no default.
-- **Slow-motion factor:** `playback_fps / (1000 × sample_every_n_rows)`. For example, 30 fps rendering every 3rd row gives 30 / 333 ≈ 0.09×, which is about 11× slower than real time.
+- **Slow-motion factor:** `playback_fps × sample_every_n_rows / 1000` (corrected in Phase 3: the earlier `playback_fps / (1000 × sample_every_n_rows)` contradicted its own example). For example, 30 fps rendering every 3rd row gives 30 / 333 ≈ 0.09×, which is about 11× slower than real time. The renderer prints the factor actually achieved (real span / video length) in each frame's header.
 
 ---
 
@@ -164,20 +157,9 @@ git branch -D import/haonan-contact-interpolation   # local temp ref only
 - **Outputs** go to a new folder, so no canonical stage folder is touched: `3_merged/<session>/contact_interpolation_review/`, containing
   - `<block>_contact-interpolated.csv`
   - `<block>_interpolation_report.json` (counts per gap reason, run parameters, source commit `e4c2649`)
-  - `videos/<gesture>_<size>_<speed>cms/<block>_touch<id>_review.mp4`, for example `videos/stroke_whole-hand_24cms/...`
-  - `review_index.csv` (see Success Criteria), for Basil to fill in `verdict` and `notes`
-- **Touch selection (stratified).**
-  - For each session, the script collects the touches of all blocks and groups them into the review cells.
-  - In each cell it picks `n_touches_per_cell` touches with a seeded RNG (`seed`), without replacement.
-  - The candidate pool is limited to touches with at least 2 anchor rows that have contact points, so that something can be interpolated.
-  - If a cell has fewer candidates than `n_touches_per_cell`, the script takes all of them and logs the shortfall.
-  - If a cell has zero candidates and is not listed in `expected_missing_cells`, the script raises.
-  - The cell counts measured for the rf_centered data are below (total touches, before the ≥ 2-anchor filter). ST13-01 stroke/hand/24 = 0 is the only empty cell.
-
-    | Session | tap/finger 9·24 | tap/hand 9·24 | stroke/finger 9·24 | stroke/hand 9·24 |
-    |---|---|---|---|---|
-    | ST13-01 | 27 · 58 | 26 · 67 | 48 · 82 | 33 · **0** |
-    | ST16-05 | 54 · 150 | 53 · 73 | 123 · 266 | 123 · 250 |
+  - `videos/<block>_review.mp4` and `videos/<block>_chapters.csv`
+  - `review_index.csv` (one row per block video, see Success Criteria), for Basil to fill in `verdict` and `notes`
+- **Whole-block videos** (Decision D). Each block is rendered from its first to its last anchor row. Touches are the anchor rows sharing one `single_touch_id` (label-consistency checks as in *Definitions*); they label the header and the chapters CSV, and the contact trail is cleared when the touch changes.
 - Every option is required in the YAML, so there are no defaults in code.
 
 ### Alternatives Considered
@@ -199,6 +181,8 @@ git branch -D import/haonan-contact-interpolation   # local temp ref only
 | `contact_interpolation/surface_morph.py` | Surface graph, geodesics, patch clustering, matching, path walking | vertices (N×3 mm), point sets, t → vertex ids / points | CSV columns, file paths, sessions, DAG, pipeline stages |
 | `contact_interpolation/interpolate_contact_points.py` | Fill interpolable gaps in a contact-points column | `DataFrame`, anchor row indices + frame indices, surface model, params → `DataFrame` (+`contact_points_is_interpolated`) + gap-reason counts | file paths, session layout, rendering, DAG |
 | `contact_interpolation/review_video.py` (from Haonan's `interpolate_video.py`) | Draw side-by-side frames and encode mp4 | original + interpolated `DataFrame`, forearm vertices, optional RGB frame source, render params → mp4 path | interpolation algorithm, session layout, DAG |
+| `contact_interpolation/review_touches.py` (added in Phase 3) | Touches from anchor rows (label checks), per-anchor header labels, chapters table, `review_index.csv` and its reviewer protection | block `DataFrame` + anchor rows → touches; touches + sampled rows → chapters; rows → CSV | file locations, DAG, algorithm, rendering |
+| `contact_interpolation/review_tasks.py` (added in Phase 3) | File-level tasks: one block CSV → interpolated CSV + report JSON; one block → one mp4 + chapters CSV | resolved paths + params → files | DAG, idempotency, session discovery |
 | `contact_interpolation/interpolate_depth_field.py` | Imported as-is (history only) | — | — (nothing calls it; documented as not hardened) |
 | `code/scripts/contact_interpolation_review.py` | Orchestration: resolve sessions and stage paths, run the two tasks, idempotency | DAG YAML → files under `contact_interpolation_review/` | algorithm internals |
 | `configs/contact_interpolation_review_dag.yaml` | Declare sessions, `source_stage`, render and interpolation options | — | — |
@@ -258,7 +242,7 @@ code/tests/test_contact_interpolation.py
 
 **Files Modified:** `code/src/postprocessing/contact_interpolation/*`; `docs/development/plans/ideas/harden-depth-field-interpolation.md`.
 
-**Phase 2 findings (for Basil before Phase 3):**
+**Phase 2 findings (for Basil before Phase 3; resolved by Decisions A and C):**
 - `kinect_anchor_rows()` tests `time_kinect`, not `frame_index`. On ST13-01 block 01 the two non-null masks are identical (3186 anchors). The CLI takes anchors from `frame_index`, as *Definitions* says; the pure function receives them from its caller.
 - The `nearest_share` raise (`:365-366`) fires on real whole-hand data. ST13-01 in multi mode: block 02 raises on 498 of 1743 interpolable gaps, block 04 on 121 of 990, block 03 on 1 of 2765. Block 01 (single mode) completes: 882 gaps, 28 515 rows filled, anchors byte-identical. As implemented, Phase 3 cannot run on whole-hand blocks until this is decided.
 - The ST16-05 `forearm_rf_centered` PLY has 17 929 vertices, not ~1.8k. All-pairs geodesics would need about 2.6 GB (distances) + 1.3 GB (predecessors). See the `max_vertices` risk.
@@ -266,29 +250,40 @@ code/tests/test_contact_interpolation.py
 **Dependencies:** Phase 1.
 
 ### Phase 3: Review harness
+**Started:** 2026-09-23
+**Completed:** — (3.6 paused for Basil's check of the first video)
 **Goal:** One command renders side-by-side review videos for every block of every listed session.
 
-- [ ] 3.1 `review_video.py`:
+- [x] 3.1 `review_video.py`:
   - side-by-side composition of held-original | interpolated
   - header strip and MEASURED/INTERPOLATED badge
   - faint forearm background
   - optional RGB panel (`include_rgb: bool`)
   - Row sampling and fps give the slow-motion factor, which is written into the video header.
-- [ ] 3.2 `code/scripts/contact_interpolation_review.py`:
+- [x] 3.2 `code/scripts/contact_interpolation_review.py`:
   - DAG orchestration, the two tasks, `should_process_task` / `clean_task_outputs`
   - `logging.basicConfig`
   - raises if any stage file (CSV, PLY or parquet) is missing for a listed session
-- [ ] 3.3 `configs/contact_interpolation_review_dag.yaml`. Every option is required:
+- [x] 3.3 `configs/contact_interpolation_review_dag.yaml`. Every option is required:
   - sessions: `kinect_configs: [valid_configs_ST13-01, <ST16-05 config folder>]`; Phase 3 confirms the ST16-05 folder name under `configs/kinect_configs/`.
-  - source and selection: `source_stage: rf_centered`, `speed_levels_cm_s: {average: 9.0, max: 24.0}`, `expected_missing_cells`, `n_touches_per_cell`, `seed`
+  - source: `source_stage: rf_centered` (the selection options `speed_levels_cm_s`, `expected_missing_cells`, `n_touches_per_cell`, `seed` were removed by Decision D)
   - rendering: `sample_every_n_rows`, `playback_fps`, `include_rgb`
   - interpolation: `cluster_eps_mm`, `min_cluster_size`, `k_neighbours`, `contact_mode`
   - `force_processing`
-- [ ] 3.4 Register the workflow in `configs/launcher.yaml` under Postprocess.
-- [ ] 3.5 Stratified selection, `review_index.csv` writer, and cell-coverage checks (raise on an unexpected empty cell).
-- [ ] 3.6 Run on ST13-01 (blocks 01–04) and ST16-05 (blocks 01–16). Hand Basil the `review_index.csv` paths for visual review.
+- [x] 3.4 Register the workflow in `configs/launcher.yaml` under Postprocess.
+- [x] 3.5 Touches per block (label-consistency raises), chapters CSV per block, `review_index.csv` writer (one row per block). Replaces the stratified selection (Decision D).
+- [ ] 3.6 Run on ST13-01 (blocks 01–04) and ST16-05 (blocks 01–16). Hand Basil the `review_index.csv` paths for visual review. First a one-block sample (ST13-01 block 01) for Basil's check.
+- [ ] 3.7 Camera from the RF viewer settings (Decision E). Blocked: no stored RF camera settings found (see Decision E).
 
-**Files Modified:** `code/src/postprocessing/contact_interpolation/review_video.py`, `code/scripts/contact_interpolation_review.py`, `configs/contact_interpolation_review_dag.yaml`, `configs/launcher.yaml`.
+**Files Modified:** `code/src/postprocessing/contact_interpolation/review_video.py`, `code/scripts/contact_interpolation_review.py`, `configs/contact_interpolation_review_dag.yaml`, `configs/launcher.yaml`; new `contact_interpolation/review_touches.py` and `review_tasks.py` (see Module Contracts); `surface_morph.py`, `interpolate_contact_points.py`, `interpolate_depth_field.py` (Decisions A and C); `code/tests/test_contact_interpolation.py`; `docs/development/plans/ideas/empty-share-leave-unfilled.md`.
+
+**Phase 3 notes:**
+- YAML options added beyond the list above, all required: `precision_decimals`, `max_surface_distance_mm`, `geodesic_cache_sources`, `view_elev_deg`, `view_azim_deg`.
+- Row sampling is Haonan's "aligned" scheme: each anchor interval gets `round(interval / sample_every_n_rows)` frames, so every Kinect frame lands on a video frame.
+- `render_review_videos` refuses to overwrite a `review_index.csv` that already holds a verdict or note.
+- Haonan's standalone `review_video` CLI (lenient parser, silent skips, ST13-01 prefix) was removed; the workflow replaces it.
+- The conda env is `social-touch` on this machine (no `social-touch-env`).
+- 3.6 status (2026-09-23): a first run (per-touch design) was stopped after ST13-01 (4 interpolated CSVs + reports, 7 per-touch videos under `videos/<cell>/`, an old-format `review_index.csv`) and ST16-05 blocks 01–03 (interpolated only). The per-touch videos and old index are obsolete under Decision D and were left in place for Basil to delete. The whole-block sample for ST13-01 block 01 is at `videos/block-order-01_review.mp4` (+ `_chapters.csv`): 147 touches, 35 036 frames, 19:28 of video (0.091× real time, 11.0× slower), 586 MB (mp4v), rendered in 293 s. The full run waits for Basil's check; interpolated blocks are skipped as up to date.
 
 **Dependencies:** Phase 2.
 
@@ -305,12 +300,12 @@ code/tests/test_contact_interpolation.py
 ### Unit Tests (`code/tests/test_contact_interpolation.py`, synthetic fixtures, no real data)
 - [ ] **Flat strip:** a regular grid of vertices and a single contact moving from vertex A to vertex B across a 33-row gap. The interpolated points lie on the geodesic, move monotonically, and land exactly on A at t=0 and B at t=1.
 - [ ] **Anchor rows** equal the input strings exactly, and `contact_points_is_interpolated` is False on anchors and True only inside interpolable gaps.
-- [ ] **Stratified selection:**
-  - The selection is identical across runs with the same seed.
-  - A cell with fewer candidates than `n_touches_per_cell` returns all of them.
-  - An empty cell that is not declared raises. An empty cell that is declared is logged and skipped.
-  - A touch with two different `speed_metadata` values raises.
+- [ ] **Touches and chapters:**
+  - A touch with two different `speed_metadata` values, or a missing label, raises.
   - A block filename without `block-order-NN` raises.
+  - Anchor rows between touches are labelled "no touch".
+  - The chapters table places each touch at the video frames of its first and last anchor.
+  - Patch colours follow a moving patch between frames.
 - [ ] **Gap reasons:** onset (the previous anchor is empty), offset, frame skip (Δframe = 2) and no contact are each left unfilled and counted correctly.
 - [ ] **Fail-fast raises:**
   - a malformed triplet raises `ValueError`
@@ -325,7 +320,7 @@ code/tests/test_contact_interpolation.py
 - [ ] A synthetic session folder under `tmp_path` in the `rf_centered` layout. The review script's task functions produce the CSV, the JSON report and one mp4. The mp4 frame count equals the expected number of sampled rows, checked with `cv2.VideoCapture`.
 
 ### Manual Verification (Basil)
-- [ ] For each session, watch the videos of every review cell (tap and stroke × one finger tip and whole hand × 9 and 24 cm/s). Record `verdict` and `notes` in `review_index.csv`. What to judge:
+- [ ] For each session, watch the block videos, using the chapters CSVs to jump to the 9 and 24 cm/s touches. Record `verdict` and `notes` in `review_index.csv`. What to judge:
   - Tap cells: the onset and offset are not smeared. Gaps next to an empty frame must stay unfilled.
   - Stroke cells: the contacts glide along the arm instead of stepping.
   - Whole-hand cells: each finger patch keeps its own colour, and no points cross the skin between fingers.
@@ -363,8 +358,8 @@ code/tests/test_contact_interpolation.py
 |------|-----------|--------|------------|
 | filter-repo accidentally run in the working repo | Low | High | Run only in a scratchpad clone with its `origin` removed; filter-repo refuses non-fresh clones without `--force`, and `--force` is never passed |
 | A push touches Haonan's branch | Low | High | Nothing is pushed in this plan; the ref check in 1.7 compares against the baseline |
-| All-pairs geodesic matrices (~165 MB at 3.7k vertices) are too large for denser PLYs | Med | Med | `rf_centered` PLYs are deduplicated (~1.8k vertices, ~26 MB); log N and raise above a YAML-set `max_vertices` rather than degrading |
-| A review cell is empty in a way the YAML did not predict (for example, after the data is re-merged) | Low | Med | Cell coverage check raises; `expected_missing_cells` declares each known gap explicitly |
+| All-pairs geodesic matrices are too large for denser PLYs (ST16-05 `rf_centered`: 17 929 vertices, ~4 GB) | Occurred | Med | Resolved (Decision C): on-demand single-source Dijkstra with an LRU cache bounded by the YAML option `geodesic_cache_sources`; identical to all-pairs (unit test). No `max_vertices` limit needed |
+| Whole-block videos are long (~19 min per ~105 s block at 11× slower) | High | Low | Chapters CSV per block to jump to a touch; slow motion stays configurable |
 | The OpenCV point renderer is hard to read by eye | Med | Low | Deferred PyVista alternative; judged after the first 3-session run |
 | The interpolated CSVs are 33× denser than anchors only and slow to parse | Med | Low | Bulk-parse pattern from the knowledge base; the review parses only the sampled touches |
 | Imported commits break `dev` tests | Low | Med | The imported files have no side effects at import and no tests; run `pytest` after the merge commit |
@@ -380,7 +375,12 @@ code/tests/test_contact_interpolation.py
 ## Decisions (Basil, 2026-09-23)
 
 - **RGB panel on:** `include_rgb: true` in the shipped review YAML. Each video has three panels: held original | interpolated | Kinect RGB frame. The RGB MP4 is read with `VideoMP4Manager`, and the script raises if the MP4 for a selected block is missing.
-- **One video per condition:** `n_touches_per_cell: 1`, meaning one video per condition. That gives 8 videos for ST16-05 and 7 for ST13-01 (the stroke / whole hand / 24 cm/s cell is expected to be missing), 15 in total.
+- **A. Empty nearest-cluster share → single nearest vertex** (reverses the Phase 2 raise at `surface_morph.py:365-366`). Haonan's rule is restored as a second documented exception at the call-site of `nearest_share`: it occurs in ~29% of the whole-hand gaps of ST13-01 block 02, so it is a normal data situation, not an error. It is not silent: gaps that used it are counted as `empty_share_single_vertex` (a subset of `interpolated`) in `GapReasonCounts`, the log and each `interpolation_report.json`. Leaving such gaps unfilled is kept as a potential upgrade: `docs/development/plans/ideas/empty-share-leave-unfilled.md`.
+- **B. Idea note** `empty-share-leave-unfilled.md` records the alternative (new gap reason `empty_share`), to decide after the visual review.
+- **C. On-demand geodesics.** All-pairs precomputation is replaced by `GeodesicCache`: `scipy.sparse.csgraph.dijkstra(indices=…, return_predecessors=True)` for the source vertices actually needed, cached in a bounded LRU (`geodesic_cache_sources`, 6000 rows ≈ 1.3 GB at 17 929 vertices). Values are identical to all-pairs (`test_geodesic_cache_matches_all_pairs`). The `max_vertices` limit is dropped.
+- ~~**One video per condition:** `n_touches_per_cell: 1`~~ — superseded by Decision D (it was misread as one touch per cell).
+- **D. One video per block** (Basil, 2026-09-23, after the first sample). Each video covers the whole block (first to last anchor: every touch, speed and force); the header shows the current touch or "no touch". 4 videos for ST13-01, 16 for ST16-05, at `videos/<block>_review.mp4`, each with `videos/<block>_chapters.csv` (one row per touch, start/end in the video). `review_index.csv` has one row per block. Stratified selection and its options are removed; the label-consistency checks and the reviewer protection stay.
+- **E. Camera from the RF viewer settings** (Basil, 2026-09-23). Asked: project the point panels with the camera stored by the RF viewers (position, focal point, view-up, view angle), loaded from its source. **Blocked**: the store is `rf_camera_settings.json`, written by the analysis repository's `spatial_set_camera` task to `<data>/4_analysed/spatial_set_camera/` (`camera_position`, `focal_point`, `up_vector` per session; `view_angle` not stored); no such file exists in the data root (or under F:\GitHub, D:\, Documents), and this repository's `forearm_stage_inspector` keeps its per-session camera in memory only. Reading an analysis-stage output from postprocessing would also invert the stage boundary. Until Basil decides, the renderer keeps the configurable elevation/azimuth view, now fitted to the whole forearm.
 
 ## Noted, out of scope
 

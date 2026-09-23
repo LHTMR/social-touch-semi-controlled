@@ -75,7 +75,9 @@ does not follow the fail-fast rules. Known defects, to fix before any use
   contacting frame without a merged-CSV row (skipped), a missing time column
   (NaN times), an empty morph (span skipped).
 
-Only its import was changed (package-relative), so it still imports.
+Only its import was changed (package-relative), plus the geodesic interface
+(``GeodesicCache`` instead of the all-pairs matrices, and ``morph_paths``
+returning ``MorphPaths``), so it still imports and runs as Haonan wrote it.
 """
 from __future__ import annotations
 
@@ -95,11 +97,11 @@ from .surface_morph import (
     DEFAULT_CLUSTER_EPS,
     DEFAULT_K,
     DEFAULT_MIN_CLUSTER,
+    GeodesicCache,
     build_surface_graph,
     detect_contact_mode,
     load_forearm_vertices,
     morph_paths,
-    precompute_geodesics,
     walk_fractions,
 )
 
@@ -108,6 +110,7 @@ logger = logging.getLogger(__name__)
 DEPTH_COL = "signed_depth_mm"
 VERTEX_COL = "vertex_id"
 FRAME_COL = "frame_index"
+GEODESIC_CACHE_SOURCES = 2000  # single-source geodesic rows kept in memory
 DEFAULT_TIME_COL = "time_nerve"
 DEFAULT_MAX_FRAME_GAP = 1  # adjacent kinect frames only
 DEFAULT_AGGREGATE = "min"  # deepest; matches the CSV's own contact_depth summary
@@ -164,8 +167,7 @@ def frame_rows(csv_path: Path, time_col: str) -> Tuple[Dict[int, int], np.ndarra
 def interpolate_depth_field(
     table: pd.DataFrame,
     vertices: np.ndarray,
-    geo_dist: np.ndarray,
-    geo_pred: np.ndarray,
+    geodesics: GeodesicCache,
     tree: cKDTree,
     mapping: Dict[int, int],
     times: np.ndarray,
@@ -221,9 +223,9 @@ def interpolate_depth_field(
         # Every depth-field point already sits on a forearm vertex, so feed the
         # morph the vertex positions themselves rather than the stored x/y/z
         # (which are the same points at float32).
-        paths = morph_paths(vertices, geo_dist, geo_pred, tree,
+        paths = morph_paths(vertices, geodesics, tree,
                             vertices[start_ids], vertices[end_ids],
-                            cluster_eps, min_cluster_size)
+                            cluster_eps, min_cluster_size).paths
         if not paths:
             continue
 
@@ -328,7 +330,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
 
     vertices = load_forearm_vertices(args.ply)
-    geo_dist, geo_pred = precompute_geodesics(build_surface_graph(vertices, k=args.k))
+    geodesics = GeodesicCache(build_surface_graph(vertices, k=args.k), GEODESIC_CACHE_SOURCES)
     tree = cKDTree(vertices)
 
     args.outdir.mkdir(parents=True, exist_ok=True)
@@ -360,7 +362,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         eps = args.cluster_eps if mode == "multi" else None
 
         result = interpolate_depth_field(
-            table, vertices, geo_dist, geo_pred, tree, mapping, times,
+            table, vertices, geodesics, tree, mapping, times,
             cluster_eps=eps, min_cluster_size=args.min_cluster_size,
             max_frame_gap=args.max_frame_gap, how=args.aggregate,
         )

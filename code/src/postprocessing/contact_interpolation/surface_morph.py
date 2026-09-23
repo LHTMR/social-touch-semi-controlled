@@ -12,12 +12,18 @@ The pieces, in the order a caller uses them:
 
     vertices = load_forearm_vertices(ply)
     graph    = build_surface_graph(vertices, k)          # kNN, euclidean weights
-    dist, pred = precompute_geodesics(graph)             # all-pairs, once
+    geo      = GeodesicCache(graph, max_cached_sources)  # single-source, on demand
     tree     = cKDTree(vertices)
 
     mode  = detect_contact_mode(frames, ...)             # 'single' or 'multi'
-    paths = morph_paths(vertices, dist, pred, tree, start, end, cluster_eps)
-    v     = walk_fraction(paths[0], vertices, 0.5)       # vertex halfway along
+    morph = morph_paths(vertices, geo, tree, start, end, cluster_eps)
+    v     = walk_fraction(morph.paths[0], vertices, 0.5) # vertex halfway along
+
+Geodesics are computed per source vertex, on demand, and kept in a bounded LRU
+cache (Basil, 2026-09-23). Haonan's original precomputed the all-pairs matrices
+once, which needs ~4 GB for the 17 929-vertex ST16-05 forearm; a single-source
+Dijkstra row is exactly the row of the all-pairs result, so the numbers are
+identical (see ``test_geodesic_cache_matches_all_pairs``).
 
 ``morph_paths`` is the core. It returns one vertex path per matched contact,
 running source -> target over the surface, so ``path[0]`` is the source vertex
@@ -46,10 +52,15 @@ and then held fixed:
 Failure policy
 --------------
 Invalid input raises instead of degrading: a malformed or non-string
-``contact_points`` cell, an unreachable geodesic, a non-finite matching cost,
-an empty nearest-cluster share and a mode detection with no contacts all raise
-``ValueError`` / ``RuntimeError``. The one degenerate case kept by design is in
-``cluster_points`` (all clusters below the minimum size -> one patch).
+``contact_points`` cell, an unreachable geodesic, a non-finite matching cost
+and a mode detection with no contacts all raise ``ValueError`` /
+``RuntimeError``. Two degenerate cases are kept by design, each documented at
+its call-site:
+
+* ``cluster_points`` - all clusters below the minimum size -> one patch;
+* ``nearest_share``  - an empty nearest-cluster share -> the single
+  geodesically-nearest vertex. It is not silent: every occurrence is counted
+  and returned by ``morph_paths`` (``MorphPaths.empty_share_single_vertex``).
 """
 from __future__ import annotations
 
@@ -191,13 +202,12 @@ def serialize_contact_points(points: Sequence[Point], precision: Optional[int] =
     """
     if len(points) == 0:
         return "[]"
-    if precision is None:
-        inner = " ".join(f"[{x} {y} {z}]" for x, y, z in points)
-    else:
-        inner = " ".join(
-            f"[{round(x, precision)} {round(y, precision)} {round(z, precision)}]"
-            for x, y, z in points
-        )
+    coords = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    if precision is not None:
+        # One vectorised np.round (the same rounding as the per-value
+        # np.float64.__round__ it replaces, which dominated the runtime).
+        coords = np.round(coords, precision)
+    inner = " ".join(f"[{x} {y} {z}]" for x, y, z in coords.tolist())
     return f"[{inner}]"
 
 
@@ -242,17 +252,115 @@ def build_surface_graph(vertices: np.ndarray, k: int = DEFAULT_K) -> csr_matrix:
     return graph.maximum(graph.T)  # undirected
 
 
-def precompute_geodesics(graph: csr_matrix) -> Tuple[np.ndarray, np.ndarray]:
-    """All-pairs geodesic distances + predecessors over S, computed once.
+class GeodesicCache:
+    """Single-source geodesics over the surface graph, computed on demand.
 
-    For an N-vertex cloud this is an N x N float64 distance matrix and an N x N
-    predecessor matrix (~165 MB at N=3718). Doing it once is far cheaper than a
-    fresh Dijkstra per frame-pair, since contact patches carry tens-to-hundreds
-    of source vertices each.
+    Row ``s`` (distances from vertex ``s`` to every vertex, plus the Dijkstra
+    predecessors) is computed with ``scipy.sparse.csgraph.dijkstra(indices=...)``
+    the first time it is asked for and then kept in a least-recently-used cache
+    of at most ``max_cached_sources`` rows. Each row is exactly the row ``s`` of
+    the all-pairs result, so every value is identical to Haonan's precomputed
+    matrices while memory stays at ``max_cached_sources x N x 12`` bytes instead
+    of ``N x N x 12`` (~4 GB at N = 17 929).
+
+    The row orientation of the original code is kept: ``distances(a, b)`` is
+    read from the rows of ``a``, as ``geo_dist[np.ix_(a, b)]`` was.
+
+    The cache is two preallocated slabs (distances, predecessors) addressed by
+    slot, so a lookup is one vectorised ``np.ix_`` gather, not a Python loop.
     """
-    distances, predecessors = dijkstra(graph, directed=False, return_predecessors=True)
-    logger.info("Precomputed all-pairs geodesics over %d vertices.", graph.shape[0])
-    return distances, predecessors
+
+    def __init__(self, graph: csr_matrix, max_cached_sources: int):
+        if int(max_cached_sources) < 1:
+            raise ValueError(f"max_cached_sources must be >= 1, got {max_cached_sources!r}")
+        self._graph = graph
+        n_vertices = int(graph.shape[0])
+        self._capacity = min(int(max_cached_sources), n_vertices)
+        self._dist = np.empty((self._capacity, n_vertices), dtype=np.float64)
+        self._pred = np.empty((self._capacity, n_vertices), dtype=np.int32)
+        self._slot_of = np.full(n_vertices, -1, dtype=np.int64)  # vertex -> slot
+        self._source_of = np.full(self._capacity, -1, dtype=np.int64)  # slot -> vertex
+        self._last_used = np.full(self._capacity, -1, dtype=np.int64)  # free slots first
+        self._tick = 0
+        self.hits = 0
+        self.misses = 0
+
+    @property
+    def n_vertices(self) -> int:
+        return int(self._graph.shape[0])
+
+    @property
+    def capacity(self) -> int:
+        """Rows the cache holds: ``min(max_cached_sources, n_vertices)``."""
+        return self._capacity
+
+    def _check(self, vertices: np.ndarray, what: str) -> None:
+        if vertices.size and (vertices.min() < 0 or vertices.max() >= self.n_vertices):
+            raise IndexError(f"{what} vertex outside [0, {self.n_vertices}): {vertices}")
+
+    def _store(self, sources: np.ndarray, distances: np.ndarray, predecessors: np.ndarray) -> None:
+        """Cache freshly computed rows, evicting the least recently used."""
+        keep = min(len(sources), self._capacity)
+        sources, distances, predecessors = sources[-keep:], distances[-keep:], predecessors[-keep:]
+        # Free slots carry last_used = -1, so they are taken before any eviction.
+        slots = np.argsort(self._last_used, kind="stable")[:keep]
+        evicted = self._source_of[slots]
+        self._slot_of[evicted[evicted >= 0]] = -1
+        self._dist[slots] = distances
+        self._pred[slots] = predecessors
+        self._source_of[slots] = sources
+        self._slot_of[sources] = slots
+        self._last_used[slots] = self._tick
+
+    def _rows(self, sources: np.ndarray, columns: Optional[np.ndarray]) -> np.ndarray:
+        """Distance rows of the unique ``sources`` at ``columns`` (all if None)."""
+        self._tick += 1
+        slots = self._slot_of[sources]
+        hit = slots >= 0
+        n_cols = self.n_vertices if columns is None else len(columns)
+        out = np.empty((len(sources), n_cols), dtype=np.float64)
+        if hit.any():
+            hit_slots = slots[hit]
+            out[hit] = self._dist[hit_slots] if columns is None                 else self._dist[np.ix_(hit_slots, columns)]
+            self._last_used[hit_slots] = self._tick
+            self.hits += int(hit.sum())
+        missing = sources[~hit]
+        if missing.size:
+            self.misses += int(missing.size)
+            distances, predecessors = dijkstra(
+                self._graph, directed=False, indices=missing, return_predecessors=True,
+            )
+            distances = np.atleast_2d(distances)
+            predecessors = np.atleast_2d(predecessors)
+            out[~hit] = distances if columns is None else distances[:, columns]
+            self._store(missing, distances, predecessors)
+        return out
+
+    def distances(self, sources: Sequence[int], targets: Sequence[int]) -> np.ndarray:
+        """Geodesic distances, shape ``(len(sources), len(targets))``."""
+        sources = np.asarray(sources, dtype=np.int64).reshape(-1)
+        targets = np.asarray(targets, dtype=np.int64).reshape(-1)
+        self._check(sources, "source")
+        self._check(targets, "target")
+        unique, inverse = np.unique(sources, return_inverse=True)
+        return self._rows(unique, targets)[inverse.reshape(-1)]
+
+    def predecessors(self, source: int) -> np.ndarray:
+        """The Dijkstra predecessor row of ``source``."""
+        source_arr = np.asarray([int(source)], dtype=np.int64)
+        self._check(source_arr, "source")
+        if self._slot_of[source_arr[0]] < 0:
+            self._rows(source_arr, np.empty(0, dtype=np.int64))  # computes and caches it
+        else:
+            self.hits += 1
+        slot = int(self._slot_of[source_arr[0]])
+        self._tick += 1
+        self._last_used[slot] = self._tick
+        return self._pred[slot]
+
+    def path(self, source: int, target: int) -> List[int]:
+        """Vertex path ``source -> target`` (see :func:`reconstruct_path`)."""
+        return reconstruct_path(self.predecessors(source), int(source), int(target))
 
 
 @dataclass(frozen=True)
@@ -260,18 +368,21 @@ class SurfaceModel:
     """Everything the morph needs about S, built once per forearm."""
 
     vertices: np.ndarray  # (N, 3)
-    geo_dist: np.ndarray  # (N, N) all-pairs geodesic distance
-    geo_pred: np.ndarray  # (N, N) Dijkstra predecessors
+    geodesics: GeodesicCache  # on-demand single-source geodesics
     tree: cKDTree  # over ``vertices``
 
 
-def build_surface_model(vertices: np.ndarray, k: int) -> SurfaceModel:
-    """kNN graph + all-pairs geodesics + KD-tree over ``vertices``."""
+def build_surface_model(vertices: np.ndarray, k: int, max_cached_sources: int) -> SurfaceModel:
+    """kNN graph + on-demand geodesics + KD-tree over ``vertices``."""
     vertices = np.asarray(vertices, dtype=np.float64)
     if vertices.ndim != 2 or vertices.shape[1] != 3:
         raise ValueError(f"vertices must be (N, 3), got shape {vertices.shape}")
-    geo_dist, geo_pred = precompute_geodesics(build_surface_graph(vertices, k=k))
-    return SurfaceModel(vertices, geo_dist, geo_pred, cKDTree(vertices))
+    geodesics = GeodesicCache(build_surface_graph(vertices, k=k), max_cached_sources)
+    logger.info(
+        "Surface model: %d vertices, k=%d, geodesic cache of up to %d source rows (~%.0f MB)",
+        len(vertices), k, geodesics.capacity, geodesics.capacity * len(vertices) * 12 / 1e6,
+    )
+    return SurfaceModel(vertices, geodesics, cKDTree(vertices))
 
 
 def snap_to_surface(points: Sequence[Point], tree: cKDTree) -> np.ndarray:
@@ -487,37 +598,51 @@ def nearest_share(
     members: np.ndarray,
     claimants: Sequence[np.ndarray],
     which: int,
-    geo_dist: np.ndarray,
-) -> np.ndarray:
+    geodesics: GeodesicCache,
+) -> Tuple[np.ndarray, bool]:
     """The part of ``members`` geodesically closest to ``claimants[which]``.
 
     Used when several clusters are paired with the same counterpart (two fingers
     merging into one patch, or one splitting in two): the shared patch is divided
     along a geodesic nearest-cluster boundary so each claimant morphs only into
     its own side of it.
+
+    Returns ``(part, used_single_vertex)``. ``used_single_vertex`` is True when
+    the nearest-cluster share was empty and the single-vertex rule below was
+    applied; callers count it, so the rule is never silent.
     """
     # Distance from every member to each claimant cluster = min over that cluster.
     distances = np.stack(
-        [geo_dist[np.ix_(cluster, members)].min(axis=0) for cluster in claimants]
+        [geodesics.distances(cluster, members).min(axis=0) for cluster in claimants]
     )
     part = members[np.argmin(distances, axis=0) == which]
-    if len(part) == 0:  # every claimant must still morph somewhere
-        raise RuntimeError(
-            f"claimant cluster {which} of {len(claimants)} gets an empty share of a "
-            f"{len(members)}-vertex patch: every vertex of it is geodesically closer "
-            "to another claimant, so this cluster has nowhere to morph to"
-        )
-    return part
+    if len(part) == 0:
+        # Documented exception to the fail-fast rule (Basil's decision,
+        # 2026-09-23): every vertex of the shared patch is geodesically closer
+        # to another claimant, so this claimant gets Haonan's rule — the single
+        # geodesically-nearest vertex — and still morphs somewhere. It occurs in
+        # ~29% of the whole-hand gaps of ST13-01 block 02 (498 of 1743), so it is
+        # a normal data situation, not an error. Counted per gap as
+        # ``empty_share_single_vertex`` and reported in the log and the
+        # interpolation report. Alternative kept as a potential upgrade: leave
+        # such gaps unfilled, see
+        # docs/development/plans/ideas/empty-share-leave-unfilled.md.
+        return members[[int(np.argmin(distances[which]))]], True
+    return part, False
 
 
 def pair_clusters(
     sources: Sequence[np.ndarray],
     targets: Sequence[np.ndarray],
-    geo_dist: np.ndarray,
-) -> List[Tuple[np.ndarray, np.ndarray]]:
-    """Pair start clusters with end clusters, splitting any that are shared."""
+    geodesics: GeodesicCache,
+) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], int]:
+    """Pair start clusters with end clusters, splitting any that are shared.
+
+    Returns the pairs and the number of shares that fell back to a single
+    vertex (see :func:`nearest_share`).
+    """
     if len(sources) == 1 and len(targets) == 1:
-        return [(sources[0], targets[0])]
+        return [(sources[0], targets[0])], 0
 
     # Cluster-level cost = mean geodesic distance between the two vertex sets.
     # Mean (rather than min) tracks patch *identity*: it stays large for two
@@ -525,7 +650,7 @@ def pair_clusters(
     cost = np.empty((len(sources), len(targets)), dtype=np.float64)
     for a, source in enumerate(sources):
         for b, target in enumerate(targets):
-            block = geo_dist[np.ix_(source, target)]
+            block = geodesics.distances(source, target)
             finite = block[np.isfinite(block)]
             cost[a, b] = finite.mean() if finite.size else np.inf
 
@@ -534,34 +659,50 @@ def pair_clusters(
     target_claims = Counter(b for _, b in pairs)
 
     paired: List[Tuple[np.ndarray, np.ndarray]] = []
+    n_single_vertex = 0
     for a, b in pairs:
         source, target = sources[a], targets[b]
         if target_claims[b] > 1:  # merge: several fingers -> one patch
             claimants = [x for x, y in pairs if y == b]
-            target = nearest_share(
-                target, [sources[x] for x in claimants], claimants.index(a), geo_dist
+            target, single = nearest_share(
+                target, [sources[x] for x in claimants], claimants.index(a), geodesics
             )
+            n_single_vertex += int(single)
         if source_claims[a] > 1:  # split: one patch -> several fingers
             claimants = [y for x, y in pairs if x == a]
-            source = nearest_share(
-                source, [targets[y] for y in claimants], claimants.index(b), geo_dist
+            source, single = nearest_share(
+                source, [targets[y] for y in claimants], claimants.index(b), geodesics
             )
+            n_single_vertex += int(single)
         paired.append((source, target))
-    return paired
+    return paired, n_single_vertex
 
 
 # ----------------------------------------------------------------- the morph
 
+@dataclass(frozen=True)
+class MorphPaths:
+    """The result of :func:`morph_paths`.
+
+    ``paths`` holds one vertex path per matched contact (``path[0]`` source,
+    ``path[-1]`` target). ``empty_share_single_vertex`` counts the cluster
+    shares that were empty and got the single-vertex rule of
+    :func:`nearest_share`.
+    """
+
+    paths: List[List[int]]
+    empty_share_single_vertex: int
+
+
 def morph_paths(
     vertices: np.ndarray,
-    geo_dist: np.ndarray,
-    geo_pred: np.ndarray,
+    geodesics: GeodesicCache,
     tree: cKDTree,
     start_points: Sequence[Point],
     end_points: Sequence[Point],
     cluster_eps: Optional[float] = None,
     min_cluster_size: int = DEFAULT_MIN_CLUSTER,
-) -> List[List[int]]:
+) -> MorphPaths:
     """One surface path per matched contact, carrying ``start`` into ``end``.
 
     ``path[0]`` is the source vertex and ``path[-1]`` the target, so a caller can
@@ -573,7 +714,7 @@ def morph_paths(
     crosses the gap between two fingers. ``None`` treats the contacts as a single
     patch, which is the single-finger behaviour.
 
-    Returns [] when either side has no contacts.
+    ``paths`` is [] when either side has no contacts.
     """
     # A contact patch is a *set* of surface vertices — dedupe before matching.
     sources = [c for c in cluster_vertex_sets(start_points, tree, cluster_eps, min_cluster_size)
@@ -581,11 +722,12 @@ def morph_paths(
     targets = [c for c in cluster_vertex_sets(end_points, tree, cluster_eps, min_cluster_size)
                if len(c)]
     if not sources or not targets:
-        return []
+        return MorphPaths([], 0)
 
     paths: List[List[int]] = []
-    for source, target in pair_clusters(sources, targets, geo_dist):
-        for i, j in match_sets(geo_dist[np.ix_(source, target)]):
+    paired, n_single_vertex = pair_clusters(sources, targets, geodesics)
+    for source, target in paired:
+        for i, j in match_sets(geodesics.distances(source, target)):
             s, t = int(source[i]), int(target[j])
-            paths.append(reconstruct_path(geo_pred[s], s, t))
-    return paths
+            paths.append(geodesics.path(s, t))
+    return MorphPaths(paths, n_single_vertex)

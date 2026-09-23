@@ -62,10 +62,14 @@ def _block(cells, frames, lead: int = 0, tail: int = 0) -> pd.DataFrame:
     return pd.DataFrame({"frame_index": frame_index, "contact_points": contact})
 
 
+def _model(vertices: np.ndarray, cache: int = 64):
+    return build_surface_model(vertices, k=8, max_cached_sources=cache)
+
+
 def _run(frame: pd.DataFrame, vertices: np.ndarray, **overrides):
     rows, frames = anchor_rows_from_frame_index(frame["frame_index"], "synthetic-block")
     params = {**PARAMS, **overrides}
-    return interpolate_contact_column(frame, rows, frames, build_surface_model(vertices, k=8),
+    return interpolate_contact_column(frame, rows, frames, _model(vertices),
                                       **params)
 
 
@@ -89,14 +93,15 @@ def test_flat_strip_morph_follows_the_geodesic():
     # vertices, so the last inner row may already sit on B (walk rounds up).
     assert a[0] < xyz[0, 0] < xyz[-1, 0] <= b[0]
     assert counts == GapReasonCounts(interpolated=1, onset=0, offset=0, frame_skip=0,
-                                     no_contact=0, rows_interpolated=ROWS_PER_GAP)
+                                     no_contact=0, rows_interpolated=ROWS_PER_GAP,
+                                     empty_share_single_vertex=0)
 
 
 def test_walk_lands_exactly_on_both_endpoints():
     vertices = _strip()
-    model = build_surface_model(vertices, k=8)
+    model = _model(vertices)
     source, target = 2 * 21 + 0, 2 * 21 + 20  # (0, 2, 0) and (20, 2, 0)
-    path = reconstruct_path(model.geo_pred[source], source, target)
+    path = reconstruct_path(model.geodesics.predecessors(source), source, target)
     assert walk_fractions(path, vertices, [0.0, 1.0]) == [source, target]
 
 
@@ -138,7 +143,8 @@ def test_the_four_gap_reasons_are_left_empty_and_counted():
     result, counts = _run(frame, vertices)
 
     assert counts.as_dict() == {"interpolated": 2, "onset": 1, "offset": 1, "frame_skip": 1,
-                                "no_contact": 1, "rows_interpolated": 2 * ROWS_PER_GAP}
+                                "no_contact": 1, "rows_interpolated": 2 * ROWS_PER_GAP,
+                                "empty_share_single_vertex": 0}
     flags = result["contact_points_is_interpolated"].to_numpy()
     gap = lambda k: slice(k * (ROWS_PER_GAP + 1) + 1, (k + 1) * (ROWS_PER_GAP + 1))
     for k in (0, 3, 4, 5):  # onset, frame_skip, offset, no_contact
@@ -276,3 +282,343 @@ def test_bulk_parse_matches_per_cell_parse():
 def test_bulk_parse_names_the_bad_cell():
     with pytest.raises(ValueError, match="row 9"):
         parse_contact_point_cells(["[]", "[[1 2]]"], labels=["row 3", "row 9"])
+
+
+# ------------------------------------------------- on-demand geodesics (C)
+
+def test_geodesic_cache_matches_all_pairs():
+    from scipy.sparse.csgraph import dijkstra
+
+    from postprocessing.contact_interpolation import GeodesicCache
+    from postprocessing.contact_interpolation.surface_morph import build_surface_graph
+
+    rng = np.random.default_rng(3)
+    vertices = _strip(length=12, width=5) + rng.normal(0.0, 0.05, (13 * 6, 3))
+    graph = build_surface_graph(vertices, k=6)
+    all_dist, all_pred = dijkstra(graph, directed=False, return_predecessors=True)
+
+    cache = GeodesicCache(graph, max_cached_sources=5)  # far below N: forces eviction
+    for _ in range(40):
+        sources = rng.choice(len(vertices), size=rng.integers(1, 9))
+        targets = rng.choice(len(vertices), size=rng.integers(1, 9))
+        np.testing.assert_array_equal(cache.distances(sources, targets),
+                                      all_dist[np.ix_(sources, targets)])
+        s = int(sources[0])
+        np.testing.assert_array_equal(cache.predecessors(s), all_pred[s])
+        t = int(targets[0])
+        assert cache.path(s, t) == reconstruct_path(all_pred[s], s, t)
+    assert cache.misses > 0 and cache.hits > 0
+
+
+def test_geodesic_cache_rejects_empty_capacity():
+    from postprocessing.contact_interpolation import GeodesicCache
+    from postprocessing.contact_interpolation.surface_morph import build_surface_graph
+
+    with pytest.raises(ValueError, match="max_cached_sources"):
+        GeodesicCache(build_surface_graph(_strip(), k=4), 0)
+
+
+# ------------------------------------------------ empty cluster share (A)
+
+def test_empty_share_assigns_single_nearest_vertex_and_is_counted():
+    from postprocessing.contact_interpolation.surface_morph import nearest_share, pair_clusters
+
+    vertices = _strip(length=20, width=0)  # a line of 21 vertices, 1 mm apart
+    model = _model(vertices)
+    # Claimant 0 sits at x = 0..1; claimant 1 at x = 9..10. The shared patch
+    # (x = 11..13) is entirely closer to claimant 1, so claimant 0's share is empty.
+    claimants = [np.array([0, 1]), np.array([9, 10])]
+    members = np.array([11, 12, 13])
+    part, single = nearest_share(members, claimants, 0, model.geodesics)
+    assert single is True
+    np.testing.assert_array_equal(part, [11])  # the geodesically nearest member
+    part, single = nearest_share(members, claimants, 1, model.geodesics)
+    assert single is False
+    np.testing.assert_array_equal(part, members)
+
+    # Two fingers merging into one patch far on one side: counted once.
+    paired, n_single = pair_clusters(claimants, [members], model.geodesics)
+    assert n_single == 1 and len(paired) == 2
+
+
+def test_empty_share_gap_is_interpolated_and_counted_per_gap():
+    vertices = _strip(length=40, width=0)
+    two_fingers = _cell((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0),
+                        (20.0, 0.0, 0.0), (21.0, 0.0, 0.0), (22.0, 0.0, 0.0))
+    one_patch_far_right = _cell((30.0, 0.0, 0.0), (31.0, 0.0, 0.0), (32.0, 0.0, 0.0))
+    frame = _block([two_fingers, one_patch_far_right, two_fingers], [0, 1, 2])
+
+    result, counts = _run(frame, vertices, contact_mode="multi")
+
+    assert counts.interpolated == 2
+    # Merge (gap 1) and split (gap 2) both leave the left finger an empty share.
+    assert counts.empty_share_single_vertex == 2
+    assert result["contact_points_is_interpolated"].sum() == 2 * ROWS_PER_GAP
+
+
+# -------------------------------------------------- touches and chapters
+
+def _labelled_block(touch_specs, n_rows_per_anchor: int = 3) -> tuple:
+    """A block of labelled touches; returns (frame, anchor_rows).
+
+    ``touch_specs`` holds one (touch_id, gesture, size, speed, force, trial,
+    n_anchors) per touch.
+    """
+    records = []
+    n_anchors_so_far = 0
+    for tid, gesture, size, speed, force, trial, n_anchors in touch_specs:
+        for _ in range(n_anchors):
+            records.append(dict(frame_index=float(n_anchors_so_far), single_touch_id=tid,
+                                type_metadata=gesture, contact_area_metadata=size,
+                                speed_metadata=speed, force_metadata=force, trial_id=trial))
+            n_anchors_so_far += 1
+            records += [dict()] * (n_rows_per_anchor - 1)  # 1 kHz rows: all NaN
+    frame = pd.DataFrame.from_records(records,
+                                      columns=["frame_index", "single_touch_id", "type_metadata",
+                                               "contact_area_metadata", "speed_metadata",
+                                               "force_metadata", "trial_id"])
+    return frame, np.flatnonzero(frame["frame_index"].notna().to_numpy())
+
+
+def _touches(specs, block="block-order-01"):
+    from postprocessing.contact_interpolation.review_touches import touches_from_block
+
+    frame, rows = _labelled_block(specs)
+    return touches_from_block(frame, rows, session="S", block=block)
+
+
+def test_touches_from_block_labels():
+    touches = _touches([
+        (0.0, "tap", "whole hand", 9.0, "light", 1, 2),  # id 0: between touches
+        (5.0, "tap", "whole hand", 9.0, "strong", 7, 3),
+        (6.0, "tap", "whole hand", 24.0, "light", 8, 1),
+    ])
+    assert [t.single_touch_id for t in touches] == [5, 6]
+    first = touches[0]
+    assert (first.gesture, first.contact_size, first.speed_cm_s, first.force,
+            first.trial_id) == ("tap", "whole hand", 9.0, "strong", 7)
+    assert len(first.anchor_rows) == 3
+    assert "touch 5" in first.label and "9 cm/s" in first.label and "strong" in first.label
+
+
+def test_touch_with_two_speed_values_raises():
+    from postprocessing.contact_interpolation.review_touches import touches_from_block
+
+    frame, rows = _labelled_block([(3.0, "tap", "whole hand", 9.0, "light", 1, 2)])
+    frame.loc[rows[1], "speed_metadata"] = 24.0
+    with pytest.raises(ValueError, match="'speed_metadata' takes 2 values"):
+        touches_from_block(frame, rows, session="S", block="block-order-01")
+
+
+def test_touch_with_missing_label_raises():
+    from postprocessing.contact_interpolation.review_touches import touches_from_block
+
+    frame, rows = _labelled_block([(3.0, "tap", "whole hand", 9.0, "light", 1, 2)])
+    frame.loc[rows[0], "force_metadata"] = np.nan
+    with pytest.raises(ValueError, match="have no 'force_metadata'"):
+        touches_from_block(frame, rows, session="S", block="block-order-01")
+
+
+def test_block_id_from_filename():
+    from postprocessing.contact_interpolation.review_touches import block_id_from_filename
+
+    assert block_id_from_filename(
+        "2022-06-14_ST13-01_semicontrolled_block-order-04_merged_data_pca-xyz.csv"
+    ) == "block-order-04"
+    with pytest.raises(ValueError, match="block-order-NN"):
+        block_id_from_filename("2022-06-14_ST13-01_semicontrolled_block-order04_kinect.mp4")
+
+
+def test_anchor_labels_mark_the_rows_between_touches():
+    from postprocessing.contact_interpolation.review_touches import anchor_labels
+
+    specs = [(0.0, "tap", "one finger tip", 9.0, "light", 0, 2),
+             (4.0, "tap", "one finger tip", 9.0, "light", 1, 2),
+             (0.0, "tap", "one finger tip", 9.0, "light", 0, 1)]
+    _, rows = _labelled_block(specs)
+    labels = anchor_labels(rows, _touches(specs), "no touch")
+    assert labels[0] == labels[1] == labels[4] == "no touch"
+    assert labels[2] == labels[3] and "touch 4" in labels[2]
+
+
+def test_format_video_time():
+    from postprocessing.contact_interpolation.review_touches import format_video_time
+
+    assert format_video_time(0) == "00:00.0"
+    assert format_video_time(83.46) == "01:23.5"
+    assert format_video_time(3725.0) == "62:05.0"
+    with pytest.raises(ValueError):
+        format_video_time(-1)
+
+
+def test_chapters_table_places_each_touch_in_the_video():
+    from postprocessing.contact_interpolation.review_touches import (
+        chapters_table, touches_from_block,
+    )
+    from postprocessing.contact_interpolation.review_video import aligned_sample_rows
+
+    specs = [(0.0, "tap", "whole hand", 9.0, "light", 0, 2),
+             (7.0, "tap", "whole hand", 24.0, "strong", 3, 3),
+             (0.0, "tap", "whole hand", 9.0, "light", 0, 1)]
+    frame, rows = _labelled_block(specs, n_rows_per_anchor=30)
+    sampled = aligned_sample_rows(rows, 3)  # 10 frames per 30-row interval
+    touches = touches_from_block(frame, rows, session="S", block="block-order-01")
+    table = chapters_table(touches, sampled, fps=10.0)
+    assert table.to_dict("records") == [{
+        "single_touch_id": 7, "trial": 3, "gesture": "tap", "contact_size": "whole hand",
+        "speed_cm_s": 24.0, "force": "strong",
+        "video_start": "00:02.0",  # anchor 2 = video frame 20 at 10 fps
+        "video_end": "00:04.1",    # anchor 4 = video frame 40, shown until 4.1 s
+        "n_anchors": 3,
+    }]
+
+
+# ------------------------------------------------------------ review index
+
+def test_review_index_columns_and_reviewer_protection(tmp_path):
+    from postprocessing.contact_interpolation.review_touches import (
+        REVIEW_INDEX_COLUMNS, require_no_review_entries, review_index_row, write_review_index,
+    )
+
+    touches = _touches([(4.0, "tap", "whole hand", 9.0, "moderate", 2, 2),
+                        (5.0, "tap", "whole hand", 24.0, "light", 3, 2)])
+    path = write_review_index(
+        [review_index_row("S", "block-order-01", touches, tmp_path / "v.mp4", 1234.56)],
+        tmp_path / "review_index.csv")
+    table = pd.read_csv(path, keep_default_na=False)
+    assert tuple(table.columns) == REVIEW_INDEX_COLUMNS
+    row = table.iloc[0]
+    assert (row["session"], row["block"], row["gesture"], row["contact_size"],
+            row["video_duration"], row["verdict"], row["notes"]) == (
+        "S", "block-order-01", "tap", "whole hand", "20:34.6", "", "")
+
+    require_no_review_entries(path)  # empty verdicts: may be overwritten
+    table.loc[0, "verdict"] = "ok"
+    table.to_csv(path, index=False)
+    with pytest.raises(RuntimeError, match="Refusing to overwrite"):
+        require_no_review_entries(path)
+
+
+def test_patch_colours_follow_a_moving_patch():
+    from postprocessing.contact_interpolation.review_video import PatchColours
+
+    colours = PatchColours(eps=4.0, min_size=3)
+
+    def finger(x):
+        return np.array([[x, 0.0, 0.0], [x + 1, 0.0, 0.0], [x + 2, 0.0, 0.0]])
+
+    first = colours(np.vstack([finger(0.0), finger(30.0)]))
+    # Next frame: both fingers moved 3 mm, listed in the other order. Each
+    # keeps its colour, whatever label the clustering gives it.
+    second = colours(np.vstack([finger(33.0), finger(3.0)]))
+    assert first[0] != first[3]
+    assert second[0] == first[3] and second[3] == first[0]
+    colours.reset()
+    assert colours(finger(100.0))[0] == first[0]  # after a reset: lowest colour again
+
+
+# ------------------------------------------------------ review rendering
+
+def test_aligned_sample_rows_puts_every_anchor_on_a_frame():
+    from postprocessing.contact_interpolation.review_video import aligned_sample_rows
+
+    anchors = np.array([10, 44, 78, 146])
+    rows = aligned_sample_rows(anchors, 3)
+    assert set(anchors.tolist()) <= set(rows.tolist())
+    assert (np.diff(rows) > 0).all() and rows[0] == 10 and rows[-1] == 146
+    assert len(rows) == 11 + 11 + 23 + 1
+    with pytest.raises(ValueError, match=">= 2 anchor rows"):
+        aligned_sample_rows(np.array([5]), 3)
+
+
+def test_review_tasks_end_to_end_on_a_synthetic_session(tmp_path):
+    """interpolate_block_contacts -> CSV + JSON; render_block_video -> mp4 + chapters."""
+    cv2 = pytest.importorskip("cv2")
+    plyfile = pytest.importorskip("plyfile")
+    import json
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from postprocessing.contact_interpolation.review_tasks import (
+        InterpolationParams, interpolate_block_contacts, read_review_columns,
+        render_block_video,
+    )
+    from postprocessing.contact_interpolation.review_touches import touches_from_block
+    from postprocessing.contact_interpolation.review_video import RenderParams
+
+    vertices = _strip()
+    ply = tmp_path / "forearm_rf_centered" / "S_forearm.ply"
+    ply.parent.mkdir()
+    data = np.array([tuple(v) for v in vertices], dtype=[("x", "f8"), ("y", "f8"), ("z", "f8")])
+    plyfile.PlyData([plyfile.PlyElement.describe(data, "vertex")]).write(str(ply))
+
+    blocks = tmp_path / "blocks_rf_centered"
+    blocks.mkdir()
+    stem = "S_semicontrolled_block-order-01_merged_data_pca-xyz"
+    parquet = blocks / "S_semicontrolled_block-order-01_contact_depth_field_pca-xyz.parquet"
+    table = pa.table({"frame_index": pa.array([0], pa.int64())})
+    pq.write_table(
+        table.replace_schema_metadata({"reference_ply_vertex_count": str(len(vertices))}), parquet)
+
+    # Anchors: no touch, touch 3 (three frames), no touch.
+    cells = ["[]", _cell((2.0, 2.0, 0.0)), _cell((6.0, 2.0, 0.0)),
+             _cell((10.0, 2.0, 0.0), (11.0, 2.0, 0.0)), "[]"]
+    frame = _block(cells, [6, 7, 8, 9, 10], lead=2, tail=2)
+    frame["time_nerve"] = np.arange(len(frame)) / 1000.0
+    is_anchor = frame["frame_index"].notna().to_numpy()
+    in_touch = np.isin(frame["frame_index"].to_numpy(), [7, 8, 9])
+    frame["single_touch_id"] = np.where(in_touch, 3.0, np.where(is_anchor, 0.0, np.nan))
+    for column, value in (("type_metadata", "stroke"), ("contact_area_metadata", "one finger tip"),
+                          ("speed_metadata", 9.0), ("force_metadata", "light"),
+                          ("trial_id", 1.0)):
+        frame[column] = np.where(in_touch, value, None)
+    csv = blocks / f"{stem}.csv"
+    frame.to_csv(csv, index=False)
+
+    out_dir = tmp_path / "contact_interpolation_review"
+    params = InterpolationParams(k_neighbours=8, cluster_eps_mm=4.0, min_cluster_size=3,
+                                 contact_mode="auto", precision_decimals=1,
+                                 max_surface_distance_mm=15.0, geodesic_cache_sources=50)
+    out_csv, out_json = out_dir / f"{stem}_contact-interpolated.csv", out_dir / "report.json"
+    counts = interpolate_block_contacts(csv, parquet, ply, _model(vertices), params, out_csv,
+                                        out_json, session="S", block="block-order-01")
+    assert (counts.interpolated, counts.onset, counts.offset) == (2, 1, 1)
+    report = json.loads(out_json.read_text())
+    assert report["gap_counts"]["empty_share_single_vertex"] == 0
+    assert report["source_commit"] == "e4c2649" and report["params"]["k_neighbours"] == 8
+    written = pd.read_csv(out_csv)
+    original = pd.read_csv(csv)
+    anchor_mask = original["frame_index"].notna()
+    assert (written.loc[anchor_mask, "contact_points_interpolated"]
+            == original.loc[anchor_mask, "contact_points"]).all()  # byte for byte
+
+    columns = read_review_columns(csv, out_csv)
+    touches = touches_from_block(original, np.flatnonzero(anchor_mask.to_numpy()),
+                                 session="S", block="block-order-01")
+    render = RenderParams(sample_every_n_rows=3, playback_fps=30, view_elev_deg=22.0,
+                          view_azim_deg=-58.0, cluster_eps=4.0, min_cluster_size=3)
+    requested = []
+
+    def rgb(frame_index):
+        requested.append(frame_index)
+        return np.full((108, 192, 3), 40 * frame_index % 255, np.uint8)
+
+    video_path = out_dir / "videos" / "block-order-01_review.mp4"
+    chapters_path = out_dir / "videos" / "block-order-01_chapters.csv"
+    video = render_block_video("S", "block-order-01", columns, touches, vertices, render,
+                               video_path, chapters_path, rgb)
+
+    assert video.n_frames == 4 * 11 + 1  # first to last anchor: the whole block
+    assert requested == sorted(requested) and set(requested) == {6, 7, 8, 9, 10}
+    capture = cv2.VideoCapture(str(video_path))
+    try:
+        assert int(capture.get(cv2.CAP_PROP_FRAME_COUNT)) == video.n_frames
+        ok, image = capture.read()
+        assert ok and image.shape[1] > 2 * 480  # three panels side by side
+    finally:
+        capture.release()
+    chapters = pd.read_csv(chapters_path)
+    assert chapters["single_touch_id"].tolist() == [3]
+    assert chapters.loc[0, "n_anchors"] == 3
+    assert chapters.loc[0, "video_start"] == "00:00.4"  # video frame 11 at 30 fps

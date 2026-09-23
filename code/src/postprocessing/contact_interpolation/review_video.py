@@ -1,101 +1,97 @@
 #!/usr/bin/env python
-"""Frame-by-frame 3D videos of the contact point cloud, original vs interpolated.
+"""Side-by-side review video of one whole block: held original | interpolated | RGB.
 
-For each block, randomly picks 5 single touches (``single_touch_id``) and writes
-the same touch on two different timelines, one per sub-folder:
+Each video frame shows one sampled row of the block, three panels wide:
 
-    <video-dir>/unaligned/<block>_touch<id>_1_original.mp4
-    <video-dir>/unaligned/<block>_touch<id>_2_interpolated.mp4
-    <video-dir>/aligned/  <block>_touch<id>_1_original.mp4
-    <video-dir>/aligned/  <block>_touch<id>_2_interpolated.mp4
+* **held original** - the contacts of the last Kinect frame at or before the
+  row, held until the next one: what the data looks like without interpolation
+  (a staircase);
+* **interpolated** - the ``contact_points_interpolated`` cell of the row: the
+  anchor cell itself on an anchor row, the morphed contacts inside an
+  interpolated gap, nothing inside a gap left unfilled;
+* **Kinect RGB** (optional) - the colour frame of that same Kinect frame.
 
-The file names are identical in both folders, so the same touch on the two
-timelines is easy to line up. ``_1_original`` is the uninterpolated data at
-kinect rate, held between samples so it plays on the dense timeline;
-``_2_interpolated`` is every row. Each video shows the contact patch evolving
-inside a fixed 3D grid box, with a faint accumulating trail so the swept path
-builds up — the original stair-steps between the few kinect frames, the
-interpolated glides continuously.
+A header strip carries the caller's block line, the label of the current touch
+(or "no touch" between touches), the row's time, the Kinect frame index, a
+MEASURED / INTERPOLATED / NOT FILLED badge and the slow-motion factor actually
+achieved.
 
-Timelines
----------
-``unaligned`` samples rows evenly across the touch. Kinect anchors are 33-34
-rows apart and the sampling step rarely divides that, so the held original steps
-at uneven frame counts (e.g. 10, 11, 10, 11 ...) and anchors mostly fall between
-frames. ``aligned`` instead samples a fixed number of frames inside each anchor
-interval, so every anchor lands exactly on a frame and the original steps at a
-perfectly regular cadence. It spans anchors[0]..anchors[-1] rather than the full
-touch, since outside that range there is nothing measured to show. Both share
-one view and one patch-colour axis, so all four videos are comparable.
+Both point panels share one view of the whole forearm, drawn as a light cloud
+under the contacts. A faint trail of the contacts already shown builds up
+within a touch and is cleared when the touch changes. Points are coloured by
+contact patch (same clustering as the morph); a patch keeps its colour from
+frame to frame by matching patch centroids to the previous frame's (Hungarian
+on Euclidean distance, at most :data:`TRACK_MAX_JUMP_MM`), so a finger keeps
+its colour while it moves.
 
-Points are coloured by contact patch (finger), using the same clustering the
-interpolation itself uses. On a whole-hand block that makes the fix checkable by
-eye: each finger keeps its own colour and the gaps between them stay open,
-instead of one colour bleeding across a gap into the next finger.
-``--no-cluster-colors`` renders everything in one colour instead.
+Row sampling ("aligned", from Haonan's renderer): every anchor interval gets
+``round(interval / sample_every_n_rows)`` (at least 1) evenly spaced frames, so
+every anchor lands exactly on a frame. Played at ``playback_fps``, the video
+runs ``playback_fps x sample_every_n_rows / rows_per_second`` times real time.
 
-Rendered by hand-rolled 3D projection + OpenCV drawing/encoding (mp4v). No
-matplotlib (its rasteriser segfaults in this conda env) and no OpenGL.
+Rendered by hand-rolled 3D projection + OpenCV drawing/encoding (mp4v), from
+Haonan's ``interpolate_video.py``. No matplotlib (its rasteriser segfaults in
+this conda env), no OpenGL, and no ``@``/``dot`` (the env's BLAS matmul
+crashes).
 
-Status (Basil, 2026-09-23): renamed from ``interpolate_video.py``; not yet
-hardened. Its own lenient ``parse_contact_points`` (non-strings and malformed
-triplets become ``[]``), the skip of blocks without an interpolated CSV and the
-ST13-01 block-name prefix in ``main()`` are replaced by the side-by-side review
-renderer in Phase 3 of ``docs/development/plans/active/contact-interpolation-import.md``.
+It knows nothing about sessions, file layout, the DAG or the interpolation
+algorithm: the caller passes cells, flags, times, header text and an RGB frame
+source. Haonan's standalone CLI (lenient parser, silent skips, ST13-01 block
+prefix) was removed in Phase 3 of
+``docs/development/plans/active/contact-interpolation-import.md``; the review
+workflow ``code/scripts/contact_interpolation_review.py`` replaces it.
 """
 from __future__ import annotations
 
-import argparse
 import logging
-import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
-import pandas as pd
+from scipy.optimize import linear_sum_assignment
 
-# Same clustering as the tool, so the colours show what the morph actually saw.
-from .surface_morph import (
-    DEFAULT_CLUSTER_EPS, DEFAULT_MIN_CLUSTER, cluster_points,
-)
+# Same clustering as the morph, so the colours show what the morph actually saw.
+from .surface_morph import cluster_points, parse_contact_point_cells
 
 logger = logging.getLogger(__name__)
 
-ORIG_COL = "contact_points"
-INTERP_COL = "contact_points_interpolated"
-TOUCH_COL = "single_touch_id"
+PANEL = 480  # point panel W = H (px)
+MARGIN = 24
+HEADER_H = 96
+TITLE_H = 24
+FONT = cv2.FONT_HERSHEY_SIMPLEX
+TEXT_COLOR = (30, 30, 30)
+TRAIL_COLOR = (185, 185, 185)    # BGR - accumulated trail within a touch
+FOREARM_COLOR = (215, 200, 185)  # BGR - forearm cloud
+PATCH_COLORS = [(0, 90, 230), (200, 60, 0), (40, 160, 40), (170, 0, 160),
+                (20, 190, 210), (130, 120, 0), (60, 60, 140)]  # BGR
+BADGES = {  # label -> BGR background
+    "MEASURED": (60, 150, 40),
+    "INTERPOLATED": (0, 130, 240),
+    "NOT FILLED": (130, 130, 130),
+}
+BBOX_PAD_FRACTION = 0.05
+TRACK_MAX_JUMP_MM = 20.0  # a patch centroid moving further than this gets a new colour
 
-SIZE = 400          # canvas W = H (px) — small on purpose
-MARGIN = 46
-FPS = 20
-MAX_FRAMES = 120    # cap per video (subsample longer touches) -> <= 6 s, small files
-ELEV, AZIM = 22.0, -58.0
-CUR_COLOR = (0, 90, 230)      # BGR — current patch (orange-red)
-TRAIL_COLOR = (205, 205, 205) # BGR — accumulated trail
-BOX_COLOR = (150, 150, 150)
-FLOOR_COLOR = (218, 218, 218)
-# Per-patch colours (BGR). Index 0 is CUR_COLOR, so a single-finger block looks
-# exactly as it did before clustering was introduced.
-PATCH_COLORS = [CUR_COLOR, (200, 60, 0), (40, 160, 40), (170, 0, 160),
-                (20, 190, 210), (130, 120, 0), (60, 60, 140)]
 
+@dataclass(frozen=True)
+class RenderParams:
+    """Rendering options; all come from the review DAG YAML."""
 
-def parse_contact_points(cell) -> List[Tuple[float, float, float]]:
-    if not isinstance(cell, str):
-        return []
-    s = cell.strip()
-    if not s or s == "[]":
-        return []
-    out = []
-    for m in re.findall(r"\[([^\]]+)\]", s):
-        parts = m.strip().lstrip("[").replace(",", " ").split()
-        if len(parts) == 3:
-            try:
-                out.append((float(parts[0]), float(parts[1]), float(parts[2])))
-            except ValueError:
-                continue
-    return out
+    sample_every_n_rows: int
+    playback_fps: float
+    view_elev_deg: float
+    view_azim_deg: float
+    cluster_eps: float
+    min_cluster_size: int
+
+    def __post_init__(self):
+        if int(self.sample_every_n_rows) < 1:
+            raise ValueError(f"sample_every_n_rows must be >= 1, got {self.sample_every_n_rows!r}")
+        if not float(self.playback_fps) > 0:
+            raise ValueError(f"playback_fps must be > 0, got {self.playback_fps!r}")
 
 
 # --------------------------------------------------------------- 3D projection
@@ -122,15 +118,17 @@ def _rotate(d: np.ndarray, R: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.nd
     return u, v, depth
 
 
-def _make_view(bbox) -> dict:
-    xmin, xmax, ymin, ymax, zmin, zmax = bbox
-    center = np.array([(xmin + xmax) / 2, (ymin + ymax) / 2, (zmin + zmax) / 2])
-    R = _rot(ELEV, AZIM)
-    corners = np.array([[x, y, z] for x in (xmin, xmax) for y in (ymin, ymax) for z in (zmin, zmax)])
-    u, v, _ = _rotate(corners - center, R)
-    scale = min((SIZE - 2 * MARGIN) / (u.max() - u.min() + 1e-9),
-                (SIZE - 2 * MARGIN) / (v.max() - v.min() + 1e-9))
-    return dict(R=R, center=center, scale=scale, umin=u.min(), vmin=v.min())
+def _make_view(points: np.ndarray, elev: float, azim: float) -> dict:
+    """A view that fits ``points`` (the whole forearm) into the panel."""
+    lo, hi = points.min(0), points.max(0)
+    center = (lo + hi) / 2
+    R = _rot(elev, azim)
+    u, v, _ = _rotate(points - center, R)
+    pad_u = (u.max() - u.min()) * BBOX_PAD_FRACTION
+    pad_v = (v.max() - v.min()) * BBOX_PAD_FRACTION
+    scale = min((PANEL - 2 * MARGIN) / (u.max() - u.min() + 2 * pad_u + 1e-9),
+                (PANEL - 2 * MARGIN - TITLE_H) / (v.max() - v.min() + 2 * pad_v + 1e-9))
+    return dict(R=R, center=center, scale=scale, umin=u.min() - pad_u, vmin=v.min() - pad_v)
 
 
 def _project(pts: np.ndarray, view: dict) -> Tuple[np.ndarray, np.ndarray]:
@@ -139,38 +137,8 @@ def _project(pts: np.ndarray, view: dict) -> Tuple[np.ndarray, np.ndarray]:
         p = p[None, :]
     u, v, depth = _rotate(p - view["center"], view["R"])
     x = MARGIN + (u - view["umin"]) * view["scale"]
-    y = SIZE - (MARGIN + (v - view["vmin"]) * view["scale"])
+    y = PANEL - (MARGIN + (v - view["vmin"]) * view["scale"])
     return np.column_stack([x, y]), depth
-
-
-def _line3d(canvas, a, b, view, color, thick=1):
-    seg, _ = _project([a, b], view)
-    p0, p1 = seg[0], seg[1]
-    cv2.line(canvas, (int(p0[0]), int(p0[1])), (int(p1[0]), int(p1[1])), color, thick, cv2.LINE_AA)
-
-
-def _draw_grid(canvas, bbox, view):
-    xmin, xmax, ymin, ymax, zmin, zmax = bbox
-    # floor grid on z = zmin
-    for xi in np.linspace(xmin, xmax, 5):
-        _line3d(canvas, [xi, ymin, zmin], [xi, ymax, zmin], view, FLOOR_COLOR)
-    for yi in np.linspace(ymin, ymax, 5):
-        _line3d(canvas, [xmin, yi, zmin], [xmax, yi, zmin], view, FLOOR_COLOR)
-    # box edges
-    corners = {(i, j, k): [x, y, z]
-               for i, x in enumerate((xmin, xmax))
-               for j, y in enumerate((ymin, ymax))
-               for k, z in enumerate((zmin, zmax))}
-    for (i, j, k), a in corners.items():
-        for di, dj, dk in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
-            n = (i + di, j + dj, k + dk)
-            if n in corners:
-                _line3d(canvas, a, corners[n], view, BOX_COLOR)
-    # axis hints from the min corner
-    for lab, pt in (("x", [xmax, ymin, zmin]), ("y", [xmin, ymax, zmin]), ("z", [xmin, ymin, zmax])):
-        p = _project(pt, view)[0][0]
-        cv2.putText(canvas, lab, (int(p[0]) + 3, int(p[1])), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45, (120, 120, 120), 1, cv2.LINE_AA)
 
 
 def _draw_points(canvas, pts, view, color, radius):
@@ -181,202 +149,253 @@ def _draw_points(canvas, pts, view, color, radius):
     per_point = not isinstance(color, tuple)
     for i in np.argsort(-depth):  # painter's order: far first
         x, y = px[i]
-        if 0 <= x < SIZE and 0 <= y < SIZE:
+        if 0 <= x < PANEL and 0 <= y < PANEL:
             cv2.circle(canvas, (int(x), int(y)), radius,
                        color[i] if per_point else color, -1, cv2.LINE_AA)
 
 
 # ------------------------------------------------------------ patch colouring
-def _patch_axis(frames_pts: Sequence[Sequence[Tuple[float, float, float]]]) -> int:
-    """World axis along which the patches of this touch are spread out.
+class PatchColours:
+    """Colours contact patches so a patch keeps its colour from frame to frame.
 
-    Patch labels come out in arbitrary order per frame, so colours would flicker.
-    Ranking patches along one fixed axis pins each finger to its own colour for
-    the whole video.
+    Patches are matched to the previous frame's by centroid (Hungarian on
+    Euclidean distance). A matched patch within :data:`TRACK_MAX_JUMP_MM`
+    inherits the colour; any other patch takes the lowest colour not in use.
+    ``reset()`` forgets the previous frame (new touch, or a frame with no
+    contact).
     """
-    spread = np.zeros(3)
-    for pts in frames_pts:
-        if len(pts) < 2:
-            continue
-        arr = np.asarray(pts, dtype=float)
-        labels = cluster_points(pts, DEFAULT_CLUSTER_EPS, DEFAULT_MIN_CLUSTER)
-        if labels.max() < 1:
-            continue
-        centers = np.stack([arr[labels == g].mean(axis=0) for g in range(labels.max() + 1)])
-        spread += centers.max(axis=0) - centers.min(axis=0)
-    return int(np.argmax(spread))
+
+    def __init__(self, eps: float, min_size: int):
+        self._eps, self._min_size = eps, min_size
+        self._previous: List[Tuple[np.ndarray, int]] = []
+
+    def reset(self) -> None:
+        self._previous = []
+
+    def __call__(self, pts: np.ndarray):
+        if len(pts) == 0:
+            self.reset()
+            return PATCH_COLORS[0]
+        labels = cluster_points(pts, self._eps, self._min_size)
+        n_patches = int(labels.max()) + 1
+        centroids = np.stack([pts[labels == g].mean(axis=0) for g in range(n_patches)])
+        colour_of = [-1] * n_patches
+        if self._previous:
+            previous = np.stack([c for c, _ in self._previous])
+            distance = np.sqrt(((centroids[:, None, :] - previous[None, :, :]) ** 2).sum(axis=2))
+            for i, j in zip(*linear_sum_assignment(distance)):
+                if distance[i, j] <= TRACK_MAX_JUMP_MM:
+                    colour_of[i] = self._previous[j][1]
+        for i in range(n_patches):
+            if colour_of[i] < 0:
+                used = set(colour_of)
+                colour_of[i] = next(c for c in range(len(PATCH_COLORS) + n_patches)
+                                    if c not in used)
+        self._previous = [(centroids[i], colour_of[i]) for i in range(n_patches)]
+        return [PATCH_COLORS[colour_of[g] % len(PATCH_COLORS)] for g in labels]
 
 
-def _patch_colors(pts, axis: Optional[int]):
-    """One BGR colour per point — by contact patch, ranked along ``axis``."""
-    if axis is None or not pts:
-        return CUR_COLOR
-    arr = np.asarray(pts, dtype=float)
-    labels = cluster_points(pts, DEFAULT_CLUSTER_EPS, DEFAULT_MIN_CLUSTER)
-    n_patches = int(labels.max()) + 1
-    means = [arr[labels == g][:, axis].mean() for g in range(n_patches)]
-    rank = np.empty(n_patches, dtype=int)
-    rank[np.argsort(means)] = np.arange(n_patches)
-    return [PATCH_COLORS[r % len(PATCH_COLORS)] for r in rank[labels]]
+# ------------------------------------------------------------------- sampling
+def aligned_sample_rows(anchor_rows: np.ndarray, sample_every_n_rows: int) -> np.ndarray:
+    """Rows from the first to the last anchor, every anchor on a frame.
 
-
-# ------------------------------------------------------------------ per touch
-def _bbox(all_pts: List[Tuple[float, float, float]]):
-    a = np.asarray(all_pts, dtype=float)
-    lo, hi = a.min(0), a.max(0)
-    pad = np.maximum((hi - lo) * 0.10, 1.0)
-    lo, hi = lo - pad, hi + pad
-    return (lo[0], hi[0], lo[1], hi[1], lo[2], hi[2])
-
-
-def _write_video(path: Path, frame_rows, points_of_row, view, bbox, block, tid, label, fps,
-                 axis: Optional[int] = None):
-    grid = np.full((SIZE, SIZE, 3), 255, np.uint8)
-    _draw_grid(grid, bbox, view)
-    trail = grid.copy()
-    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (SIZE, SIZE))
-    n = len(frame_rows)
-    for k, row in enumerate(frame_rows):
-        pts = points_of_row(row)
-        frame = trail.copy()
-        _draw_points(frame, pts, view, _patch_colors(pts, axis), 3)
-        cv2.putText(frame, f"{block}  touch {tid}", (8, 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (40, 40, 40), 1, cv2.LINE_AA)
-        cv2.putText(frame, f"{label}   {k + 1}/{n}", (8, 38),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (40, 40, 40), 1, cv2.LINE_AA)
-        vw.write(frame)
-        _draw_points(trail, pts, view, TRAIL_COLOR, 1)  # accumulate
-    vw.release()
-
-
-def _aligned_rows(anchors: np.ndarray, max_frames: int = MAX_FRAMES) -> Optional[np.ndarray]:
-    """Rows sampled so every anchor lands exactly on a frame.
-
-    A fixed number of frames per anchor interval, so the held original steps at
-    a regular cadence instead of alternating 10/11 frames. ``per`` is capped at
-    the shortest interval's length to keep the step at >= 1 row (no duplicate
-    frames). Returns None when there are too few anchors to align to.
+    Each anchor interval ``[a, b)`` gets ``max(1, round((b - a) / n))`` evenly
+    spaced rows starting at ``a``; the last anchor closes the sequence.
     """
+    anchors = np.asarray(anchor_rows, dtype=np.int64)
     if len(anchors) < 2:
-        return None
-    gaps = np.diff(anchors)
-    per = max(1, min(max_frames // len(gaps), int(gaps.min())))
+        raise ValueError(f"a review video needs >= 2 anchor rows, got {len(anchors)}")
+    if (np.diff(anchors) <= 0).any():
+        raise ValueError("anchor rows must be strictly increasing")
     rows: List[int] = []
-    for a, b in zip(anchors[:-1], anchors[1:]):
-        rows.extend(np.linspace(a, b, per, endpoint=False).round().astype(int).tolist())
+    for a, b in zip(anchors[:-1].tolist(), anchors[1:].tolist()):
+        per = max(1, int(round((b - a) / sample_every_n_rows)))
+        rows.extend(np.unique(np.linspace(a, b, per, endpoint=False).round().astype(int)).tolist())
     rows.append(int(anchors[-1]))
-    return np.unique(rows)
+    return np.asarray(rows, dtype=np.int64)
 
 
-def videos_for_touch(df_orig, interp_cells, touch, tid, out_dir, block, fps,
-                     cluster_colors: bool = True, aligned: bool = True):
-    rows = np.where(touch == tid)[0]
-    r0, r1 = int(rows.min()), int(rows.max())
-    span = np.arange(r0, r1 + 1)
-    frame_rows = (np.unique(np.linspace(r0, r1, MAX_FRAMES).round().astype(int))
-                  if len(span) > MAX_FRAMES else span)
-
-    # original anchors (kinect rows carrying a measurement) within the touch
-    anchor_rows = [int(r) for r in span if parse_contact_points(df_orig[r])]
-    anchor_pts = {r: parse_contact_points(df_orig[r]) for r in anchor_rows}
-    anchor_arr = np.asarray(anchor_rows)
-
-    def held_original(row):
-        if len(anchor_arr) == 0:
-            return []
-        idx = int(np.searchsorted(anchor_arr, row, side="right")) - 1
-        return anchor_pts[int(anchor_arr[idx])] if idx >= 0 else []
-
-    def interp_at(row):
-        return parse_contact_points(interp_cells[row])
-
-    aligned_rows = _aligned_rows(anchor_arr) if aligned else None
-
-    all_pts = [p for r in anchor_rows for p in anchor_pts[r]]
-    for rows_ in (frame_rows, aligned_rows):
-        if rows_ is not None:
-            for r in rows_:
-                all_pts += interp_at(int(r))
-    if not all_pts:
-        logger.warning("touch %s: no points, skipping", tid)
-        return
-    # One view and one colour axis for every video of this touch, so all of them
-    # are directly comparable.
-    bbox = _bbox(all_pts)
-    view = _make_view(bbox)
-    axis = _patch_axis([anchor_pts[r] for r in anchor_rows]) if cluster_colors else None
-
-    plain_dir = out_dir / "unaligned"
-    plain_dir.mkdir(parents=True, exist_ok=True)
-    _write_video(plain_dir / f"{block}_touch{tid}_1_original.mp4",
-                 frame_rows, held_original, view, bbox, block, tid, "ORIGINAL (uninterp)", fps,
-                 axis=axis)
-    _write_video(plain_dir / f"{block}_touch{tid}_2_interpolated.mp4",
-                 frame_rows, interp_at, view, bbox, block, tid, "INTERPOLATED", fps,
-                 axis=axis)
-    if aligned_rows is None:
-        if aligned:
-            logger.info("touch %s: %d anchor(s), too few to align — unaligned only",
-                        tid, len(anchor_rows))
-        return
-
-    # Same file names as above, one folder over — easy to compare the two timelines.
-    aligned_dir = out_dir / "aligned"
-    aligned_dir.mkdir(parents=True, exist_ok=True)
-    _write_video(aligned_dir / f"{block}_touch{tid}_1_original.mp4",
-                 aligned_rows, held_original, view, bbox, block, tid,
-                 "ORIGINAL (aligned)", fps, axis=axis)
-    _write_video(aligned_dir / f"{block}_touch{tid}_2_interpolated.mp4",
-                 aligned_rows, interp_at, view, bbox, block, tid,
-                 "INTERPOLATED (aligned)", fps, axis=axis)
+# ------------------------------------------------------------------ layout
+def _title(canvas, text: str):
+    cv2.putText(canvas, text, (8, 18), FONT, 0.55, TEXT_COLOR, 1, cv2.LINE_AA)
 
 
-def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data-dir", required=True, type=Path,
-                    help="Folder of the block CSVs (*_merged_data*.csv)")
-    ap.add_argument("--interp-dir", required=True, type=Path,
-                    help="Folder of the matching *_contact-interpolated.csv")
-    ap.add_argument("--video-dir", required=True, type=Path, help="Output folder for the videos")
-    ap.add_argument("--n-touches", type=int, default=5)
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--fps", type=int, default=FPS)
-    ap.add_argument("--no-cluster-colors", action="store_true",
-                    help="Draw every point in one colour instead of one per contact patch")
-    ap.add_argument("--no-aligned", action="store_true",
-                    help="Skip the aligned/ folder; write only the unaligned/ videos")
-    args = ap.parse_args(argv)
-
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
-    args.video_dir.mkdir(parents=True, exist_ok=True)
-    rng = np.random.default_rng(args.seed)
-
-    # "*_merged_data*.csv" so both the original blocks/ naming and the newer
-    # blocks_rf_centered/ "..._merged_data_pca-xyz.csv" are picked up.
-    inputs = sorted(args.data_dir.glob("*_merged_data*.csv"))
-    for input_csv in inputs:
-        interp_csv = args.interp_dir / f"{input_csv.stem}_contact-interpolated.csv"
-        if not interp_csv.exists():
-            logger.warning("Missing interpolated CSV, skipping: %s", interp_csv.name)
-            continue
-        block = input_csv.stem.replace("_merged_data", "").replace("2022-06-14_ST13-01_semicontrolled_", "")
-        df = pd.read_csv(input_csv, usecols=[TOUCH_COL, ORIG_COL], low_memory=False)
-        interp = pd.read_csv(interp_csv, usecols=[INTERP_COL], low_memory=False)
-        touch = df[TOUCH_COL].to_numpy()
-        orig_cells = df[ORIG_COL].to_numpy()
-        interp_cells = interp[INTERP_COL].to_numpy()
-
-        valid = np.unique(touch[~np.isnan(touch)])
-        valid = valid[valid > 0]
-        picked = sorted(rng.choice(valid, size=min(args.n_touches, len(valid)), replace=False))
-        logger.info("%s: touches %s", block, [int(t) for t in picked])
-        for tid in picked:
-            videos_for_touch(orig_cells, interp_cells, touch, int(tid), args.video_dir, block,
-                             args.fps, cluster_colors=not args.no_cluster_colors,
-                             aligned=not args.no_aligned)
-    logger.info("Done. Videos in %s", args.video_dir)
-    return 0
+def _rgb_panel(rgb: np.ndarray, frame_index: int) -> np.ndarray:
+    """An RGB frame scaled to the panel height, as BGR for OpenCV."""
+    if rgb.ndim != 3 or rgb.shape[2] != 3:
+        raise ValueError(f"RGB frame {frame_index} has shape {rgb.shape}, expected (H, W, 3)")
+    height, width = rgb.shape[:2]
+    out_w = int(round(width * PANEL / height))
+    out_w += out_w % 2  # even width keeps the encoder happy
+    panel = cv2.resize(cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2BGR), (out_w, PANEL),
+                       interpolation=cv2.INTER_AREA)
+    cv2.rectangle(panel, (0, 0), (out_w, TITLE_H + 4), (255, 255, 255), -1)
+    _title(panel, f"KINECT RGB  (frame {frame_index})")
+    return panel
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+def _header(width: int, lines: Sequence[str], badge: str) -> np.ndarray:
+    strip = np.full((HEADER_H, width, 3), 245, np.uint8)
+    y = 24
+    for line in list(lines)[:3]:
+        cv2.putText(strip, line, (10, y), FONT, 0.6, TEXT_COLOR, 1, cv2.LINE_AA)
+        y += 26
+    (tw, th), _ = cv2.getTextSize(badge, FONT, 0.9, 2)
+    x0 = width - tw - 30
+    cv2.rectangle(strip, (x0 - 12, 14), (x0 + tw + 12, 14 + th + 20), BADGES[badge], -1)
+    cv2.putText(strip, badge, (x0, 14 + th + 10), FONT, 0.9, (255, 255, 255), 2, cv2.LINE_AA)
+    return strip
+
+
+# --------------------------------------------------------------------- video
+@dataclass(frozen=True)
+class RenderedVideo:
+    path: Path
+    sampled_rows: np.ndarray  # block row shown by each video frame
+    n_frames: int
+    duration_s: float
+    slowmo_factor: float  # video plays at this fraction of real time
+
+
+def render_block_review(
+    out_path: Path,
+    *,
+    original_cells: Sequence,
+    interpolated_cells: Sequence,
+    is_interpolated: Sequence[bool],
+    time_s: Sequence[float],
+    anchor_rows: np.ndarray,
+    anchor_frames: np.ndarray,
+    anchor_labels: Sequence[str],
+    forearm_vertices: np.ndarray,
+    block_line: str,
+    params: RenderParams,
+    rgb_frame: Optional[Callable[[int], np.ndarray]],
+) -> RenderedVideo:
+    """Write the side-by-side review video of one block, first to last anchor.
+
+    Args:
+        out_path: The ``.mp4`` to write (its folder must exist).
+        original_cells: The block's measured ``contact_points`` column, indexed
+            by positional row (only the anchor rows are read).
+        interpolated_cells: The block's ``contact_points_interpolated`` column.
+        is_interpolated: The block's ``contact_points_is_interpolated`` column.
+        time_s: The block's time column (s), for the header and the
+            slow-motion factor.
+        anchor_rows: The block's anchor rows (positional, increasing, >= 2).
+        anchor_frames: The Kinect frame index of each of ``anchor_rows``.
+        anchor_labels: Header text of each anchor's touch ("no touch" between
+            touches); the trail is cleared when it changes.
+        forearm_vertices: (N, 3) forearm cloud, same space as the contacts.
+        block_line: First header line (session, block, ...).
+        params: Sampling, playback and view options.
+        rgb_frame: Kinect frame index -> RGB image, called with non-decreasing
+            indices, for the third panel; ``None`` for two panels.
+
+    Raises:
+        ValueError: on malformed cells, too few anchors, mismatched lengths, an
+            interpolated cell on a row not flagged as interpolated (or the
+            reverse).
+        RuntimeError: if the video cannot be opened for writing.
+    """
+    anchor_rows = np.asarray(anchor_rows, dtype=np.int64)
+    anchor_frames = np.asarray(anchor_frames, dtype=np.int64)
+    if not len(anchor_rows) == len(anchor_frames) == len(anchor_labels):
+        raise ValueError(f"{len(anchor_rows)} anchor rows, {len(anchor_frames)} frame indices "
+                         f"and {len(anchor_labels)} labels")
+    rows = aligned_sample_rows(anchor_rows, params.sample_every_n_rows)
+    flags = np.asarray(is_interpolated, dtype=bool)
+    times = np.asarray(time_s, dtype=np.float64)
+
+    # Held original: parsed once per anchor.
+    labels = [f"row {r}" for r in anchor_rows.tolist()]
+    coords, offsets = parse_contact_point_cells([original_cells[r] for r in anchor_rows], labels)
+    held = [coords[offsets[k]:offsets[k + 1]] for k in range(len(anchor_rows))]
+
+    # Interpolated panel: anchor cell, filled cell or nothing.
+    anchor_set = set(anchor_rows.tolist())
+    status_of: List[str] = []
+    shown_cells: List[str] = []
+    for r in rows.tolist():
+        cell = interpolated_cells[r]
+        if r in anchor_set:
+            if flags[r]:
+                raise ValueError(f"row {r} is an anchor but flagged as interpolated")
+            status_of.append("MEASURED")
+            shown_cells.append(cell)
+        elif flags[r]:
+            status_of.append("INTERPOLATED")
+            shown_cells.append(cell)
+        else:
+            if isinstance(cell, str):
+                raise ValueError(f"row {r} carries {cell!r} but is not flagged as interpolated")
+            status_of.append("NOT FILLED")
+            shown_cells.append("[]")
+    shown_coords, shown_offsets = parse_contact_point_cells(shown_cells, [f"row {r}" for r in rows])
+
+    forearm = np.asarray(forearm_vertices, dtype=np.float64)
+    view = _make_view(forearm, params.view_elev_deg, params.view_azim_deg)
+    base = np.full((PANEL, PANEL, 3), 255, np.uint8)
+    _draw_points(base, forearm, view, FOREARM_COLOR, 2)
+    trail_left, trail_right = base.copy(), base.copy()
+    colours_left = PatchColours(params.cluster_eps, params.min_cluster_size)
+    colours_right = PatchColours(params.cluster_eps, params.min_cluster_size)
+
+    n_frames = len(rows)
+    real_s = float(times[rows[-1]] - times[rows[0]])
+    duration_s = n_frames / float(params.playback_fps)
+    if not np.isfinite(real_s) or real_s <= 0:
+        raise ValueError(f"time does not increase over the block ({real_s} s)")
+    factor = real_s / duration_s
+    slowmo = f"playback x{factor:.3f} of real time ({1 / factor:.1f}x slower)"
+
+    rgb_panel: Tuple[int, Optional[np.ndarray]] = (-1, None)
+    current_label = None
+    writer: Optional[cv2.VideoWriter] = None
+    try:
+        for k, r in enumerate(rows.tolist()):
+            held_k = int(np.searchsorted(anchor_rows, r, side="right")) - 1
+            frame_index = int(anchor_frames[held_k])
+            if anchor_labels[held_k] != current_label:  # new touch: clear trails
+                current_label = anchor_labels[held_k]
+                trail_left, trail_right = base.copy(), base.copy()
+                colours_left.reset()
+                colours_right.reset()
+
+            left = trail_left.copy()
+            pts = held[held_k]
+            _draw_points(left, pts, view, colours_left(pts), 3)
+            _title(left, "HELD ORIGINAL (last Kinect frame)")
+            _draw_points(trail_left, pts, view, TRAIL_COLOR, 1)
+
+            right = trail_right.copy()
+            pts = shown_coords[shown_offsets[k]:shown_offsets[k + 1]]
+            _draw_points(right, pts, view, colours_right(pts), 3)
+            _title(right, f"INTERPOLATED ({status_of[k].lower()})")
+            _draw_points(trail_right, pts, view, TRAIL_COLOR, 1)
+
+            separator = np.full((PANEL, 4, 3), 90, np.uint8)
+            panels = [left, separator, right]
+            if rgb_frame is not None:
+                if rgb_panel[0] != frame_index:
+                    rgb_panel = (frame_index, _rgb_panel(rgb_frame(frame_index), frame_index))
+                panels += [separator, rgb_panel[1]]
+            body = np.hstack(panels)
+            status = (f"t = {times[r]:.3f} s   Kinect frame {frame_index}   row {r}   "
+                      f"video {k / params.playback_fps:.1f} s ({k + 1}/{n_frames})   {slowmo}")
+            header = _header(body.shape[1], [block_line, current_label, status], status_of[k])
+            image = np.vstack([header, body])
+
+            if writer is None:
+                writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"),
+                                         float(params.playback_fps),
+                                         (image.shape[1], image.shape[0]))
+                if not writer.isOpened():
+                    raise RuntimeError(f"cannot open {out_path} for writing (mp4v)")
+            writer.write(image)
+    finally:
+        if writer is not None:
+            writer.release()
+    logger.info("Wrote %s (%d frames, %.0f s of video, %s)", out_path.name, n_frames,
+                duration_s, slowmo)
+    return RenderedVideo(out_path, rows, n_frames, duration_s, factor)
