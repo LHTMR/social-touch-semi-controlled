@@ -1,0 +1,399 @@
+# Plan: Contact-Point Interpolation Import (Haonan) + Side-by-Side Review Harness
+
+**Date:** 2026-09-23
+**Author:** Basil Duvernoy (algorithm by Haonan, `qsm9za@virginia.edu`)
+**Status:** In Progress
+**Base Branch:** `dev`
+**Branch:** `feature/contact-interpolation`
+
+---
+
+## Overview
+
+Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` (15 commits, tip `e4c2649`). This plan brings his geodesic contact-point interpolation into `code/src/postprocessing/contact_interpolation/`. His commits are imported as his own, so `git blame` and `git log` still credit him. The data files and the AI co-author trailers are removed, and his branch on origin is left untouched. After the import, Basil's own commits:
+- adapt the module to the fail-fast rules,
+- add a multi-session DAG workflow that renders slow-motion **side-by-side review videos** for Basil to judge by eye. The left panel holds the contacts at the last Kinect frame; the right panel shows the interpolated contacts.
+
+## Problem Statement
+
+- **The gaps.** Kinect runs at 30 Hz and the merged CSVs run at the 1 kHz neural rate. So about 33 rows follow each Kinect anchor, and those rows have no contact data. Analysis currently forward-fills them, which turns every touch into a staircase of steps.
+- **Haonan's fix.** He fills each gap with positions that move along the forearm surface, on geodesic paths. His code does not fit this repository as it stands:
+  - It is an orphan branch with no shared history.
+  - The branch commits about 55 MB of data.
+  - The commits carry `Co-Authored-By: Claude` trailers.
+  - The code has about 15 silent fallbacks.
+  - It is not wired into the DAG.
+  - Its example pairs raw-space CSVs with a registered-space PLY. Those are different coordinate spaces, so the pairing is inconsistent.
+- **Why it has to be reviewed first.** Nobody has checked the interpolation across several sessions. Basil needs to see it before deciding whether it belongs in the canonical pipeline.
+
+## Goals
+
+### In Scope
+1. **History import.**
+   - Import Haonan's algorithm commits with his authorship and original author dates kept.
+   - Keep only the algorithm files and his README, moved under `code/src/postprocessing/contact_interpolation/`.
+   - Strip every `Co-Authored-By:` trailer and all data files.
+   - Merge with `--no-ff --allow-unrelated-histories`.
+2. **Haonan's branch stays intact.** `origin/dev-haonan-interpolate-contact-point` is never rewritten, force-pushed or deleted, and neither is any other `origin/dev-haonan-*` ref.
+3. **Written authorship exception.** Record in `CLAUDE.md` an exception to the sole-authorship rule that covers exactly the imported commits.
+4. **Fail-fast adaptation** of `surface_morph.py` and `interpolate_contact_points.py`:
+   - package imports,
+   - silent fallbacks replaced by raises,
+   - anchor rule based on the Kinect frame index,
+   - an explicit `is_interpolated` flag,
+   - no extrapolation past an anchor.
+5. **Review workflow.**
+   - `code/scripts/contact_interpolation_review.py` together with `configs/contact_interpolation_review_dag.yaml`.
+   - It runs over the review sessions **2022-06-14_ST13-01** and **2022-06-17_ST16-05**, listed via `kinect_configs`.
+   - It writes an interpolated CSV for each block.
+   - For each session, it writes side-by-side review mp4s stratified over the **2 × 2 × 2 review cells**: gesture {tap, stroke} × contact size {one finger tip, whole hand} × speed {average, max}.
+   - It writes one review index per session, where Basil records his verdicts.
+6. **Launcher.** Register the workflow in `configs/launcher.yaml` under Postprocess.
+
+### Out of Scope
+- Wiring interpolation into the canonical postprocessing chain (`blocks_*` stage folders), or changing any existing stage output. That decision follows Basil's visual review and gets its own plan.
+- Hardening `interpolate_depth_field.py`. It is imported for history only and nothing calls it. Its known defects are listed in its module docstring and in a follow-up idea note:
+  - the order-dependent `--aggregate mean`,
+  - the `units` default,
+  - the vertex-count check being optional.
+- Comparing against, or replacing, the analysis repository's cubic `limit_area='inside'` 1 kHz interpolation (separate repository).
+- A shaded-mesh PyVista renderer. Haonan's OpenCV projection renderer is extended instead (see Alternatives).
+- Haonan's other scripts. `interpolate_test.py`, `inspect_rf_centered.py` and `plot_contact_depth_field.py` are not imported; the last one was "as received" from a third party and is not his work.
+
+## Success Criteria
+
+- [ ] `git rev-parse origin/dev-haonan-interpolate-contact-point` equals `e4c264950630c0d1b6fff56516273f839bc90b5e` both before and after the work, and `git ls-remote origin 'dev-haonan-*'` gives the same output before and after.
+- [ ] On `feature/contact-interpolation`, `git log --format='%an <%ae>' -- code/src/postprocessing/contact_interpolation/` lists Haonan for the imported commits. `git blame surface_morph.py` credits him for the lines he wrote that were not changed later.
+- [ ] `git log dev..feature/contact-interpolation --format=%B | grep -ci "co-authored-by"` returns `0`.
+- [ ] No file larger than 1 MB, and no `.csv`/`.ply`/`.obj`/`.png`/`.parquet`, is reachable from `feature/contact-interpolation` that was not already reachable from `dev`. Check: `git rev-list --objects dev..feature/contact-interpolation` combined with `git cat-file --batch-check`.
+- [ ] The workflow runs to completion on ST13-01 and ST16-05. For every review cell it writes `n_touches_per_cell` review videos. The exceptions are cells listed in `expected_missing_cells`: those write none and are logged as missing. At present that is only ST13-01 × stroke × whole hand × 24 cm/s, because the recording was cut short.
+- [ ] Any review cell that has zero touches and is **not** listed in `expected_missing_cells` makes the run raise.
+- [ ] `review_index.csv` has one row per video, with the columns session, block, `single_touch_id`, trial, gesture, contact size, speed (cm/s), force, video path, and the empty columns `verdict` and `notes`.
+- [ ] Every review video shows, on each frame, the time, the Kinect frame index, and a MEASURED/INTERPOLATED label. It plays at a slow-motion factor set in the YAML.
+- [ ] Anchor rows in the interpolated CSV match the input `contact_points` byte for byte.
+- [ ] Every interpolated point is ≤ 15 mm from the nearest forearm vertex. This is asserted in code, and the run fails if any point is further away.
+- [ ] `pytest` passes, including the new tests in `code/tests/test_contact_interpolation.py`.
+- [ ] `grep -rn "from analysis\|import analysis" code/` returns zero hits.
+
+## Definitions
+
+- **Haonan's branch intact:** the ref `refs/heads/dev-haonan-interpolate-contact-point` on `origin` still points at `e4c2649…`. No push of any kind is made to any `dev-haonan-*` ref. All rewriting happens in a throwaway clone under the scratchpad directory, never in the working repository.
+- **Imported commit:** a commit produced by `git filter-repo` from Haonan's branch. Its author name, email and author date are unchanged. Its tree holds only the kept paths. Its message is unchanged except that `Co-Authored-By:` lines are removed. Commits left empty by the filtering are pruned, so the imported count may be below 15; the merge commit message records the actual count.
+- **Anchor row:** a row of the review-stage CSV where `frame_index` is not null. These are the Kinect-frame rows, about 3% of rows. The 1 kHz neural rows between them have `frame_index`, `trial_id` and `*_metadata` set to NaN. This matches what `kinect_anchor_rows()` uses in `postprocessing/gui/stage_depth_field.py:752`.
+- **Touch:** the anchor rows of one block that share the same `single_touch_id`, where `single_touch_id` is not NaN and not 0. There is no block-id column in the per-block CSVs, so the block id is parsed from the filename with `block-order-(\d+)`, and the script raises if the filename doesn't match. Each touch carries exactly one value for each of `type_metadata`, `contact_area_metadata`, `speed_metadata` and `trial_id`; a touch with more than one value for any of these raises. This was checked on both sessions: 0 violations.
+- **Review cell:** one combination of gesture × contact size × speed:
+  - gesture: `type_metadata` ∈ {`tap`, `stroke`}
+  - contact size: `contact_area_metadata` ∈ {`one finger tip`, `whole hand`}. This is the label column, **not** the measured `contact_area`.
+  - speed: `speed_metadata` equal to one of the levels in the YAML map `speed_levels_cm_s`
+  - Force (`light`, `moderate`, `strong`) is not a stratum. It is shown in the video header and recorded in the review index.
+- **Average speed / max speed:** set explicitly in the YAML as `speed_levels_cm_s: {average: 9.0, max: 24.0}`; the code does not compute them.
+  - *Average* is the median of the full 5-level protocol {1, 3, 9, 18, 24} cm/s. That gives the same level in both sessions, and it does not depend on which levels survived merging.
+  - A mean-based definition was rejected. For ST13-01 the merged levels {3, 9, 18, 24} have mean 13.5, which is exactly between 9 and 18.
+  - *Max* is the highest protocol level.
+- **Expected missing cell:** a (session, gesture, contact size, speed) combination that has no touches in the data for a known reason. Each one is declared in the YAML, with that reason as a comment. The only one at present is `2022-06-14_ST13-01 / stroke / whole hand / 24.0`: block 04 was cut short after 6 trials.
+- **Interpolable gap:** the rows strictly between two anchor rows whose Kinect frame indices differ by exactly 1 **and** that both have at least one contact point. Every other gap is left empty, with `is_interpolated = False`, and counted in the log by reason: `onset`, `offset`, `frame_skip` or `no_contact`.
+- **Review stage (source space):** the three matched artefacts of the same postprocessing stage:
+  - `3_merged/<session>/blocks_rf_centered/*_merged_data_pca-xyz.csv`
+  - `3_merged/<session>/forearm_rf_centered/<session>_forearm.ply`
+  - the matching `_contact_depth_field_pca-xyz.parquet` (used only for its `reference_ply_vertex_count`)
+
+  The stage is set by the required option `source_stage: rf_centered | pca_calibrated`. There is no default.
+- **Slow-motion factor:** `playback_fps / (1000 × sample_every_n_rows)`. For example, 30 fps rendering every 3rd row gives 30 / 333 ≈ 0.09×, which is about 11× slower than real time.
+
+---
+
+## Technical Design
+
+### Approach
+
+**A. History import** (Phase 1). This is done only in a throwaway clone, and only after Basil approves each destructive step.
+
+```bash
+S=<scratchpad>/haonan-import
+git clone --no-local --single-branch --branch dev-haonan-interpolate-contact-point \
+    git@github.com:LHTMR/social-touch-semi-controlled.git "$S"
+cd "$S"
+git remote remove origin                       # the clone can never push back
+git filter-repo \
+  --path code/surface_morph.py --path code/interpolate_contact_points.py \
+  --path code/interpolate_depth_field.py --path code/interpolate_video.py \
+  --path README.md \
+  --path-rename code/:code/src/postprocessing/contact_interpolation/ \
+  --path-rename README.md:code/src/postprocessing/contact_interpolation/README.md \
+  --message-callback 'import re; return re.sub(rb"(?mi)^co-authored-by:.*\n?", b"", message).rstrip() + b"\n"'
+# back in the working repo:
+git fetch "$S" dev-haonan-interpolate-contact-point:import/haonan-contact-interpolation   # local-only ref
+git switch -c feature/contact-interpolation dev
+git merge --no-ff --allow-unrelated-histories import/haonan-contact-interpolation \
+  -m "merge(contact-interpolation): import Haonan's geodesic contact interpolation"
+git branch -D import/haonan-contact-interpolation   # local temp ref only
+```
+
+- **Rename order.** `--path` filters on the original paths, and the renames are applied after it. Phase 1 checks the exact rename behaviour with `--dry-run` before running for real.
+- **Other files' history.** Any history those files had under other names is followed only if it was under the kept paths. The report lists which of the 15 commits survived.
+- **The merge commit and the pre-commit hooks.** The merge commit is Basil's. The hooks block commits to `main`/`dev` only, and this merge is on a feature branch.
+
+**B. Adaptation** (Phase 2, Basil's commits, one concern per commit).
+- **Package imports.** `from surface_morph import …` becomes `from .surface_morph import …`. `__init__.py` exports the public API.
+- **Split pure logic from CLI/I/O.** The morph functions take arrays and anchor indices and return arrays plus flags. Haonan's `main()` CLIs are kept as thin wrappers, so his standalone use still works.
+- **Anchor rule.** The row-count gap rule (`--max-gap 33`) is replaced by the frame-index rule in *Definitions*. This removes the 33-vs-34-row defect.
+- **Anchor rows.** Anchor rows are copied through verbatim. A new column `contact_points_is_interpolated` (bool) marks the filled rows, which makes the measured-vs-interpolated difference explicit rather than hidden.
+- **Fallbacks become raises** (line numbers are Haonan's tip):
+  - `surface_morph.py:82-83` (a cell that isn't a string becomes `[]`)
+  - `:92-96` (malformed triplets skipped)
+  - `:254-255` (an empty block becomes `single`)
+  - `:284-288` + `:448` (an unreachable geodesic leaves the point at its source)
+  - `:334-335` (an infinite cost replaced by 10× the largest finite cost)
+  - `:365-366` (an empty share forced to one vertex)
+  - `interpolate_contact_points.py:165-169` (missing time column)
+- **Degenerate-case fallbacks that stay.** `:205-206` (all clusters too small means one group) remains, because it is a legitimate definition of a patch rather than a fallback. It gets a documenting comment at the call-site, as `CLAUDE.md` requires for explicitly requested exceptions.
+- **On-surface check.** A post-condition asserts that every emitted point is ≤ 15 mm from a PLY vertex (the knowledge-base precedent `bug-rf-explorer-nearest-vertex-distance.md`).
+- **Parsing.** Haonan's parser is kept, because importing `preprocessing.forearm_extraction` would pull in open3d/GL. It is hardened to raise, and a test asserts that it gives the same result as `csv_spatial_transformer.parse_contact_points` on shared fixtures. Bulk parsing uses the flat-list → single `reshape(-1, 3)` pattern (`bug-rf-explorer-contact-parsing-scale.md`).
+- **Consistency check on inputs.** The PLY vertex count must equal the parquet's `reference_ply_vertex_count`, and a mismatch raises. This check applies to both allowed source stages.
+
+**C. Review harness** (Phase 3).
+- **`review_video.py`** extends Haonan's `interpolate_video.py` renderer (OpenCV projection, no OpenGL, colours by patch):
+  - The same touch is rendered twice at each sampled row: *held original* | *interpolated*. The two canvases share one view and bounding box.
+  - The two canvases are joined with `np.hstack` into one mp4.
+  - Optional third panel: the Kinect RGB frame, read with `VideoMP4Manager(..., ColorFormat.RGB)`. This is a read-only MP4 colour read, so it does not bypass the single-path rule for depth.
+  - Forearm vertices are drawn as a faint background cloud, so the contacts have context on the arm.
+  - Each frame carries a header strip with the session, block, touch id, `time_nerve`, Kinect frame index and a MEASURED/INTERPOLATED badge.
+- **Workflow script.** `contact_interpolation_review.py` follows the `postprocess_workflow_kinect_auto.py` pattern:
+  - `DagConfigHandler` → `resolve_session_configs` → group by `session_id` → a `TaskExecutor` per stage.
+  - Two tasks: `interpolate_contacts` → `render_review_videos`. Both are guarded by `should_process_task(input_paths, output_paths)`.
+- **Outputs** go to a new folder, so no canonical stage folder is touched: `3_merged/<session>/contact_interpolation_review/`, containing
+  - `<block>_contact-interpolated.csv`
+  - `<block>_interpolation_report.json` (counts per gap reason, run parameters, source commit `e4c2649`)
+  - `videos/<gesture>_<size>_<speed>cms/<block>_touch<id>_review.mp4`, for example `videos/stroke_whole-hand_24cms/...`
+  - `review_index.csv` (see Success Criteria), for Basil to fill in `verdict` and `notes`
+- **Touch selection (stratified).**
+  - For each session, the script collects the touches of all blocks and groups them into the review cells.
+  - In each cell it picks `n_touches_per_cell` touches with a seeded RNG (`seed`), without replacement.
+  - The candidate pool is limited to touches with at least 2 anchor rows that have contact points, so that something can be interpolated.
+  - If a cell has fewer candidates than `n_touches_per_cell`, the script takes all of them and logs the shortfall.
+  - If a cell has zero candidates and is not listed in `expected_missing_cells`, the script raises.
+  - The cell counts measured for the rf_centered data are below (total touches, before the ≥ 2-anchor filter). ST13-01 stroke/hand/24 = 0 is the only empty cell.
+
+    | Session | tap/finger 9·24 | tap/hand 9·24 | stroke/finger 9·24 | stroke/hand 9·24 |
+    |---|---|---|---|---|
+    | ST13-01 | 27 · 58 | 26 · 67 | 48 · 82 | 33 · **0** |
+    | ST16-05 | 54 · 150 | 53 · 73 | 123 · 266 | 123 · 250 |
+- Every option is required in the YAML, so there are no defaults in code.
+
+### Alternatives Considered
+
+| Approach | Pros | Cons | Decision |
+|----------|------|------|----------|
+| filter-repo + unrelated-histories merge (Option A) | Haonan keeps his authorship and blame; the data and trailers are removed; the origin branch is untouched | Imported commits get new IDs; needs a documented exception to the authorship rule | **Chosen** (Basil's decision) |
+| Copy as one Basil commit, with credit in docstrings | No history rewriting; keeps the authorship rule as it is | Blame shows Basil; the 15 commits of provenance are lost | Rejected |
+| `git subtree add` without filtering | One command | Brings in the 55 MB of data and the trailers; paths not moved, so `blame --follow` is weak | Rejected |
+| Review in raw space (`blocks_filtered` + `_unified_registered.ply`), as in Haonan's README | Earliest data | The spaces don't match (raw CSV vs registered PLY); his own vertex-count check rejects it | Rejected |
+| Review in the `rf_centered` stage (value set in the shipped YAML; the code has no default) | The CSV, PLY and parquet are one consistent space; contacts are already snapped to vertices; it is the final pipeline output | Downstream of ICP, projection and PCA, so upstream errors are mixed in | **Chosen**; `pca_calibrated` stays selectable |
+| Extend Haonan's OpenCV renderer for side-by-side | Code exists and is his; no OpenGL (Open3D offscreen is unsupported on Windows here, see `issue-open3d-filament-opengl-crash.md`); cluster colours already show patch integrity | Points only, no shaded surface | **Chosen** |
+| New PyVista `Plotter(shape=(1,2), off_screen=True)` renderer | Shaded mesh; the repo has a precedent (`scene_viewer_video_maker.py`) | New code; VTK offscreen quirks; leaves Haonan's renderer as dead code | Deferred; revisit if the review video is hard to read |
+
+### Architecture & Module Contracts
+
+| Module / layer | Responsibility | Inputs → Outputs | Must NOT know about |
+|----------------|----------------|------------------|---------------------|
+| `contact_interpolation/surface_morph.py` | Surface graph, geodesics, patch clustering, matching, path walking | vertices (N×3 mm), point sets, t → vertex ids / points | CSV columns, file paths, sessions, DAG, pipeline stages |
+| `contact_interpolation/interpolate_contact_points.py` | Fill interpolable gaps in a contact-points column | `DataFrame`, anchor row indices + frame indices, surface model, params → `DataFrame` (+`contact_points_is_interpolated`) + gap-reason counts | file paths, session layout, rendering, DAG |
+| `contact_interpolation/review_video.py` (from Haonan's `interpolate_video.py`) | Draw side-by-side frames and encode mp4 | original + interpolated `DataFrame`, forearm vertices, optional RGB frame source, render params → mp4 path | interpolation algorithm, session layout, DAG |
+| `contact_interpolation/interpolate_depth_field.py` | Imported as-is (history only) | — | — (nothing calls it; documented as not hardened) |
+| `code/scripts/contact_interpolation_review.py` | Orchestration: resolve sessions and stage paths, run the two tasks, idempotency | DAG YAML → files under `contact_interpolation_review/` | algorithm internals |
+| `configs/contact_interpolation_review_dag.yaml` | Declare sessions, `source_stage`, render and interpolation options | — | — |
+
+```
+code/src/postprocessing/contact_interpolation/
+├── __init__.py                     # Basil: public API exports
+├── README.md                       # Haonan (imported), + Basil note on in-repo usage
+├── surface_morph.py                # Haonan → hardened
+├── interpolate_contact_points.py   # Haonan → hardened, frame-index anchor rule
+├── interpolate_depth_field.py      # Haonan, imported unchanged (not wired)
+└── review_video.py                 # Haonan's interpolate_video.py, renamed + side-by-side
+code/scripts/contact_interpolation_review.py
+configs/contact_interpolation_review_dag.yaml
+code/tests/test_contact_interpolation.py
+```
+
+**Dependencies:**
+- `interpolate_contact_points.py` and `surface_morph.py` use only numpy, pandas, scipy and open3d. open3d is used only to read PLY files; `plyfile`-style reading via pandas/numpy is preferred if that drops open3d from the leaf module, and Phase 2 decides.
+- `review_video.py` uses cv2 and numpy.
+- None of the dependencies are new: open3d, scipy and opencv are already in `requirements.txt`.
+
+---
+
+## Implementation Plan
+
+### Phase 1: History import (Haonan-authored commits + merge)
+**Started:** 2026-09-23
+**Completed:** 2026-09-23
+**Goal:** Haonan's algorithm code is on `feature/contact-interpolation`, credited to him, with no data and no trailers. His branch on origin is unchanged.
+
+- [x] 1.1 Record the baseline: `git rev-parse origin/dev-haonan-interpolate-contact-point` and `git ls-remote origin 'dev-haonan-*'`, saved to the scratchpad.
+- [x] 1.2 Make the throwaway clone in the scratchpad (`--single-branch`) and remove its `origin` remote.
+- [x] 1.3 Run `git filter-repo --dry-run` with the path, rename and message options. Check the kept paths and the stripped trailers. **Ask Basil to approve the real run.**
+- [x] 1.4 Run filter-repo. List the surviving commits (author, date, subject).
+- [x] 1.5 In the working repo: `git status` must be clean apart from the known untracked `docs/for-collaborators/`. Fetch into the local ref `import/haonan-contact-interpolation`, then create `feature/contact-interpolation` from `dev`.
+- [x] 1.6 `git merge --no-ff --allow-unrelated-histories`. The merge message lists the source tip `e4c2649`, the number of imported commits, the removed paths and the reason for the exception.
+- [x] 1.7 Delete the local temp ref and the scratch clone. Re-run the checks from 1.1 and compare with the baseline.
+- [x] 1.8 Add the authorship exception to `CLAUDE.md` ("Authorship" section), naming the merge commit.
+
+**Files Modified:** the 5 imported files (Haonan-authored); `CLAUDE.md`.
+
+**Dependencies:** None.
+
+### Phase 2: Fail-fast adaptation (Basil commits)
+**Goal:** The module imports as a package, raises on invalid input, marks the interpolated rows and never extrapolates.
+
+- [ ] 2.1 Add `__init__.py`, switch to package-relative imports, and rename `interpolate_video.py` → `review_video.py` with `git mv`, so the history follows the file.
+- [ ] 2.2 Split the pure functions from the CLI/I/O. Haonan's CLIs are kept as thin wrappers with no default data paths (paths are required arguments).
+- [ ] 2.3 Replace the silent fallbacks listed in Approach B with `ValueError` or `RuntimeError`, with context (block, row, frame). Document the one fallback that is deliberately kept at its call-site.
+- [ ] 2.4 Implement the frame-index anchor rule and the gap-reason counts. Confirm the name of the Kinect frame-index column against `kinect_anchor_rows()`.
+- [ ] 2.5 Pass anchor rows through verbatim and add the `contact_points_is_interpolated` column.
+- [ ] 2.6 Add a ≤ 15 mm on-surface post-condition, and check the PLY against the parquet vertex count.
+- [ ] 2.7 Mark `interpolate_depth_field.py` as not hardened in its docstring. Write the idea note `docs/development/plans/ideas/harden-depth-field-interpolation.md`.
+
+**Files Modified:** `code/src/postprocessing/contact_interpolation/*`; `docs/development/plans/ideas/harden-depth-field-interpolation.md`.
+
+**Dependencies:** Phase 1.
+
+### Phase 3: Review harness
+**Goal:** One command renders side-by-side review videos for every block of every listed session.
+
+- [ ] 3.1 `review_video.py`:
+  - side-by-side composition of held-original | interpolated
+  - header strip and MEASURED/INTERPOLATED badge
+  - faint forearm background
+  - optional RGB panel (`include_rgb: bool`)
+  - Row sampling and fps give the slow-motion factor, which is written into the video header.
+- [ ] 3.2 `code/scripts/contact_interpolation_review.py`:
+  - DAG orchestration, the two tasks, `should_process_task` / `clean_task_outputs`
+  - `logging.basicConfig`
+  - raises if any stage file (CSV, PLY or parquet) is missing for a listed session
+- [ ] 3.3 `configs/contact_interpolation_review_dag.yaml`. Every option is required:
+  - sessions: `kinect_configs: [valid_configs_ST13-01, <ST16-05 config folder>]`; Phase 3 confirms the ST16-05 folder name under `configs/kinect_configs/`.
+  - source and selection: `source_stage: rf_centered`, `speed_levels_cm_s: {average: 9.0, max: 24.0}`, `expected_missing_cells`, `n_touches_per_cell`, `seed`
+  - rendering: `sample_every_n_rows`, `playback_fps`, `include_rgb`
+  - interpolation: `cluster_eps_mm`, `min_cluster_size`, `k_neighbours`, `contact_mode`
+  - `force_processing`
+- [ ] 3.4 Register the workflow in `configs/launcher.yaml` under Postprocess.
+- [ ] 3.5 Stratified selection, `review_index.csv` writer, and cell-coverage checks (raise on an unexpected empty cell).
+- [ ] 3.6 Run on ST13-01 (blocks 01–04) and ST16-05 (blocks 01–16). Hand Basil the `review_index.csv` paths for visual review.
+
+**Files Modified:** `code/src/postprocessing/contact_interpolation/review_video.py`, `code/scripts/contact_interpolation_review.py`, `configs/contact_interpolation_review_dag.yaml`, `configs/launcher.yaml`.
+
+**Dependencies:** Phase 2.
+
+### Phase 4: Tests and docs
+- [ ] 4.1 `code/tests/test_contact_interpolation.py` (see Testing Plan).
+- [ ] 4.2 Documentation (see Documentation Plan).
+
+**Dependencies:** Phases 2–3. Tests for Phase 2 are written alongside it where practical.
+
+---
+
+## Testing Plan
+
+### Unit Tests (`code/tests/test_contact_interpolation.py`, synthetic fixtures, no real data)
+- [ ] **Flat strip:** a regular grid of vertices and a single contact moving from vertex A to vertex B across a 33-row gap. The interpolated points lie on the geodesic, move monotonically, and land exactly on A at t=0 and B at t=1.
+- [ ] **Anchor rows** equal the input strings exactly, and `contact_points_is_interpolated` is False on anchors and True only inside interpolable gaps.
+- [ ] **Stratified selection:**
+  - The selection is identical across runs with the same seed.
+  - A cell with fewer candidates than `n_touches_per_cell` returns all of them.
+  - An empty cell that is not declared raises. An empty cell that is declared is logged and skipped.
+  - A touch with two different `speed_metadata` values raises.
+  - A block filename without `block-order-NN` raises.
+- [ ] **Gap reasons:** onset (the previous anchor is empty), offset, frame skip (Δframe = 2) and no contact are each left unfilled and counted correctly.
+- [ ] **Fail-fast raises:**
+  - a malformed triplet raises `ValueError`
+  - a non-string cell raises
+  - disconnected graph components (unreachable geodesic) raise
+  - a PLY/parquet vertex-count mismatch raises
+  - a point further than 15 mm off the surface raises
+- [ ] **Parser parity:** Haonan's parser and `csv_spatial_transformer.parse_contact_points` agree on shared fixture strings. The test uses `importorskip` if the heavy import is stubbed.
+- [ ] **Patch split:** two contact patches merging into one keep separate matching, so no point jumps across the gap between the patches.
+
+### Integration Tests
+- [ ] A synthetic session folder under `tmp_path` in the `rf_centered` layout. The review script's task functions produce the CSV, the JSON report and one mp4. The mp4 frame count equals the expected number of sampled rows, checked with `cv2.VideoCapture`.
+
+### Manual Verification (Basil)
+- [ ] For each session, watch the videos of every review cell (tap and stroke × one finger tip and whole hand × 9 and 24 cm/s). Record `verdict` and `notes` in `review_index.csv`. What to judge:
+  - Tap cells: the onset and offset are not smeared. Gaps next to an empty frame must stay unfilled.
+  - Stroke cells: the contacts glide along the arm instead of stepping.
+  - Whole-hand cells: each finger patch keeps its own colour, and no points cross the skin between fingers.
+  - 24 cm/s cells: the largest jumps between frames, and therefore the hardest test of geodesic paths.
+- [ ] At every anchor, both panels show the same frame. This confirms the anchors are not modified.
+- [ ] With `include_rgb: true`, the RGB frame matches the touch being shown.
+
+### Edge Cases
+- [ ] Single-frame touches (one anchor) are left unfilled.
+- [ ] Whole-hand multi-patch blocks, where `contact_mode` is detected as `multi`.
+- [ ] A session with a single forearm, where ICP is skipped: the stage paths still resolve.
+
+---
+
+## Documentation Plan
+
+- [ ] `CLAUDE.md`: the authorship exception (Phase 1.8); `contact_interpolation` added to the `postprocessing/` description.
+- [ ] `code/src/postprocessing/contact_interpolation/README.md`: keep Haonan's text and append a section, *In-repo usage*, covering the review workflow, the source stages and the adapted rules.
+- [ ] `docs/changelogs/contact-interpolation-import.md`: what was imported, from which commit, what was removed and why, and how to check that Haonan's branch is intact.
+- [ ] A knowledge-base note, `note-importing-collaborator-history.md`: the filter-repo + unrelated-histories recipe and the authorship exception (reusable for the other `dev-haonan-*` branches).
+
+---
+
+## Rollback Plan
+
+1. **Before merging into `dev`:** delete `feature/contact-interpolation`. Nothing else in the repository has changed, and Haonan's branch was never touched.
+2. **After merging into `dev`:** `git revert -m 1 <merge-into-dev>`. The files are removed, and the history stays as an unreachable-looking side branch, which is harmless.
+3. **Data:** outputs sit only under `3_merged/<session>/contact_interpolation_review/`, and deleting that folder is the complete data rollback. No canonical stage folder is written.
+
+---
+
+## Risks and Mitigations
+
+| Risk | Likelihood | Impact | Mitigation |
+|------|-----------|--------|------------|
+| filter-repo accidentally run in the working repo | Low | High | Run only in a scratchpad clone with its `origin` removed; filter-repo refuses non-fresh clones without `--force`, and `--force` is never passed |
+| A push touches Haonan's branch | Low | High | Nothing is pushed in this plan; the ref check in 1.7 compares against the baseline |
+| All-pairs geodesic matrices (~165 MB at 3.7k vertices) are too large for denser PLYs | Med | Med | `rf_centered` PLYs are deduplicated (~1.8k vertices, ~26 MB); log N and raise above a YAML-set `max_vertices` rather than degrading |
+| A review cell is empty in a way the YAML did not predict (for example, after the data is re-merged) | Low | Med | Cell coverage check raises; `expected_missing_cells` declares each known gap explicitly |
+| The OpenCV point renderer is hard to read by eye | Med | Low | Deferred PyVista alternative; judged after the first 3-session run |
+| The interpolated CSVs are 33× denser than anchors only and slow to parse | Med | Low | Bulk-parse pattern from the knowledge base; the review parses only the sampled touches |
+| Imported commits break `dev` tests | Low | Med | The imported files have no side effects at import and no tests; run `pytest` after the merge commit |
+
+---
+
+## Resolved Inputs
+
+- **Sessions:** 2022-06-14_ST13-01 (4 merged blocks, 576 touches) and 2022-06-17_ST16-05 (16 merged blocks, 1983 touches). Both have complete `blocks_rf_centered/` (CSV + parquet per block) and `forearm_rf_centered/<session>_forearm.ply`.
+- **Data root:** `F:\OneDrive - Linköpings universitet\_Teams\Social touch Kinect MNG\02_data\semi-controlled`, resolved by `path_tools.get_project_data_root()`.
+- **Primary RGB MP4s** exist for every merged block: `1_primary/kinect/<s>/block-order-NN/<s>_semicontrolled_block-orderNN_kinect.mp4` (folder name has a hyphen, filename does not).
+
+## Decisions (Basil, 2026-09-23)
+
+- **RGB panel on:** `include_rgb: true` in the shipped review YAML. Each video has three panels: held original | interpolated | Kinect RGB frame. The RGB MP4 is read with `VideoMP4Manager`, and the script raises if the MP4 for a selected block is missing.
+- **One video per condition:** `n_touches_per_cell: 1`, meaning one video per condition. That gives 8 videos for ST16-05 and 7 for ST13-01 (the stroke / whole hand / 24 cm/s cell is expected to be missing), 15 in total.
+
+## Noted, out of scope
+
+- `find_single_touches.py:37-43` silently fills in `tap` / `normal` when metadata columns are missing, which breaks the fail-fast rule. It did not trigger for these two sessions. Recorded in an idea note, `docs/development/plans/ideas/fail-fast-single-touch-metadata.md`.
+
+---
+
+## Timeline
+
+| Phase | Estimated Effort | Dependencies |
+|-------|-----------------|--------------|
+| Phase 1 — history import | 0.5 day | None |
+| Phase 2 — fail-fast adaptation | 1–1.5 days | Phase 1 |
+| Phase 3 — review harness + run | 1–1.5 days | Phase 2 |
+| Phase 4 — tests & docs | 0.5–1 day | Phases 2–3 |
+
+---
+
+## References
+
+- Source branch: `origin/dev-haonan-interpolate-contact-point` @ `e4c264950630c0d1b6fff56516273f839bc90b5e` (author `qsm9za@virginia.edu`)
+- Knowledge base: `bug-rf-explorer-nearest-vertex-distance.md`, `note-spatial-alignment-pipeline.md`, `bug-rf-explorer-contact-parsing-scale.md`, `issue-open3d-filament-opengl-crash.md`, `note-artifact-serialization-formats.md`, `note-git-merge-autonomous-fast-forward.md`, `note-kinect-depth-access-single-path.md`
+- Pattern sources: `code/scripts/postprocess_workflow_kinect_auto.py`, `code/src/utils/pipeline/session_config_resolver.py:13`, `code/src/postprocessing/gui/stage_depth_field.py:752`, `code/src/preprocessing/common/data_access/video_mp4_manager.py:37`
