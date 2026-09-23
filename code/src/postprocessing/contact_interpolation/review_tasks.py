@@ -11,7 +11,9 @@ the workflow's job (``code/scripts/contact_interpolation_review.py``).
   chapters CSV (one row per touch).
 
 :func:`block_penetration_clim` reads the fixed per-block colour range of the
-depth colouring from the block's depth-field parquet.
+depth colouring from the block's depth-field parquet;
+:func:`read_contact_positions` reads a block's distinct contact positions, for
+the session camera (``review_camera``).
 """
 from __future__ import annotations
 
@@ -41,8 +43,9 @@ from .interpolation_rules import (
 from .review_touches import (
     Touch, anchor_labels, block_labels, chapters_table, clip_touches_to_anchor_rows,
 )
+from .review_camera import ReviewCamera
 from .review_video import RenderParams, RenderedVideo, render_block_review
-from .surface_morph import SurfaceModel
+from .surface_morph import SurfaceModel, parse_contact_point_cells
 
 logger = logging.getLogger(__name__)
 
@@ -200,6 +203,23 @@ def block_penetration_clim(depth_field_parquet: Path) -> tuple:
     return penetration_clim(measured.signed_depth_mm, depth_field_parquet.name)
 
 
+def read_contact_positions(block_csv: Path) -> np.ndarray:
+    """The distinct measured contact positions of one block, (M, 3).
+
+    Every non-empty ``contact_points`` cell is parsed (fail-fast parser) and the
+    positions are de-duplicated: contacts sit on forearm vertices, so the set
+    stays bounded by the vertex count however long the block is. Used for the
+    side rules of the session camera (``review_camera.auto_pca_camera``).
+    """
+    cells = pd.read_csv(block_csv, usecols=[CONTACT_COL], low_memory=False)[CONTACT_COL]
+    cells = cells[cells.notna()]
+    if not len(cells):
+        return np.empty((0, 3))
+    coords, _ = parse_contact_point_cells(cells.tolist(), [f"{block_csv.name} row {i}"
+                                                          for i in cells.index])
+    return np.unique(coords, axis=0) if len(coords) else np.empty((0, 3))
+
+
 NO_TOUCH_LABEL = "no touch"
 
 
@@ -210,6 +230,7 @@ def render_block_video(
     touches: Sequence[Touch],
     forearm_vertices: np.ndarray,
     forearm_colours_rgb: np.ndarray,
+    camera: ReviewCamera,
     penetration_clim_mm: tuple,
     params: RenderParams,
     out_video: Path,
@@ -220,7 +241,8 @@ def render_block_video(
 
     ``columns`` comes from :func:`read_review_columns`; ``touches`` from
     ``review_touches.touches_from_block`` on the same block;
-    ``penetration_clim_mm`` from :func:`block_penetration_clim`.
+    ``penetration_clim_mm`` from :func:`block_penetration_clim`; ``camera``
+    is the session's (``review_camera``).
 
     The video covers the nerve-recorded span only (Decision J): anchors
     without a nerve time are left out by the rule the interpolation uses
@@ -253,6 +275,7 @@ def render_block_video(
         anchor_labels=anchor_labels(anchor_rows, touches, NO_TOUCH_LABEL),
         forearm_vertices=forearm_vertices,
         forearm_colours_rgb=forearm_colours_rgb,
+        camera=camera,
         penetration_clim_mm=penetration_clim_mm,
         block_line=(f"{session}   {block}   {len(touches)} touches   "
                     f"{block_labels(touches, 'gesture')} / {block_labels(touches, 'contact_size')}"),

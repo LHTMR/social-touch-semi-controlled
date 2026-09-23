@@ -46,6 +46,13 @@ def _strip(length: int = 20, width: int = 4, spacing: float = 1.0, x0: float = 0
     return np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
 
 
+def _old_camera():
+    """The elevation/azimuth camera the review renderer used before Decision K."""
+    from postprocessing.contact_interpolation.review_camera import camera_from_elev_azim
+
+    return camera_from_elev_azim(22.0, -58.0)
+
+
 def _cell(*points) -> str:
     return "[" + " ".join(f"[{x} {y} {z}]" for x, y, z in points) + "]"
 
@@ -737,9 +744,8 @@ def test_review_tasks_end_to_end_on_a_synthetic_session(tmp_path):
     columns = read_review_columns(csv, out_csv)
     touches = touches_from_block(original, np.flatnonzero(anchor_mask.to_numpy()),
                                  session="S", block="block-order-01")
-    render = RenderParams(sample_every_n_rows=3, playback_fps=30, view_elev_deg=22.0,
-                          view_azim_deg=-58.0, cluster_eps=4.0, min_cluster_size=3,
-                          colour_by="depth")
+    render = RenderParams(sample_every_n_rows=3, playback_fps=30, cluster_eps=4.0,
+                          min_cluster_size=3, colour_by="depth")
     clim = block_penetration_clim(parquet)
     assert clim == (0.5, 3.25)  # (-max(signed), -min(signed)) over the block's parquet
     requested = []
@@ -757,8 +763,8 @@ def test_review_tasks_end_to_end_on_a_synthetic_session(tmp_path):
     video_path = out_dir / "videos" / review_video_name("block-order-01", label)
     chapters_path = out_dir / "videos" / chapters_name("block-order-01", label)
     colours = np.tile(np.array([[200, 170, 150]], np.uint8), (len(vertices), 1))
-    video = render_block_video("S", "block-order-01", columns, touches, vertices, colours, clim,
-                               render, video_path, chapters_path, rgb)
+    video = render_block_video("S", "block-order-01", columns, touches, vertices, colours,
+                               _old_camera(), clim, render, video_path, chapters_path, rgb)
     assert video.penetration_clim_mm == clim and video.colour_by == "depth"
 
     assert video.n_frames == 4 * 11 + 1  # first to last anchor: the whole block
@@ -1283,9 +1289,8 @@ def _render_one_touch(tmp_path, colour_by):
     frame = _block([_cell((2.0, 2.0, 0.0), (3.0, 2.0, 0.0)), _cell((6.0, 2.0, 0.0))], [0, 1])
     result, _ = _run(frame, vertices)
     rows = np.flatnonzero(frame["frame_index"].notna().to_numpy())
-    params = RenderParams(sample_every_n_rows=3, playback_fps=30, view_elev_deg=22.0,
-                          view_azim_deg=-58.0, cluster_eps=4.0, min_cluster_size=3,
-                          colour_by=colour_by)
+    params = RenderParams(sample_every_n_rows=3, playback_fps=30, cluster_eps=4.0,
+                          min_cluster_size=3, colour_by=colour_by)
     out = tmp_path / f"{colour_by}.mp4"
     video = render_block_review(
         out,
@@ -1298,7 +1303,8 @@ def _render_one_touch(tmp_path, colour_by):
         anchor_labels=["touch 1", "touch 1"],
         forearm_vertices=vertices,
         forearm_colours_rgb=np.tile(np.array([[210, 180, 160]], np.uint8), (len(vertices), 1)),
-        penetration_clim_mm=(1.0, 2.0), block_line="S block", params=params, rgb_frame=None,
+        camera=_old_camera(), penetration_clim_mm=(1.0, 2.0), block_line="S block",
+        params=params, rgb_frame=None,
     )
     capture = cv2.VideoCapture(str(out))
     try:
@@ -1323,7 +1329,7 @@ def test_both_colour_by_modes_render_a_frame(tmp_path):
 
     # Fill colours, drawn without the lossy codec in between.
     pts = np.array([[5.0, 2.0, 0.0]])
-    view = _make_view(_strip(), 22.0, -58.0)
+    view = _make_view(_strip(), _old_camera())
     fill = penetration_colours(np.array([-2.0]), (1.0, 2.0))  # deepest end of the range
     assert fill == [tuple(int(c) for c in INFERNO_BGR[255])]
     centre = tuple(int(c) for c in _project(pts, view)[0][0])  # as _draw_points rounds
@@ -1338,8 +1344,8 @@ def test_render_params_reject_an_unknown_colour_by():
     from postprocessing.contact_interpolation.review_video import RenderParams
 
     with pytest.raises(ValueError, match="colour_by"):
-        RenderParams(sample_every_n_rows=3, playback_fps=30, view_elev_deg=0.0,
-                     view_azim_deg=0.0, cluster_eps=4.0, min_cluster_size=3, colour_by="jet")
+        RenderParams(sample_every_n_rows=3, playback_fps=30, cluster_eps=4.0,
+                     min_cluster_size=3, colour_by="jet")
 
 
 def test_colour_bar_spans_the_block_range_and_depths_outside_it_raise():
@@ -1505,13 +1511,13 @@ def test_review_render_covers_the_nerve_span_only(tmp_path):
         DEPTH_COL: result["contact_depths_interpolated"].to_numpy(dtype=object),
         IS_INTERPOLATED_COL: result["contact_points_is_interpolated"].to_numpy(dtype=bool),
     })
-    render = RenderParams(sample_every_n_rows=3, playback_fps=30, view_elev_deg=22.0,
-                          view_azim_deg=-58.0, cluster_eps=4.0, min_cluster_size=3,
-                          colour_by="depth")
+    render = RenderParams(sample_every_n_rows=3, playback_fps=30, cluster_eps=4.0,
+                          min_cluster_size=3, colour_by="depth")
     chapters_path = tmp_path / "chapters.csv"
     colours = np.tile(np.array([[200, 170, 150]], np.uint8), (len(vertices), 1))
     video = render_block_video("S", "block-order-01", columns, touches, vertices, colours,
-                               (0.5, 3.0), render, tmp_path / "v.mp4", chapters_path, None)
+                               _old_camera(), (0.5, 3.0), render, tmp_path / "v.mp4", chapters_path,
+                               None)
 
     expected_rows = aligned_sample_rows(anchors[:4], 3)
     np.testing.assert_array_equal(video.sampled_rows, expected_rows)  # first to last timed anchor
@@ -1765,3 +1771,172 @@ def test_single_forearm_session_stage_paths_resolve(tmp_path, monkeypatch, stage
     parquet.unlink()
     with pytest.raises(FileNotFoundError, match="contact_depth_field_pca-xyz.parquet"):
         review.resolve_session_inputs(session, [config], stage, include_rgb=False)
+
+
+# ============================================================ Decision K
+# Per-session review camera from the reference forearm (review_camera.py).
+
+def _dome_patch(normal_sign: float = 1.0) -> np.ndarray:
+    """A flat-ish patch, long along x (60 mm), 20 mm along y, bulging towards
+    ``normal_sign * z`` (<= 2 mm): its least-variance axis is z."""
+    xs, ys = np.meshgrid(np.linspace(-30, 30, 61), np.linspace(-10, 10, 21))
+    zs = normal_sign * 2.0 * (1 - (ys / 10.0) ** 2)
+    return np.column_stack([xs.ravel(), ys.ravel(), zs.ravel()])
+
+
+def _abs_dot(a, b) -> float:
+    return abs(float((np.asarray(a) * np.asarray(b)).sum()))
+
+
+def test_auto_pca_camera_looks_along_the_normal_with_the_long_axis_horizontal():
+    pytest.importorskip("cv2")
+    from postprocessing.contact_interpolation.review_camera import auto_pca_camera
+    from postprocessing.contact_interpolation.review_video import _make_view, _project
+
+    patch = _dome_patch()
+    contacts = np.array([[10.0, 0.0, 2.0], [12.0, 1.0, 2.0]])  # on the crown, right of centre
+    camera = auto_pca_camera(patch, contacts)
+    assert _abs_dot(camera.forward, [0, 0, 1]) == pytest.approx(1.0)  # view along the normal
+    assert _abs_dot(camera.right, [1, 0, 0]) == pytest.approx(1.0)    # long axis horizontal
+    assert _abs_dot(camera.up, [0, 1, 0]) == pytest.approx(1.0)       # second axis up
+
+    # In pixels: the long axis runs horizontally across most of the panel.
+    view = _make_view(patch, camera)
+    px, _ = _project(np.array([[-30.0, 0.0, 0.0], [30.0, 0.0, 0.0]]), view)
+    assert abs(px[0, 1] - px[1, 1]) < 1e-6 and abs(px[1, 0] - px[0, 0]) > 300
+
+
+@pytest.mark.parametrize("bulge", [1.0, -1.0])
+def test_auto_pca_camera_sits_on_the_contact_side(bulge):
+    from postprocessing.contact_interpolation.review_camera import auto_pca_camera
+
+    patch = _dome_patch(bulge)  # crown towards bulge * z
+    contacts = np.array([[5.0, 0.0, 2.0 * bulge], [-3.0, 0.5, 1.9 * bulge]])
+    camera = auto_pca_camera(patch, contacts)
+    toward_viewer = -camera.forward
+    assert float(toward_viewer[2]) == pytest.approx(bulge)  # camera on the contact side
+    # The contact centroid lies on the right half of the image.
+    offset = contacts.mean(axis=0) - patch.mean(axis=0)
+    assert float((offset * camera.right).sum()) > 0
+    # A proper rotation: right x forward = up (no mirror image).
+    r, f = camera.right, camera.forward
+    cross = np.array([r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2],
+                      r[0] * f[1] - r[1] * f[0]])
+    np.testing.assert_allclose(cross, camera.up, atol=1e-12)
+
+
+def test_auto_pca_camera_is_deterministic_and_order_independent():
+    from postprocessing.contact_interpolation.review_camera import auto_pca_camera
+
+    patch = _dome_patch()
+    contacts = np.array([[10.0, 0.0, 2.0], [12.0, 1.0, 2.0]])
+    first = auto_pca_camera(patch, contacts).rotation
+    np.testing.assert_array_equal(first, auto_pca_camera(patch.copy(), contacts.copy()).rotation)
+    order = np.random.default_rng(0).permutation(len(patch))
+    np.testing.assert_allclose(first, auto_pca_camera(patch[order], contacts[::-1]).rotation,
+                               atol=1e-9)
+
+
+def test_auto_pca_camera_raises_without_a_side_or_axes():
+    from postprocessing.contact_interpolation.review_camera import auto_pca_camera
+
+    patch = _dome_patch()
+    centroid = patch.mean(axis=0)
+    with pytest.raises(ValueError, match="fitted plane"):
+        auto_pca_camera(patch, (centroid + [10.0, 0.0, 0.0])[None, :])
+    with pytest.raises(ValueError, match="long axis"):
+        auto_pca_camera(patch, (centroid + [0.0, 0.0, 1.0])[None, :])
+    square = np.column_stack([np.repeat(np.arange(5.0), 5), np.tile(np.arange(5.0), 5),
+                              np.zeros(25)])
+    with pytest.raises(ValueError, match="not distinct"):
+        auto_pca_camera(square, np.array([[3.0, 1.0, 0.5]]))
+    with pytest.raises(ValueError, match="contact points"):
+        auto_pca_camera(patch, np.empty((0, 3)))
+
+
+def test_camera_from_elev_azim_matches_the_pre_k_renderer():
+    from postprocessing.contact_interpolation.review_camera import ReviewCamera
+
+    camera = _old_camera()
+    e, a = np.radians(22.0), np.radians(-58.0)
+    expected = np.array([[np.cos(a), -np.sin(a), 0.0],
+                         [np.cos(e) * np.sin(a), np.cos(e) * np.cos(a), -np.sin(e)],
+                         [np.sin(e) * np.sin(a), np.sin(e) * np.cos(a), np.cos(e)]])
+    np.testing.assert_allclose(camera.rotation, expected)
+    with pytest.raises(ValueError, match="reflection"):
+        ReviewCamera(np.diag([1.0, 1.0, -1.0]))
+    with pytest.raises(ValueError, match="orthonormal"):
+        ReviewCamera(np.diag([1.0, 2.0, 1.0]))
+
+
+def test_camera_options_override_is_honoured():
+    from postprocessing.contact_interpolation.review_camera import CameraOptions
+
+    options = CameraOptions.from_options(
+        {"mode": "auto_pca", "overrides": {"S1": {"elev_deg": 22.0, "azim_deg": -58}}}, "camera")
+    assert options.mode == "auto_pca"
+    assert options.override_for("S1") == (22.0, -58.0)
+    assert options.override_for("S2") is None
+    assert CameraOptions.from_options({"mode": "auto_pca"}, "camera").overrides == {}
+
+
+def test_session_camera_uses_the_override_and_skips_the_contacts(monkeypatch):
+    from pathlib import Path
+
+    from postprocessing.contact_interpolation.review_camera import CameraOptions
+
+    review = _load_script(monkeypatch, "_ci_review_camera", "contact_interpolation_review.py")
+    options = CameraOptions.from_options(
+        {"mode": "auto_pca", "overrides": {"S1": {"elev_deg": 22.0, "azim_deg": -58.0}}}, "camera")
+    inputs = review.SessionInputs("S1", Path("unused.ply"),
+                                  [review.BlockInputs("block-order-01", Path("missing.csv"),
+                                                      Path("missing.parquet"), Path("x.mp4"))],
+                                  Path("out"))
+    # The override needs no contact: the missing block CSV is never read.
+    camera = review.session_camera(inputs, options, _dome_patch())
+    np.testing.assert_allclose(camera.rotation, _old_camera().rotation)
+
+
+@pytest.mark.parametrize("raw, error, message", [
+    ({"mode": "fixed"}, ValueError, "mode must be one of"),
+    ({"mode": "auto_pca", "zoom": 2}, KeyError, "unknown key"),
+    ({"overrides": {}}, KeyError, "mode is required"),
+    ({"mode": "auto_pca", "overrides": {"S1": {"elev_deg": 1.0}}}, KeyError, "exactly"),
+    ({"mode": "auto_pca", "overrides": {"S1": {"elev_deg": 1.0, "azim_deg": 2.0, "roll_deg": 0}}},
+     KeyError, "exactly"),
+    ({"mode": "auto_pca", "overrides": {"S1": {"elev_deg": "high", "azim_deg": 2.0}}},
+     ValueError, "finite number"),
+    ({"mode": "auto_pca", "overrides": None}, TypeError, "must be a mapping"),
+    ("auto_pca", TypeError, "must be a mapping"),
+])
+def test_camera_options_reject_a_bad_mode_or_key(raw, error, message):
+    from postprocessing.contact_interpolation.review_camera import CameraOptions
+
+    with pytest.raises(error, match=message):
+        CameraOptions.from_options(raw, "camera")
+
+
+def test_shipped_review_yaml_camera_is_auto_pca():
+    from pathlib import Path
+
+    from ruamel.yaml import YAML
+
+    from postprocessing.contact_interpolation.review_camera import CameraOptions
+
+    path = (Path(__file__).resolve().parents[2] / "configs"
+            / "contact_interpolation_review_dag.yaml")
+    config = YAML(typ="rt").load(path.read_text(encoding="utf-8"))
+    options = config["tasks"]["render_review_videos"]["options"]
+    assert "view_elev_deg" not in options and "view_azim_deg" not in options
+    camera = CameraOptions.from_options(options["camera"], "camera")
+    assert camera.mode == "auto_pca" and camera.overrides == {}
+
+
+def test_read_contact_positions_deduplicates(tmp_path):
+    from postprocessing.contact_interpolation.review_tasks import read_contact_positions
+
+    csv = tmp_path / "block.csv"
+    pd.DataFrame({"contact_points": [_cell((1.0, 2.0, 3.0), (4.0, 5.0, 6.0)), None, "[]",
+                                     _cell((1.0, 2.0, 3.0))]}).to_csv(csv, index=False)
+    np.testing.assert_array_equal(read_contact_positions(csv),
+                                  [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])

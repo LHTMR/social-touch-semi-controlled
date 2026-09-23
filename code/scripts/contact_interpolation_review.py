@@ -70,8 +70,15 @@ from postprocessing.contact_interpolation.review_tasks import (
     interpolate_block_contacts,
     interpolated_csv_name,
     interpolation_report_name,
+    read_contact_positions,
     read_review_columns,
     render_block_video,
+)
+from postprocessing.contact_interpolation.review_camera import (
+    CameraOptions,
+    ReviewCamera,
+    auto_pca_camera,
+    camera_from_elev_azim,
 )
 from postprocessing.contact_interpolation.review_video import RenderParams
 
@@ -96,6 +103,7 @@ def _require(mapping: Mapping, key: str, where: str):
 class RenderTaskOptions:
     include_rgb: bool
     render: RenderParams
+    camera: CameraOptions
     filename_labels: FilenameLabels
     force_processing: bool
 
@@ -131,13 +139,12 @@ def render_options(dag: DagConfigHandler, interpolation: InterpolationParams) ->
         render=RenderParams(
             sample_every_n_rows=int(_require(options, "sample_every_n_rows", where)),
             playback_fps=float(_require(options, "playback_fps", where)),
-            view_elev_deg=float(_require(options, "view_elev_deg", where)),
-            view_azim_deg=float(_require(options, "view_azim_deg", where)),
             colour_by=str(_require(options, "colour_by", where)),
             # The patch colours use the morph's own clustering parameters.
             cluster_eps=interpolation.cluster_eps_mm,
             min_cluster_size=interpolation.min_cluster_size,
         ),
+        camera=CameraOptions.from_options(_require(options, "camera", where), f"{where}.camera"),
         filename_labels=FilenameLabels.from_options(
             _require(options, "filename_labels", where), f"{where}.filename_labels"),
         force_processing=force,
@@ -287,8 +294,34 @@ def block_review(inputs: SessionInputs, block: BlockInputs,
                        video_dir / chapters_name(block.block, label))
 
 
+def session_camera(inputs: SessionInputs, options: CameraOptions,
+                   forearm: np.ndarray) -> ReviewCamera:
+    """The one camera of every block of the session (Decision K).
+
+    A per-session override gives its elevation/azimuth camera; otherwise
+    ``auto_pca`` from the forearm vertices, with the distinct contact
+    positions of all the session's blocks deciding the sides.
+    """
+    override = options.override_for(inputs.session)
+    if override is not None:
+        logger.info("%s: camera override elev %.1f deg, azim %.1f deg", inputs.session,
+                    *override)
+        return camera_from_elev_azim(*override)
+    if options.mode != "auto_pca":  # CameraOptions admits no other mode
+        raise ValueError(f"unknown camera mode {options.mode!r}")
+    contacts = np.concatenate([read_contact_positions(block.csv) for block in inputs.blocks])
+    if not len(contacts):
+        raise ValueError(f"{inputs.session}: no contact in any block; the auto_pca camera "
+                         "needs contacts to choose its side")
+    camera = auto_pca_camera(forearm, np.unique(contacts, axis=0))
+    logger.info("%s: auto_pca camera, right %s, viewing %s, up %s", inputs.session,
+                np.round(camera.right, 3), np.round(camera.forward, 3),
+                np.round(camera.up, 3))
+    return camera
+
+
 def render_block(inputs: SessionInputs, review: BlockReview, options: RenderTaskOptions,
-                 forearm: np.ndarray, forearm_colours: np.ndarray):
+                 forearm: np.ndarray, forearm_colours: np.ndarray, camera: ReviewCamera):
     """Render one block's video and chapters; returns the RenderedVideo."""
     started = time.perf_counter()
     block, touches = review.block, review.touches
@@ -299,8 +332,8 @@ def render_block(inputs: SessionInputs, review: BlockReview, options: RenderTask
     logger.info("%s %s: penetration colour range %.3f - %.3f mm", inputs.session, block.block,
                 *clim)
     video = render_block_video(inputs.session, block.block, columns, touches, forearm,
-                               forearm_colours, clim, options.render, video_path, chapters_path,
-                               rgb)
+                               forearm_colours, camera, clim, options.render, video_path,
+                               chapters_path, rgb)
     logger.info("%s %s: %d touches, %d frames, %.1f min of video, rendered in %.0f s",
                 inputs.session, block.block, len(touches), video.n_frames,
                 video.duration_s / 60, time.perf_counter() - started)
@@ -330,9 +363,10 @@ def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions)
 
     forearm = load_forearm_vertices(inputs.forearm_ply)
     forearm_colours = load_forearm_colours(inputs.forearm_ply)  # same file: aligned with vertex_id
+    camera = session_camera(inputs, options.camera, forearm)
     rows = []
     for review in reviews:
-        video = render_block(inputs, review, options, forearm, forearm_colours)
+        video = render_block(inputs, review, options, forearm, forearm_colours, camera)
         rows.append(review_index_row(inputs.session, review.block.block, review.touches,
                                      video.path, video.duration_s))
     write_review_index(rows, index_path)
@@ -394,6 +428,10 @@ def main(argv=None) -> int:
                               database_path=data_root)
         sessions[config.session_id].append(config)
     logger.info("%d session(s): %s", len(sessions), sorted(sessions))
+    camera = render_options(dag, interpolation_options(dag)[0]).camera
+    unused = sorted(set(camera.overrides) - set(sessions))
+    if unused:
+        logger.warning("camera override(s) for session(s) not in this run: %s", unused)
 
     started = time.perf_counter()
     for session, configs in sessions.items():

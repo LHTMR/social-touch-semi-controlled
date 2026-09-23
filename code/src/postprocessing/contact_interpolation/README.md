@@ -309,7 +309,7 @@ Every option is required; the code has no defaults. From
 | `include_rgb` | `true` | third panel with the Kinect RGB frame (the primary MP4 must exist) |
 | `sample_every_n_rows` | `3` | rows advanced per video frame |
 | `playback_fps` | `30` | slow-motion factor = `playback_fps × sample_every_n_rows / 1000` = 0.09× (~11× slower) |
-| `view_elev_deg`, `view_azim_deg` | `22.0`, `-58.0` | camera of the point panels |
+| `camera` | `{mode: auto_pca, overrides: {}}` | camera of the point panels, one per session: `auto_pca` looks straight down onto the forearm skin (least-variance axis of its vertices), long axis horizontal, camera on the contacts' side, contact centroid on the right; `overrides: {<session>: {elev_deg, azim_deg}}` gives a session a fixed elevation/azimuth camera (plan Decision K) |
 | `colour_by` | `depth` | `depth`: inferno fill by penetration, patch rings, colour bar; `patch`: fill by finger patch |
 | `filename_labels` | `gesture: {tap: tap, stroke: stroke}`, `contact_size: {one finger tip: 1-finger, whole hand: whole-hand}` | slugs for the output names; an unmapped value raises |
 

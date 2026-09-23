@@ -16,7 +16,9 @@ A header strip carries the caller's block line, the label of the current touch
 MEASURED / INTERPOLATED / NOT FILLED badge and the slow-motion factor actually
 achieved.
 
-Both point panels share one view of the whole forearm, drawn in its real
+Both point panels share one view of the whole forearm, seen by the caller's
+:class:`~.review_camera.ReviewCamera` (orthographic, fitted to the forearm with
+a small margin; how the camera is chosen is ``review_camera``'s job), drawn in its real
 per-vertex colours (from the PLY), faded :data:`FOREARM_FADE` of the way to
 white so the contacts and the trail stand out, under the contacts. A faint trail of the
 contacts already shown builds up within a touch and is cleared when the touch
@@ -77,6 +79,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from .interpolate_contact_points import parse_depth_cells
+from .review_camera import ReviewCamera
 # Same clustering as the morph, so the colours show what the morph actually saw.
 from .surface_morph import cluster_points, parse_contact_point_cells
 
@@ -124,8 +127,6 @@ class RenderParams:
 
     sample_every_n_rows: int
     playback_fps: float
-    view_elev_deg: float
-    view_azim_deg: float
     cluster_eps: float
     min_cluster_size: int
     colour_by: str  # 'depth' | 'patch'
@@ -140,22 +141,12 @@ class RenderParams:
 
 
 # --------------------------------------------------------------- 3D projection
-def _rot(elev: float, azim: float) -> np.ndarray:
-    # Rx(elev) @ Rz(azim), built analytically — this env's BLAS matmul segfaults.
-    e, a = np.radians(elev), np.radians(azim)
-    ce, se, ca, sa = np.cos(e), np.sin(e), np.cos(a), np.sin(a)
-    return np.array([
-        [ca,      -sa,      0.0],
-        [ce * sa,  ce * ca, -se],
-        [se * sa,  se * ca,  ce],
-    ])
-
-
 def _rotate(d: np.ndarray, R: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Rotate centered points ``d`` (N,3); return screen u, v and depth.
 
     Element-wise (no ``@`` / ``dot``) because numpy's BLAS matmul crashes here.
-    Screen u = rotated x, v = rotated z (up), depth = rotated y.
+    ``R`` is a :class:`ReviewCamera` rotation: screen u = row 0 (right),
+    v = row 2 (up), depth = row 1 (away from the viewer).
     """
     u = d[:, 0] * R[0, 0] + d[:, 1] * R[0, 1] + d[:, 2] * R[0, 2]
     v = d[:, 0] * R[2, 0] + d[:, 1] * R[2, 1] + d[:, 2] * R[2, 2]
@@ -163,17 +154,24 @@ def _rotate(d: np.ndarray, R: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.nd
     return u, v, depth
 
 
-def _make_view(points: np.ndarray, elev: float, azim: float) -> dict:
-    """A view that fits ``points`` (the whole forearm) into the panel."""
+def _make_view(points: np.ndarray, camera: ReviewCamera) -> dict:
+    """A view of ``camera`` that fits ``points`` (the whole forearm) into the panel.
+
+    The padded bounding box of the projected points is scaled to fit the area
+    under the panel title and centred in it along both screen axes.
+    """
     lo, hi = points.min(0), points.max(0)
     center = (lo + hi) / 2
-    R = _rot(elev, azim)
+    R = camera.rotation
     u, v, _ = _rotate(points - center, R)
     pad_u = (u.max() - u.min()) * BBOX_PAD_FRACTION
     pad_v = (v.max() - v.min()) * BBOX_PAD_FRACTION
-    scale = min((PANEL - 2 * MARGIN) / (u.max() - u.min() + 2 * pad_u + 1e-9),
-                (PANEL - 2 * MARGIN - TITLE_H) / (v.max() - v.min() + 2 * pad_v + 1e-9))
-    return dict(R=R, center=center, scale=scale, umin=u.min() - pad_u, vmin=v.min() - pad_v)
+    span_u = u.max() - u.min() + 2 * pad_u + 1e-9
+    span_v = v.max() - v.min() + 2 * pad_v + 1e-9
+    width, height = PANEL - 2 * MARGIN, PANEL - 2 * MARGIN - TITLE_H
+    scale = min(width / span_u, height / span_v)
+    return dict(R=R, center=center, scale=scale, umin=u.min() - pad_u, vmin=v.min() - pad_v,
+                offset_u=(width - span_u * scale) / 2, offset_v=(height - span_v * scale) / 2)
 
 
 def _project(pts: np.ndarray, view: dict) -> Tuple[np.ndarray, np.ndarray]:
@@ -181,8 +179,8 @@ def _project(pts: np.ndarray, view: dict) -> Tuple[np.ndarray, np.ndarray]:
     if p.ndim == 1:
         p = p[None, :]
     u, v, depth = _rotate(p - view["center"], view["R"])
-    x = MARGIN + (u - view["umin"]) * view["scale"]
-    y = PANEL - (MARGIN + (v - view["vmin"]) * view["scale"])
+    x = MARGIN + view["offset_u"] + (u - view["umin"]) * view["scale"]
+    y = PANEL - (MARGIN + view["offset_v"] + (v - view["vmin"]) * view["scale"])
     return np.column_stack([x, y]), depth
 
 
@@ -389,6 +387,7 @@ def render_block_review(
     anchor_labels: Sequence[str],
     forearm_vertices: np.ndarray,
     forearm_colours_rgb: np.ndarray,
+    camera: ReviewCamera,
     penetration_clim_mm: Tuple[float, float],
     block_line: str,
     params: RenderParams,
@@ -414,10 +413,12 @@ def render_block_review(
             touches); the trail is cleared when it changes.
         forearm_vertices: (N, 3) forearm cloud, same space as the contacts.
         forearm_colours_rgb: (N, 3) uint8 RGB colour of each forearm vertex.
+        camera: The point panels' camera (``review_camera``); the view is
+            fitted to the whole forearm with a small margin.
         penetration_clim_mm: The block's fixed colour range of the penetration
             (``-signed_depth_mm``), ``(low, high)`` with ``high > low``.
         block_line: First header line (session, block, ...).
-        params: Sampling, playback and view options.
+        params: Sampling, playback and colour options.
         rgb_frame: Kinect frame index -> RGB image, called with non-decreasing
             indices, for the third panel; ``None`` for two panels.
 
@@ -481,7 +482,9 @@ def render_block_review(
     if forearm_rgb.shape != forearm.shape or forearm_rgb.dtype != np.uint8:
         raise ValueError(f"forearm colours {forearm_rgb.shape} {forearm_rgb.dtype} do not match "
                          f"the forearm vertices {forearm.shape} (uint8 RGB expected)")
-    view = _make_view(forearm, params.view_elev_deg, params.view_azim_deg)
+    if not isinstance(camera, ReviewCamera):
+        raise TypeError(f"camera must be a ReviewCamera, got {type(camera).__name__}")
+    view = _make_view(forearm, camera)
     base = np.full((PANEL, PANEL, 3), 255, np.uint8)
     # Faded towards white (FOREARM_FADE), RGB -> BGR for OpenCV, as Python int
     # tuples (cv2 rejects numpy scalars).
