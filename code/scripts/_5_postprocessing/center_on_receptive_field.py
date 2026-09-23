@@ -377,18 +377,19 @@ def _copy_field_unchanged(
     copying the bytes is the only way to guarantee nothing was restamped on the
     way past.  The CSVs beside it are copied through for the same reason.
 
-    ``copy2`` rather than ``copyfile``, matching the CSV copy two lines above it
-    in the caller: the timestamp is copied as well as the bytes, so a re-run of
-    an unchanged session reproduces the previous run's outputs exactly, mtimes
-    included, instead of making the sidecar look newer than the CSV it belongs
-    to.
+    ``copyfile`` rather than ``copy2`` (Decision T), like the CSV and PLY copies
+    in the caller: ``copy2`` would carry the PCA stage's modification time onto
+    the copy, older than this stage's newest input (the forearm PLY), so
+    ``should_process_task`` would find the session stale on every run.  The
+    bytes are what must be preserved; the timestamp must record when this stage
+    wrote them.
 
     Raises:
         ValueError: If the copied field and the CSV this stage produced disagree
             about any frame's contact-point count.
     """
     output_parquet.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(input_parquet, output_parquet)
+    shutil.copyfile(input_parquet, output_parquet)
     table, _ = read_contact_depth_field(output_parquet)
     assert_row_counts_agree_with_csv(table, output_csv)
 
@@ -487,8 +488,10 @@ def center_on_receptive_field(
             metadata.get("status"),
         )
         output_dir.mkdir(parents=True, exist_ok=True)
+        # copyfile, not copy2 (Decision T): the copies must carry this run's
+        # mtime, or the up-to-date check sees them older than the forearm PLY.
         for src, dst in zip(input_files, output_csvs):
-            shutil.copy2(src, dst)
+            shutil.copyfile(src, dst)
         # The CSVs were not translated, so the sidecars must not be either: they
         # keep pca_calibrated, which is the space they are still in.
         for src_parquet, dst_parquet, dst_csv in zip(
@@ -497,7 +500,7 @@ def center_on_receptive_field(
             _copy_field_unchanged(src_parquet, dst_parquet, dst_csv)
         if forearm_output_ply and forearm_ply_path.exists():
             forearm_output_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(forearm_ply_path, forearm_output_ply)
+            shutil.copyfile(forearm_ply_path, forearm_output_ply)
         rf_origin_path.parent.mkdir(parents=True, exist_ok=True)
         rf_origin_path.write_text(json.dumps(metadata, indent=2))
         return output_csvs, output_parquets

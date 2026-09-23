@@ -681,3 +681,48 @@ def test_workflow_guard_raises_and_batch_reports_failures():
     assert result["ran"] == ["A", "B", "C"]  # a failure does not stop the batch
     assert result["batch"] is not None and "2 of 3" in result["batch"]
     assert "'A'" in result["batch"] and "'B'" in result["batch"]
+
+
+# ------------------------------------------- RF centring passthrough (Decision T)
+
+def _rf_stage():
+    pytest.importorskip("open3d")
+    return _load_module("_5_postprocessing_center_on_receptive_field",
+                        SCRIPTS_DIR / "_5_postprocessing" / "center_on_receptive_field.py")
+
+
+def test_rf_passthrough_outputs_are_not_older_than_inputs(tmp_path, monkeypatch):
+    """Decision T: the no-cluster passthrough must leave the session up to date.
+
+    With ``copy2`` the copies kept the PCA stage's mtimes, older than the
+    stage's newest input (the forearm PLY), so every later run re-ran the stage.
+    """
+    rf = _rf_stage()
+    monkeypatch.setattr(rf, "_compute_rf_center", lambda files, config: (
+        None, {"status": "no_cluster_found", "rf_center": None}))
+    csv, parquet, ply, _ = build_block(tmp_path / "blocks_pca_calibrated")
+    # As on real data: the CSV and sidecar predate the forearm PLY.
+    base = 1_700_000_000
+    os.utime(csv, (base, base))
+    os.utime(parquet, (base + 1, base + 1))
+    os.utime(ply, (base + 7, base + 7))
+    inputs = [csv, parquet, ply]
+
+    out_dir = tmp_path / "blocks_rf_centered"
+    ply_out_dir = tmp_path / "forearm_rf_centered"
+    origin = tmp_path / "rf_center_origin.json"
+    csvs, parquets = rf.center_on_receptive_field(
+        [csv], ply, out_dir, ply_out_dir, origin, force_processing=False)
+
+    outputs = csvs + parquets + [ply_out_dir / ply.name, origin]
+    newest_input = max(p.stat().st_mtime_ns for p in inputs)
+    assert min(p.stat().st_mtime_ns for p in outputs) >= newest_input
+    for src, dst in zip(inputs, outputs[:3]):
+        assert src.read_bytes() == dst.read_bytes()  # still a byte copy
+    assert json.loads(origin.read_text())["status"] == "no_cluster_found"
+
+    stamps = [p.stat().st_mtime_ns for p in outputs]
+    assert not rf.should_process_task(input_paths=inputs, output_paths=outputs)
+    rf.center_on_receptive_field([csv], ply, out_dir, ply_out_dir, origin,
+                                 force_processing=False)
+    assert [p.stat().st_mtime_ns for p in outputs] == stamps  # up to date: not rewritten
