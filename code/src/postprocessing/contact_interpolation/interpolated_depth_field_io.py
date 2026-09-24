@@ -60,7 +60,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Mapping, Sequence, Tuple
+from typing import Dict, Iterator, List, Mapping, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -381,6 +381,58 @@ def read_block_depth_field(path: Path) -> Tuple[pd.DataFrame, Dict[str, str]]:
     table = pq.read_table(path).to_pandas()
     _validate_block_table(table, path.name)
     return table, metadata
+
+
+def iter_block_row_groups(path: Path, columns: Sequence[str]) -> Iterator[Dict[str, np.ndarray]]:
+    """Some columns of a block table, one parquet row group at a time, in file order.
+
+    For readers that cannot hold a whole block (a whole-hand block reaches
+    100-150 M rows): only one row group is read at a time
+    (``ParquetFile.read_row_group``). The metadata and the Arrow schema are
+    validated once, as :func:`read_block_depth_field` does; each group's
+    requested columns get that reader's value checks (finite floats,
+    non-negative ids), and ``row`` must be non-negative and sorted within and
+    across groups.
+
+    Args:
+        path: The block table.
+        columns: The columns to read, a subset of :data:`BLOCK_COLUMN_DTYPES`
+            that includes ``row``.
+
+    Yields:
+        ``{column: numpy array}`` for each row group, at the schema dtypes.
+    """
+    path = Path(path)
+    columns = list(columns)
+    unknown = [c for c in columns if c not in BLOCK_COLUMN_DTYPES]
+    if unknown or ROW_COL not in columns or len(set(columns)) != len(columns):
+        raise ValueError(f"columns {columns} must be distinct block columns including "
+                         f"'{ROW_COL}' ({list(BLOCK_COLUMN_DTYPES)})")
+    read_block_depth_field_metadata(path)
+    last_row = -1
+    with pq.ParquetFile(path) as file:
+        if not file.schema_arrow.remove_metadata().equals(_BLOCK_ARROW_SCHEMA):
+            raise ValueError(f"{path.name}: schema {file.schema_arrow.remove_metadata()} is not "
+                             f"{_BLOCK_ARROW_SCHEMA}")
+        for group in range(file.num_row_groups):
+            table = file.read_row_group(group, columns=columns)
+            arrays = {c: table.column(c).to_numpy() for c in columns}
+            del table
+            for column, values in arrays.items():
+                if values.dtype != BLOCK_COLUMN_DTYPES[column]:
+                    raise ValueError(f"{path.name}: column '{column}' has dtype {values.dtype}, "
+                                     f"expected {BLOCK_COLUMN_DTYPES[column]}")
+                if values.dtype.kind == "f" and not np.isfinite(values).all():
+                    raise ValueError(f"{path.name}: column '{column}' holds a non-finite value")
+            if "vertex_id" in arrays and (arrays["vertex_id"] < 0).any():
+                raise ValueError(f"{path.name}: negative vertex_id")
+            rows = arrays[ROW_COL]
+            if len(rows):
+                if int(rows[0]) < 0 or int(rows[0]) < last_row or (np.diff(rows) < 0).any():
+                    raise ValueError(f"{path.name}: '{ROW_COL}' must be non-negative and "
+                                     f"sorted (row group {group})")
+                last_row = int(rows[-1])
+            yield arrays
 
 
 # ----------------------------------------------------------------- session

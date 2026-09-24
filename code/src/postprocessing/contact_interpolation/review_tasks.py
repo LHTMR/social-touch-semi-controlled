@@ -8,7 +8,11 @@ the workflow's job (``code/scripts/contact_interpolation_review.py``).
 * :func:`interpolate_block_contacts` - one block CSV -> the interpolated CSV
   and the per-block ``interpolation_report.json``;
 * :func:`render_block_video` - one whole block -> one side-by-side mp4 and its
-  chapters CSV (one row per touch).
+  chapters CSV (one row per touch), from the interpolated CSV above (review
+  source ``review_interpolation``);
+* :func:`render_stage_block_video` - the same, from the pipeline stage's
+  outputs (review source ``pipeline_stage``, Decision 39): the stage CSV and
+  its interpolated parquet, streamed (``review_stage_source``).
 
 :func:`block_penetration_clim` reads the fixed per-block colour range of the
 depth colouring from the block's depth-field parquet;
@@ -23,7 +27,7 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Callable, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -45,7 +49,11 @@ from .review_touches import (
     Touch, anchor_labels, block_labels, chapters_table, clip_touches_to_anchor_rows,
 )
 from .review_camera import ReviewCamera
-from .review_video import RenderParams, RenderedVideo, render_block_review
+from .review_stage_source import (
+    StageBlockFiles, StageReport, check_stage_block, read_stage_columns,
+    stage_frame_contacts,
+)
+from .review_video import RenderParams, RenderedVideo, render_block_review, render_review_frames
 from .surface_morph import SurfaceModel, parse_contact_point_cells
 
 logger = logging.getLogger(__name__)
@@ -211,6 +219,31 @@ def read_contact_positions(block_csv: Path) -> np.ndarray:
 NO_TOUCH_LABEL = "no touch"
 
 
+def _review_span(session: str, block: str, columns: pd.DataFrame, touches: Sequence[Touch]):
+    """The anchors inside the nerve-recorded span and the touches clipped to them.
+
+    The rule the interpolation uses (Decision J,
+    ``interpolation_rules.clip_anchors_to_nerve_span``); omitted or truncated
+    touches are counted in the log.
+    """
+    all_rows, all_frames = anchor_rows_from_frame_index(columns[FRAME_COL], block)
+    span = clip_anchors_to_nerve_span(columns[TIME_COL].to_numpy(np.float64), all_rows,
+                                      all_frames, f"{session} {block}")
+    touches, n_omitted, n_truncated = clip_touches_to_anchor_rows(touches, span.rows)
+    if span.no_nerve_time_rows:
+        logger.warning(
+            "%s %s: review video limited to the nerve-recorded span, rows %d-%d: %d row(s) "
+            "and %d anchor(s) without a nerve time left out; %d touch(es) omitted, %d "
+            "truncated", session, block, span.span_start, span.span_stop - 1,
+            span.no_nerve_time_rows, span.no_nerve_time_anchors, n_omitted, n_truncated)
+    return span, touches
+
+
+def _block_line(session: str, block: str, touches: Sequence[Touch]) -> str:
+    return (f"{session}   {block}   {len(touches)} touches   "
+            f"{block_labels(touches, 'gesture')} / {block_labels(touches, 'contact_size')}")
+
+
 def render_block_video(
     session: str,
     block: str,
@@ -227,7 +260,8 @@ def render_block_video(
 ) -> RenderedVideo:
     """Render one whole block and write its chapters table (one row per touch).
 
-    ``columns`` comes from :func:`read_review_columns`; ``touches`` from
+    Review source ``review_interpolation``. ``columns`` comes from
+    :func:`read_review_columns`; ``touches`` from
     ``review_touches.touches_from_block`` on the same block;
     ``penetration_clim_mm`` from :func:`block_penetration_clim`; ``camera``
     is the session's (``review_camera``).
@@ -239,17 +273,7 @@ def render_block_video(
     partly outside it is truncated to its anchors inside; both are counted
     in the log.
     """
-    all_rows, all_frames = anchor_rows_from_frame_index(columns[FRAME_COL], block)
-    span = clip_anchors_to_nerve_span(columns[TIME_COL].to_numpy(np.float64), all_rows,
-                                      all_frames, f"{session} {block}")
-    anchor_rows, anchor_frames = span.rows, span.frames
-    touches, n_omitted, n_truncated = clip_touches_to_anchor_rows(touches, anchor_rows)
-    if span.no_nerve_time_rows:
-        logger.warning(
-            "%s %s: review video limited to the nerve-recorded span, rows %d-%d: %d row(s) "
-            "and %d anchor(s) without a nerve time left out; %d touch(es) omitted, %d "
-            "truncated", session, block, span.span_start, span.span_stop - 1,
-            span.no_nerve_time_rows, span.no_nerve_time_anchors, n_omitted, n_truncated)
+    span, touches = _review_span(session, block, columns, touches)
     out_video.parent.mkdir(parents=True, exist_ok=True)
     video = render_block_review(
         out_video,
@@ -258,18 +282,77 @@ def render_block_video(
         depth_cells=columns[DEPTH_COL].to_numpy(dtype=object),
         is_interpolated=columns[IS_INTERPOLATED_COL].to_numpy(dtype=bool),
         time_s=columns[TIME_COL].to_numpy(np.float64),
-        anchor_rows=anchor_rows,
-        anchor_frames=anchor_frames,
-        anchor_labels=anchor_labels(anchor_rows, touches, NO_TOUCH_LABEL),
+        anchor_rows=span.rows,
+        anchor_frames=span.frames,
+        anchor_labels=anchor_labels(span.rows, touches, NO_TOUCH_LABEL),
         forearm_vertices=forearm_vertices,
         forearm_colours_rgb=forearm_colours_rgb,
         camera=camera,
         penetration_clim_mm=penetration_clim_mm,
-        block_line=(f"{session}   {block}   {len(touches)} touches   "
-                    f"{block_labels(touches, 'gesture')} / {block_labels(touches, 'contact_size')}"),
+        block_line=_block_line(session, block, touches),
         params=params,
         rgb_frame=rgb_frame,
     )
     chapters_table(touches, video.sampled_rows, params.playback_fps).to_csv(out_chapters,
                                                                             index=False)
     return video
+
+
+def render_stage_block_video(
+    session: str,
+    block: str,
+    files: StageBlockFiles,
+    touches: Sequence[Touch],
+    forearm_ply: Path,
+    forearm_vertices: np.ndarray,
+    forearm_colours_rgb: np.ndarray,
+    camera: ReviewCamera,
+    penetration_clim_mm: tuple,
+    params: RenderParams,
+    interpolation: InterpolationParams,
+    out_video: Path,
+    out_chapters: Path,
+    rgb_frame: Optional[Callable[[int], np.ndarray]],
+) -> Tuple[RenderedVideo, StageReport]:
+    """Render one whole block from the pipeline stage's outputs (review source ``pipeline_stage``).
+
+    Same video, chapters and span rule as :func:`render_block_video`, but the
+    contacts are what ``interpolate_contacts_on_forearm`` wrote: the held
+    panel shows the parquet's measured entries of the last anchor, the
+    interpolated panel the parquet entries of each sampled row
+    (``review_stage_source``). The outputs are checked against each other
+    and against the stage report first (``check_stage_block``), then the
+    parquet is streamed one row group at a time; no whole block is loaded.
+
+    Returns:
+        The video and the stage report of the block.
+    """
+    columns = read_stage_columns(files.csv)
+    span, touches = _review_span(session, block, columns, touches)
+    report = check_stage_block(files, columns, span.rows, forearm_ply, len(forearm_vertices),
+                               interpolation, f"{session} {block}")
+    flags = columns[IS_INTERPOLATED_COL].to_numpy(dtype=bool)
+    times = columns[TIME_COL].to_numpy(np.float64)
+    del columns  # the contact strings are not needed for the frames
+    frames = stage_frame_contacts(files.interpolated, anchor_rows=span.rows,
+                                  is_interpolated=flags,
+                                  sample_every_n_rows=params.sample_every_n_rows)
+    out_video.parent.mkdir(parents=True, exist_ok=True)
+    video = render_review_frames(
+        out_video,
+        frames=frames,
+        time_s=times,
+        anchor_rows=span.rows,
+        anchor_frames=span.frames,
+        anchor_labels=anchor_labels(span.rows, touches, NO_TOUCH_LABEL),
+        forearm_vertices=forearm_vertices,
+        forearm_colours_rgb=forearm_colours_rgb,
+        camera=camera,
+        penetration_clim_mm=penetration_clim_mm,
+        block_line=_block_line(session, block, touches),
+        params=params,
+        rgb_frame=rgb_frame,
+    )
+    chapters_table(touches, video.sampled_rows, params.playback_fps).to_csv(out_chapters,
+                                                                            index=False)
+    return video, report

@@ -1,5 +1,19 @@
 """Contact-interpolation review workflow: interpolate, then render review videos.
 
+``parameters.source`` (required, no default; Decision 39) says where the
+contacts of the videos come from:
+
+* ``review_interpolation`` - the harness interpolates on its own (task 1
+  below) and renders from its interpolated CSVs;
+* ``pipeline_stage`` - the harness renders exactly what the canonical stage
+  ``interpolate_contacts_on_forearm`` wrote in
+  ``3_merged/<session>/blocks_contact_interpolated/`` (the stage CSV, its
+  interpolated parquet streamed one row group at a time, the measured
+  sidecar and the stage report). Task 1 is not run: it must be disabled in
+  the YAML and task 2 must not depend on it; ``source_stage`` must be
+  ``rf_centered`` (the stage's input stage, Decision L). The review folder
+  then holds no interpolated CSV.
+
 For every session listed in the DAG YAML (``parameters.kinect_configs``) this
 runs two tasks over the matched artefacts of one postprocessing stage
 (``parameters.source_stage``: ``rf_centered`` or ``pca_calibrated``):
@@ -43,6 +57,11 @@ from utils.pipeline.session_config_resolver import resolve_session_configs
 from utils.should_process_task import clean_task_outputs, should_process_task
 from primary_processing import KinectConfig, KinectConfigFileHandler
 from postprocessing.depth_field_stage_io import depth_field_path_for_csv
+from postprocessing.contact_interpolation.review_stage_source import (
+    STAGE_FOLDER,
+    StageBlockFiles,
+    sidecar_contact_positions,
+)
 from postprocessing.contact_interpolation import (
     anchor_rows_from_frame_index,
     build_surface_model,
@@ -73,6 +92,7 @@ from postprocessing.contact_interpolation.review_tasks import (
     read_contact_positions,
     read_review_columns,
     render_block_video,
+    render_stage_block_video,
 )
 from postprocessing.contact_interpolation.review_camera import (
     CameraOptions,
@@ -85,6 +105,11 @@ from postprocessing.contact_interpolation.review_video import RenderParams
 logger = logging.getLogger("contact_interpolation_review")
 
 SOURCE_STAGES = ("rf_centered", "pca_calibrated")
+# Where the contacts of the videos come from (Decision 39); no default.
+REVIEW_INTERPOLATION = "review_interpolation"
+PIPELINE_STAGE = "pipeline_stage"
+SOURCES = (REVIEW_INTERPOLATION, PIPELINE_STAGE)
+PIPELINE_STAGE_INPUT = "rf_centered"  # the stage reads blocks_rf_centered (Decision L)
 OUTPUT_FOLDER = "contact_interpolation_review"
 REVIEW_INDEX_NAME = "review_index.csv"
 INTERPOLATE_TASK = "interpolate_contacts"
@@ -155,10 +180,17 @@ def render_options(dag: DagConfigHandler, interpolation: InterpolationParams) ->
 
 @dataclass(frozen=True)
 class BlockInputs:
+    """One block's inputs.
+
+    ``csv`` and ``parquet`` (measured sidecar) are the source stage's in
+    ``review_interpolation``, and the pipeline stage's in ``pipeline_stage``,
+    where ``stage`` holds all four of its files; ``stage`` is None otherwise.
+    """
     block: str
     csv: Path
     parquet: Path
     rgb_mp4: Path
+    stage: Optional[StageBlockFiles] = None
 
 
 @dataclass(frozen=True)
@@ -170,8 +202,19 @@ class SessionInputs:
 
 
 def resolve_session_inputs(session: str, configs: Sequence[KinectConfig], stage: str,
-                           include_rgb: bool) -> SessionInputs:
-    """Every stage file of ``session``; raises if any is missing."""
+                           include_rgb: bool, source: str) -> SessionInputs:
+    """Every input file of ``session`` for review source ``source``; raises if any is missing.
+
+    ``review_interpolation``: ``blocks_<stage>/`` CSV + sidecar. ``pipeline_stage``:
+    the four files of ``blocks_contact_interpolated/`` per block. The forearm
+    is ``forearm_<stage>/`` either way (the pipeline stage writes none).
+    """
+    if source not in SOURCES:
+        raise ValueError(f"review source {source!r} not in {SOURCES}")
+    if source == PIPELINE_STAGE and stage != PIPELINE_STAGE_INPUT:
+        raise ValueError(f"source '{PIPELINE_STAGE}' renders the outputs of "
+                         f"interpolate_contacts_on_forearm, whose input stage is "
+                         f"'{PIPELINE_STAGE_INPUT}'; source_stage is {stage!r}")
     merged_dirs = {c.session_merged_output_dir for c in configs}
     if len(merged_dirs) != 1 or None in merged_dirs:
         raise ValueError(f"{session}: configs disagree on session_merged_output_dir: {merged_dirs}")
@@ -180,20 +223,22 @@ def resolve_session_inputs(session: str, configs: Sequence[KinectConfig], stage:
     missing: List[Path] = [] if ply.exists() else [ply]
     blocks = []
     for config in sorted(configs, key=lambda c: c.block_id):
-        csv = (merged / f"blocks_{stage}"
-               / f"{session}_semicontrolled_{config.block_id}_merged_data_pca-xyz.csv")
+        folder = f"blocks_{stage}" if source == REVIEW_INTERPOLATION else STAGE_FOLDER
+        csv = merged / folder / f"{session}_semicontrolled_{config.block_id}_merged_data_pca-xyz.csv"
         parquet = depth_field_path_for_csv(csv)
+        stage_files = StageBlockFiles.from_csv(csv) if source == PIPELINE_STAGE else None
         # Same resolution as hand_tracking/gui/handmesh_overlay_exporter.py.
         mp4 = config.video_primary_output_dir / f"{config.source_video.stem}.mp4"
         block = block_id_from_filename(csv.name)
         if block != config.block_id:
             raise ValueError(f"{csv.name}: parsed block {block} != config block {config.block_id}")
-        missing += [p for p in (csv, parquet) if not p.exists()]
+        required = stage_files.as_list() if stage_files is not None else [csv, parquet]
+        missing += [p for p in required if not p.exists()]
         if include_rgb and not mp4.exists():
             missing.append(mp4)
-        blocks.append(BlockInputs(block, csv, parquet, mp4))
+        blocks.append(BlockInputs(block, csv, parquet, mp4, stage_files))
     if missing:
-        raise FileNotFoundError(f"{session}: stage '{stage}' file(s) missing: "
+        raise FileNotFoundError(f"{session}: {source} input file(s) missing: "
                                 + ", ".join(str(p) for p in missing))
     return SessionInputs(session, ply, blocks, merged / OUTPUT_FOLDER)
 
@@ -309,7 +354,11 @@ def session_camera(inputs: SessionInputs, options: CameraOptions,
         return camera_from_elev_azim(*override)
     if options.mode != "auto_pca":  # CameraOptions admits no other mode
         raise ValueError(f"unknown camera mode {options.mode!r}")
-    contacts = np.concatenate([read_contact_positions(block.csv) for block in inputs.blocks])
+    # Pipeline stage: from the measured sidecars, streamed (Decision 39).
+    contacts = np.concatenate([
+        sidecar_contact_positions(block.parquet) if block.stage is not None
+        else read_contact_positions(block.csv)
+        for block in inputs.blocks])
     if not len(contacts):
         raise ValueError(f"{inputs.session}: no contact in any block; the auto_pca camera "
                          "needs contacts to choose its side")
@@ -321,26 +370,39 @@ def session_camera(inputs: SessionInputs, options: CameraOptions,
 
 
 def render_block(inputs: SessionInputs, review: BlockReview, options: RenderTaskOptions,
-                 forearm: np.ndarray, forearm_colours: np.ndarray, camera: ReviewCamera):
+                 forearm: np.ndarray, forearm_colours: np.ndarray, camera: ReviewCamera,
+                 interpolation: InterpolationParams):
     """Render one block's video and chapters; returns the RenderedVideo."""
     started = time.perf_counter()
     block, touches = review.block, review.touches
-    columns = read_review_columns(block.csv, inputs.output_dir / interpolated_csv_name(block.csv))
     video_path, chapters_path = review.video_path, review.chapters_path
     rgb = SequentialRGBFrames(block.rgb_mp4) if options.include_rgb else None
     clim = block_penetration_clim(block.parquet)
     logger.info("%s %s: penetration colour range %.3f - %.3f mm", inputs.session, block.block,
                 *clim)
-    video = render_block_video(inputs.session, block.block, columns, touches, forearm,
-                               forearm_colours, camera, clim, options.render, video_path,
-                               chapters_path, rgb)
+    if block.stage is None:
+        columns = read_review_columns(block.csv,
+                                      inputs.output_dir / interpolated_csv_name(block.csv))
+        video = render_block_video(inputs.session, block.block, columns, touches, forearm,
+                                   forearm_colours, camera, clim, options.render, video_path,
+                                   chapters_path, rgb)
+    else:
+        video, report = render_stage_block_video(
+            inputs.session, block.block, block.stage, touches, inputs.forearm_ply, forearm,
+            forearm_colours, camera, clim, options.render, interpolation, video_path,
+            chapters_path, rgb)
+        logger.info("%s %s: pipeline stage report: %d of %d rows interpolated, %d measured + "
+                    "%d filled entries, gap counts %s", inputs.session, block.block,
+                    report.n_rows_interpolated, report.n_rows, report.measured_entries,
+                    report.filled_entries, report.gap_counts)
     logger.info("%s %s: %d touches, %d frames, %.1f min of video, rendered in %.0f s",
                 inputs.session, block.block, len(touches), video.n_frames,
                 video.duration_s / 60, time.perf_counter() - started)
     return video
 
 
-def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions) -> Path:
+def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions,
+                              interpolation: InterpolationParams) -> Path:
     index_path = inputs.output_dir / REVIEW_INDEX_NAME
     input_paths = [inputs.forearm_ply]
     output_paths = [index_path]
@@ -349,8 +411,11 @@ def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions)
     reviews = [block_review(inputs, block, options.filename_labels) for block in inputs.blocks]
     for review in reviews:
         block = review.block
-        input_paths += [block.csv, block.parquet,
-                        inputs.output_dir / interpolated_csv_name(block.csv)]
+        if block.stage is None:
+            input_paths += [block.csv, block.parquet,
+                            inputs.output_dir / interpolated_csv_name(block.csv)]
+        else:
+            input_paths += block.stage.as_list()
         if options.include_rgb:
             input_paths.append(block.rgb_mp4)
         output_paths += [review.video_path, review.chapters_path]
@@ -366,7 +431,8 @@ def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions)
     camera = session_camera(inputs, options.camera, forearm)
     rows = []
     for review in reviews:
-        video = render_block(inputs, review, options, forearm, forearm_colours, camera)
+        video = render_block(inputs, review, options, forearm, forearm_colours, camera,
+                             interpolation)
         rows.append(review_index_row(inputs.session, review.block.block, review.touches,
                                      video.path, video.duration_s))
     write_review_index(rows, index_path)
@@ -376,18 +442,34 @@ def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions)
 
 # ------------------------------------------------------------------ workflow
 
+def require_source_tasks(dag: DagConfigHandler, source: str) -> None:
+    """In ``pipeline_stage``, the interpolation task must be off and not a dependency.
+
+    Raises rather than skipping it silently: the YAML must say that this run
+    does not interpolate.
+    """
+    if source != PIPELINE_STAGE:
+        return
+    interpolate = dag.tasks.get(INTERPOLATE_TASK, {})
+    if interpolate.get("enabled", False):
+        raise ValueError(f"source '{PIPELINE_STAGE}' does not interpolate: set "
+                         f"tasks.{INTERPOLATE_TASK}.enabled to false")
+    if INTERPOLATE_TASK in (dag.tasks.get(RENDER_TASK, {}).get("depends_on") or []):
+        raise ValueError(f"source '{PIPELINE_STAGE}': remove {INTERPOLATE_TASK} from "
+                         f"tasks.{RENDER_TASK}.depends_on (it does not run)")
+
+
 def run_session(session: str, configs: List[KinectConfig], dag: DagConfigHandler,
-                stage: str) -> None:
+                stage: str, source: str) -> None:
     interpolation, interpolation_force = interpolation_options(dag)
     render = render_options(dag, interpolation)
-    inputs = resolve_session_inputs(session, configs, stage, render.include_rgb)
-    logger.info("%s: %d block(s), stage '%s', outputs in %s", session, len(inputs.blocks),
-                stage, inputs.output_dir)
-    stages = [
-        (INTERPOLATE_TASK, lambda: interpolate_contacts_task(inputs, interpolation,
-                                                             interpolation_force)),
-        (RENDER_TASK, lambda: render_review_videos_task(inputs, render)),
-    ]
+    inputs = resolve_session_inputs(session, configs, stage, render.include_rgb, source)
+    logger.info("%s: %d block(s), source '%s', stage '%s', outputs in %s", session,
+                len(inputs.blocks), source, stage, inputs.output_dir)
+    stages = [(RENDER_TASK, lambda: render_review_videos_task(inputs, render, interpolation))]
+    if source == REVIEW_INTERPOLATION:
+        stages.insert(0, (INTERPOLATE_TASK, lambda: interpolate_contacts_task(
+            inputs, interpolation, interpolation_force)))
     for task_name, run in stages:
         executor = TaskExecutor(task_name, session, dag, None)
         started = time.perf_counter()
@@ -414,6 +496,10 @@ def main(argv=None) -> int:
     stage = _require(dag.parameters, "source_stage", "parameters")
     if stage not in SOURCE_STAGES:
         raise ValueError(f"parameters.source_stage {stage!r} not in {SOURCE_STAGES}")
+    source = _require(dag.parameters, "source", "parameters")
+    if source not in SOURCES:
+        raise ValueError(f"parameters.source {source!r} not in {SOURCES}")
+    require_source_tasks(dag, source)
     entries = _require(dag.parameters, "kinect_configs", "parameters")
     block_files = resolve_session_configs(entries, Path("configs") / "kinect_configs")
     if not block_files:
@@ -435,7 +521,7 @@ def main(argv=None) -> int:
 
     started = time.perf_counter()
     for session, configs in sessions.items():
-        run_session(session, configs, dag.copy(), stage)
+        run_session(session, configs, dag.copy(), stage, source)
     logger.info("All sessions done in %.0f s", time.perf_counter() - started)
     return 0
 

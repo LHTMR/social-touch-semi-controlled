@@ -14,6 +14,12 @@ parameters:
   kinect_configs: [valid_configs_ST13-01, valid_configs_ST16-05]
   # Stage whose CSV + forearm PLY + depth-field parquet are read: rf_centered | pca_calibrated.
   source_stage: rf_centered
+  # Where the contacts of the videos come from (plan Decision 39; required, no default):
+  #   review_interpolation - this workflow interpolates (step 1) and renders its own CSVs;
+  #   pipeline_stage       - render what interpolate_contacts_on_forearm wrote in
+  #                          blocks_contact_interpolated/ (needs source_stage: rf_centered,
+  #                          step 1 enabled: false and step 2 depends_on: []).
+  source: review_interpolation
 
 tasks:
 

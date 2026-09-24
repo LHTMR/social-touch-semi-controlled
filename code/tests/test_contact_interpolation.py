@@ -1761,7 +1761,8 @@ def test_single_forearm_session_stage_paths_resolve(tmp_path, monkeypatch, stage
     parquet = blocks / f"{session}_semicontrolled_block-order-01_contact_depth_field_pca-xyz.parquet"
     parquet.write_bytes(b"")
 
-    inputs = review.resolve_session_inputs(session, [config], stage, include_rgb=False)
+    inputs = review.resolve_session_inputs(session, [config], stage, include_rgb=False,
+                                  source="review_interpolation")
 
     assert inputs.forearm_ply == merged / f"forearm_{stage}" / fetched.name
     assert [(b.block, b.csv, b.parquet) for b in inputs.blocks] == [
@@ -1770,7 +1771,8 @@ def test_single_forearm_session_stage_paths_resolve(tmp_path, monkeypatch, stage
 
     parquet.unlink()
     with pytest.raises(FileNotFoundError, match="contact_depth_field_pca-xyz.parquet"):
-        review.resolve_session_inputs(session, [config], stage, include_rgb=False)
+        review.resolve_session_inputs(session, [config], stage, include_rgb=False,
+                                  source="review_interpolation")
 
 
 # ============================================================ Decision K

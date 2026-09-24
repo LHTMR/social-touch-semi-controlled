@@ -124,17 +124,28 @@ def depth_of(frame: int, j: int) -> float:
     return -(0.25 + 0.5 * (frame % 5) + 0.125 * j)
 
 
+def exact_grid_vertices() -> np.ndarray:
+    """A grid whose coordinates are exact in float32 and at one decimal (Decision 39 tests)."""
+    xs, ys = np.meshgrid(np.arange(GRID_X + 1) * 1.5 + 0.5, np.arange(GRID_Y + 1) * 1.5 - 2.0)
+    zs = 12.0 + 0.5 * (np.arange(GRID_X + 1)[None, :] % 2) + 0.0 * ys
+    return np.column_stack([xs.ravel(), ys.ravel(), zs.ravel()])
+
+
 def build_block(directory: Path, *, session="S", block="01", lead=3, tail=2,
-                zero_head=0, nan_tail_rows=0, time_start=0.5, meta_overrides=None):
+                zero_head=0, nan_tail_rows=0, time_start=0.5, meta_overrides=None,
+                exact_grid=False):
     """A ``blocks_rf_centered``-like block: CSV + measured sidecar + forearm PLY.
 
     The first ``zero_head`` rows get a nerve time of exactly 0.0 (anchors among
-    them included); the last ``nan_tail_rows`` rows get a NaN nerve time. Returns
+    them included); the last ``nan_tail_rows`` rows get a NaN nerve time. With
+    ``exact_grid``, the forearm is :func:`exact_grid_vertices` and the measured
+    positions are the vertices themselves, so the CSV cells, the sidecar and
+    the rounded filled cells hold the same numbers. Returns
     ``(csv, parquet, ply, vertices)``.
     """
     import plyfile
 
-    vertices = strip_vertices()
+    vertices = exact_grid_vertices() if exact_grid else strip_vertices()
     directory.mkdir(parents=True, exist_ok=True)
     ply = directory / f"{session}_forearm.ply"
     data = np.array([tuple(v) for v in vertices], dtype=[("x", "f8"), ("y", "f8"), ("z", "f8")])
@@ -169,7 +180,7 @@ def build_block(directory: Path, *, session="S", block="01", lead=3, tail=2,
     f = np.array([r[0] for r in records], np.int32)
     v = np.array([r[1] for r in records], np.int32)
     # Measured positions are not exactly the vertices (as on real data).
-    xyz = (vertices[v.astype(np.int64)] + 0.01).astype(np.float32)
+    xyz = (vertices[v.astype(np.int64)] + (0.0 if exact_grid else 0.01)).astype(np.float32)
     table = pd.DataFrame({"frame_index": f, "time_s": f / 30.0, "x": xyz[:, 0], "y": xyz[:, 1],
                           "z": xyz[:, 2], "signed_depth_mm": np.array([r[2] for r in records]),
                           "vertex_id": v})
@@ -1003,3 +1014,331 @@ def test_streamed_aggregated_csv_equals_the_concatenated_one(tmp_path):
     merged.to_csv(reference, index=False)
     assert n_rows == len(merged)
     assert out.read_bytes() == reference.read_bytes()
+
+
+# ======================================================== Decision 39
+# The review harness renders from the pipeline stage's outputs (source
+# pipeline_stage): the same frames as from its own interpolation (source
+# review_interpolation) of the same morph, and the parquet is streamed one row
+# group at a time.
+
+def _anchor_rows(lead: int = 3) -> np.ndarray:
+    return lead + np.arange(len(ANCHORS)) * (ROWS_PER_GAP + 1)
+
+
+def _review_touches():
+    from postprocessing.contact_interpolation.review_touches import Touch
+
+    rows = _anchor_rows()
+    return [Touch("S", "block-order-01", 1, 1, "tap", "one finger tip", 9.0, "light", rows[1:5]),
+            Touch("S", "block-order-01", 2, 1, "tap", "one finger tip", 9.0, "light", rows[5:7])]
+
+
+def _render_params():
+    from postprocessing.contact_interpolation.review_video import RenderParams
+
+    return RenderParams(sample_every_n_rows=3, playback_fps=30, cluster_eps=PARAMS.cluster_eps_mm,
+                        min_cluster_size=PARAMS.min_cluster_size, colour_by="depth")
+
+
+class _FrameRecorder:
+    """Stands in for cv2.VideoWriter: keeps every frame written."""
+
+    videos: list = []
+
+    def __init__(self, *args, **kwargs):
+        self.frames = []
+        _FrameRecorder.videos.append(self)
+
+    def isOpened(self):
+        return True
+
+    def write(self, image):
+        self.frames.append(image.copy())
+
+    def release(self):
+        pass
+
+
+def _both_sources(tmp_path: Path, **block_kwargs):
+    """Stage outputs and the review harness's own CSV for one block."""
+    from postprocessing.contact_interpolation.review_stage_source import StageBlockFiles
+    from postprocessing.contact_interpolation.review_tasks import (
+        interpolate_block_contacts, read_review_columns,
+    )
+
+    csv, parquet, ply, vertices, outputs, _ = run_stage(tmp_path, **block_kwargs)
+    review_csv = tmp_path / "review" / "review.csv"
+    review_csv.parent.mkdir()
+    interpolate_block_contacts(csv, parquet, ply, _surface(vertices), PARAMS, review_csv,
+                               tmp_path / "review" / "review.json", session="S",
+                               block="block-order-01")
+    return (read_review_columns(csv, review_csv), StageBlockFiles.from_csv(outputs.csv), ply,
+            vertices)
+
+
+def _render_both(tmp_path: Path, monkeypatch, **block_kwargs):
+    pytest.importorskip("cv2")
+    from postprocessing.contact_interpolation import review_video
+    from postprocessing.contact_interpolation.review_camera import camera_from_elev_azim
+    from postprocessing.contact_interpolation.review_tasks import (
+        block_penetration_clim, render_block_video, render_stage_block_video,
+    )
+
+    columns, files, ply, vertices = _both_sources(tmp_path, **block_kwargs)
+    monkeypatch.setattr(review_video.cv2, "VideoWriter", _FrameRecorder)
+    _FrameRecorder.videos = []
+    colours = np.tile(np.array([[200, 170, 150]], np.uint8), (len(vertices), 1))
+    camera = camera_from_elev_azim(22.0, -58.0)
+    clim = block_penetration_clim(files.sidecar)
+    out = tmp_path / "videos"
+    review = render_block_video("S", "block-order-01", columns, _review_touches(), vertices,
+                                colours, camera, clim, _render_params(), out / "a.mp4",
+                                out / "a_chapters.csv", None)
+    stage, report = render_stage_block_video(
+        "S", "block-order-01", files, _review_touches(), ply, vertices, colours, camera, clim,
+        _render_params(), PARAMS, out / "b.mp4", out / "b_chapters.csv", None)
+    frames_a, frames_b = (v.frames for v in _FrameRecorder.videos)
+    return review, stage, report, frames_a, frames_b, out
+
+
+@pytest.mark.parametrize("block_kwargs", [{}, {"nan_tail_rows": 40}])
+def test_stage_source_frames_are_pixel_identical_to_the_review_source(tmp_path, monkeypatch,
+                                                                      block_kwargs):
+    """Same morph, exact coordinates: every video frame is the same image."""
+    review, stage, report, frames_a, frames_b, out = _render_both(
+        tmp_path, monkeypatch, exact_grid=True, **block_kwargs)
+    np.testing.assert_array_equal(review.sampled_rows, stage.sampled_rows)
+    assert len(frames_a) == len(frames_b) == review.n_frames > 30
+    for k, (a, b) in enumerate(zip(frames_a, frames_b)):
+        assert np.array_equal(a, b), f"frame {k} differs"
+    assert (out / "a_chapters.csv").read_bytes() == (out / "b_chapters.csv").read_bytes()
+    assert report.n_rows_interpolated > 0
+
+
+def test_stage_source_feeds_the_renderer_the_same_arrays(tmp_path):
+    """Per sampled row: status, held and shown points and depths are identical."""
+    from postprocessing.contact_interpolation.interpolation_rules import (
+        anchor_rows_from_frame_index,
+    )
+    from postprocessing.contact_interpolation.review_stage_source import stage_frame_contacts
+    from postprocessing.contact_interpolation.review_video import frame_contacts_from_cells
+
+    columns, files, _, _ = _both_sources(tmp_path, exact_grid=True)
+    rows, _ = anchor_rows_from_frame_index(columns["frame_index"], "block")
+    flags = columns["contact_points_is_interpolated"].to_numpy(bool)
+    from_cells = list(frame_contacts_from_cells(
+        original_cells=columns["contact_points"].to_numpy(object),
+        interpolated_cells=columns["contact_points_interpolated"].to_numpy(object),
+        depth_cells=columns["contact_depths_interpolated"].to_numpy(object),
+        is_interpolated=flags, anchor_rows=rows, sample_every_n_rows=3))
+    from_stage = list(stage_frame_contacts(files.interpolated, anchor_rows=rows,
+                                           is_interpolated=flags, sample_every_n_rows=3))
+    assert len(from_cells) == len(from_stage)
+    assert {f.status for f in from_stage} == {"MEASURED", "INTERPOLATED", "NOT FILLED"}
+    for a, b in zip(from_cells, from_stage):
+        assert (a.row, a.status) == (b.row, b.status)
+        for name in ("held_points", "held_depths", "shown_points", "shown_depths"):
+            x, y = getattr(a, name), getattr(b, name)
+            assert x.dtype == y.dtype == np.float64 and np.array_equal(x, y), (a.row, name)
+
+
+def test_stage_source_on_measured_offsets_differs_only_below_the_csv_precision(tmp_path):
+    """Real data: sidecar positions are not the CSV's; status and depths still agree."""
+    from postprocessing.contact_interpolation.interpolation_rules import (
+        anchor_rows_from_frame_index,
+    )
+    from postprocessing.contact_interpolation.review_stage_source import stage_frame_contacts
+    from postprocessing.contact_interpolation.review_video import frame_contacts_from_cells
+
+    columns, files, _, _ = _both_sources(tmp_path)
+    rows, _ = anchor_rows_from_frame_index(columns["frame_index"], "block")
+    flags = columns["contact_points_is_interpolated"].to_numpy(bool)
+    from_cells = frame_contacts_from_cells(
+        original_cells=columns["contact_points"].to_numpy(object),
+        interpolated_cells=columns["contact_points_interpolated"].to_numpy(object),
+        depth_cells=columns["contact_depths_interpolated"].to_numpy(object),
+        is_interpolated=flags, anchor_rows=rows, sample_every_n_rows=3)
+    from_stage = stage_frame_contacts(files.interpolated, anchor_rows=rows,
+                                      is_interpolated=flags, sample_every_n_rows=3)
+    for a, b in zip(from_cells, from_stage):
+        assert (a.row, a.status) == (b.row, b.status)
+        np.testing.assert_array_equal(a.shown_depths, b.shown_depths)
+        np.testing.assert_allclose(a.shown_points, b.shown_points, atol=0.06)
+        np.testing.assert_allclose(a.held_points, b.held_points, atol=0.06)
+
+
+def _split_row_groups(path: Path, rows_per_group: int) -> None:
+    table = pq.read_table(path)
+    pq.write_table(table, path, row_group_size=rows_per_group)
+    assert pq.ParquetFile(path).num_row_groups > 3
+
+
+def test_stage_source_streams_one_row_group_at_a_time(tmp_path, monkeypatch):
+    """Rows spanning row groups are joined, and nothing reads more than one group."""
+    from postprocessing.contact_interpolation.interpolation_rules import (
+        anchor_rows_from_frame_index,
+    )
+    from postprocessing.contact_interpolation.review_stage_source import (
+        check_stage_block, read_stage_columns, stage_frame_contacts,
+    )
+
+    columns, files, ply, vertices = _both_sources(tmp_path, exact_grid=True)
+    stage_columns = read_stage_columns(files.csv)
+    rows, _ = anchor_rows_from_frame_index(stage_columns["frame_index"], "block")
+    flags = stage_columns["contact_points_is_interpolated"].to_numpy(bool)
+
+    def frames():
+        return list(stage_frame_contacts(files.interpolated, anchor_rows=rows,
+                                         is_interpolated=flags, sample_every_n_rows=3))
+
+    whole = frames()  # the stage wrote one row group
+    _split_row_groups(files.interpolated, 5)  # most rows now span two or more groups
+    n_groups = pq.ParquetFile(files.interpolated).num_row_groups
+
+    reads = []
+    original = pq.ParquetFile.read_row_group
+
+    def one_group(self, i, *args, **kwargs):
+        table = original(self, i, *args, **kwargs)
+        reads.append((i, table.num_rows))
+        return table
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a whole-file or multi-group read")
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", one_group)
+    for name in ("read", "read_row_groups", "iter_batches"):
+        monkeypatch.setattr(pq.ParquetFile, name, forbidden)
+    monkeypatch.setattr(pq, "read_table", forbidden)
+
+    split = frames()
+    check_stage_block(files, stage_columns, rows, ply, len(vertices), PARAMS, "S block-order-01")
+    assert [i for i, _ in reads] == list(range(n_groups)) * 2  # frames pass, then check pass
+    assert max(n for _, n in reads) <= 5
+    assert len(split) == len(whole)
+    for a, b in zip(whole, split):
+        assert (a.row, a.status) == (b.row, b.status)
+        for name in ("held_points", "held_depths", "shown_points", "shown_depths"):
+            assert np.array_equal(getattr(a, name), getattr(b, name))
+
+
+def test_check_stage_block_raises_on_disagreeing_outputs(tmp_path):
+    import dataclasses
+
+    from postprocessing.contact_interpolation.interpolation_rules import (
+        anchor_rows_from_frame_index,
+    )
+    from postprocessing.contact_interpolation.review_stage_source import (
+        check_stage_block, read_stage_columns,
+    )
+
+    _, files, ply, vertices = _both_sources(tmp_path)
+    columns = read_stage_columns(files.csv)
+    rows, _ = anchor_rows_from_frame_index(columns["frame_index"], "block")
+    check_stage_block(files, columns, rows, ply, len(vertices), PARAMS, "S")  # consistent
+
+    flipped = columns.copy()
+    row = int(np.flatnonzero(flipped["contact_points_is_interpolated"])[0])
+    flipped.loc[row, "contact_points_is_interpolated"] = False
+    with pytest.raises(ValueError, match="rows interpolated"):
+        check_stage_block(files, flipped, rows, ply, len(vertices), PARAMS, "S")
+    with pytest.raises(ValueError, match="interpolation parameters"):
+        check_stage_block(files, columns, rows, ply, len(vertices),
+                          dataclasses.replace(PARAMS, k_neighbours=9), "S")
+    with pytest.raises(ValueError, match="forearm vertices|PLY given"):
+        check_stage_block(files, columns, rows, ply, len(vertices) + 1, PARAMS, "S")
+    with pytest.raises(ValueError, match="not an anchor"):
+        check_stage_block(files, columns, np.delete(rows, 1), ply, len(vertices), PARAMS,
+                          "S")
+
+
+def test_sidecar_contact_positions_are_the_distinct_sidecar_positions(tmp_path):
+    from postprocessing.contact_interpolation.review_stage_source import (
+        sidecar_contact_positions,
+    )
+
+    _, parquet, _, _ = build_block(tmp_path)
+    table = pq.read_table(parquet).to_pandas()
+    expected = np.unique(table[["x", "y", "z"]].to_numpy(np.float32), axis=0).astype(np.float64)
+    _split_row_groups(parquet, 2)
+    np.testing.assert_array_equal(sidecar_contact_positions(parquet), expected)
+
+
+def _review_script(monkeypatch):
+    """The review workflow script, with the stubbed ``utils`` root filled in (conftest)."""
+    import importlib.util
+
+    utils = sys.modules["utils"]
+    for attribute in ("DagConfigHandler", "TaskExecutor", "path_tools"):
+        monkeypatch.setattr(utils, attribute, object(), raising=False)
+    spec = importlib.util.spec_from_file_location("_ci_review_decision39",
+                                                  SCRIPTS_DIR / "contact_interpolation_review.py")
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "_ci_review_decision39", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_pipeline_stage_source_needs_the_interpolation_task_off(monkeypatch):
+    from types import SimpleNamespace
+
+    review = _review_script(monkeypatch)
+    on = SimpleNamespace(tasks={"interpolate_contacts": {"enabled": True},
+                                "render_review_videos": {"depends_on": []}})
+    dependent = SimpleNamespace(tasks={"interpolate_contacts": {"enabled": False},
+                                       "render_review_videos": {
+                                           "depends_on": ["interpolate_contacts"]}})
+    off = SimpleNamespace(tasks={"interpolate_contacts": {"enabled": False},
+                                 "render_review_videos": {"depends_on": []}})
+    with pytest.raises(ValueError, match="enabled to false"):
+        review.require_source_tasks(on, "pipeline_stage")
+    with pytest.raises(ValueError, match="depends_on"):
+        review.require_source_tasks(dependent, "pipeline_stage")
+    review.require_source_tasks(off, "pipeline_stage")
+    review.require_source_tasks(on, "review_interpolation")
+
+
+def test_pipeline_stage_source_resolves_the_stage_files(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    review = _review_script(monkeypatch)
+    session = "2099-01-01_ST99-01"
+    merged = tmp_path / "3_merged" / session
+    config = SimpleNamespace(
+        session_id=session, block_id="block-order-01", session_merged_output_dir=merged,
+        video_primary_output_dir=tmp_path / "1_primary",
+        source_video=Path(f"{session}_semicontrolled_block-order01_kinect.mkv"))
+    (merged / "forearm_rf_centered").mkdir(parents=True)
+    ply = merged / "forearm_rf_centered" / f"{session}_forearm.ply"
+    ply.write_bytes(b"ply")
+    stage = merged / "blocks_contact_interpolated"
+    stage.mkdir()
+    stem = f"{session}_semicontrolled_block-order-01"
+    names = [f"{stem}_merged_data_pca-xyz.csv", f"{stem}_contact_depth_field_pca-xyz.parquet",
+             f"{stem}_contact_depth_field_interpolated_pca-xyz.parquet",
+             f"{stem}_merged_data_pca-xyz_interpolation_report.json"]
+    for name in names:
+        (stage / name).write_bytes(b"")
+
+    inputs = review.resolve_session_inputs(session, [config], "rf_centered", False,
+                                           "pipeline_stage")
+    (block,) = inputs.blocks
+    assert inputs.forearm_ply == ply
+    assert [p.name for p in block.stage.as_list()] == names
+    assert (block.csv, block.parquet) == (stage / names[0], stage / names[1])
+    assert inputs.output_dir == merged / "contact_interpolation_review"
+
+    with pytest.raises(ValueError, match="source_stage"):
+        review.resolve_session_inputs(session, [config], "pca_calibrated", False,
+                                      "pipeline_stage")
+    (stage / names[3]).unlink()
+    with pytest.raises(FileNotFoundError, match="interpolation_report.json"):
+        review.resolve_session_inputs(session, [config], "rf_centered", False, "pipeline_stage")
+
+
+def test_shipped_review_yaml_declares_its_source():
+    from ruamel.yaml import YAML
+
+    config = YAML(typ="rt").load(REVIEW_YAML.read_text(encoding="utf-8"))
+    assert config["parameters"]["source"] == "review_interpolation"

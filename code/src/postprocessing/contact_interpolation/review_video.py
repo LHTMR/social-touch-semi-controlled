@@ -72,7 +72,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -374,6 +374,93 @@ class RenderedVideo:
     penetration_clim_mm: Tuple[float, float]  # the colour range drawn (depth mode)
 
 
+@dataclass(frozen=True)
+class FrameContacts:
+    """What one video frame shows in its two point panels.
+
+    ``row`` is the sampled block row. ``held_points`` / ``held_depths`` are the
+    contacts of the last anchor at or before it, with their measured signed
+    depths (mm); ``shown_points`` / ``shown_depths`` those of the interpolated
+    panel; ``status`` is one of :data:`BADGES`. Points are (N, 3) float64,
+    depths (N,) float64, one depth per point.
+    """
+
+    row: int
+    held_points: np.ndarray
+    held_depths: np.ndarray
+    shown_points: np.ndarray
+    shown_depths: np.ndarray
+    status: str
+
+
+def frame_contacts_from_cells(
+    *,
+    original_cells: Sequence,
+    interpolated_cells: Sequence,
+    depth_cells: Sequence,
+    is_interpolated: Sequence[bool],
+    anchor_rows: np.ndarray,
+    sample_every_n_rows: int,
+) -> Iterator[FrameContacts]:
+    """The frames of :func:`render_block_review`, from the review harness's string cells.
+
+    Review source ``review_interpolation``. The cells are parsed once, up
+    front, as before the frame source was split out; the arguments are those
+    of :func:`render_block_review`.
+    """
+    anchor_rows = np.asarray(anchor_rows, dtype=np.int64)
+    rows = aligned_sample_rows(anchor_rows, sample_every_n_rows)
+    flags = np.asarray(is_interpolated, dtype=bool)
+
+    # Held original: parsed once per anchor, with the anchor's measured depths.
+    labels = [f"row {r}" for r in anchor_rows.tolist()]
+    coords, offsets = parse_contact_point_cells([original_cells[r] for r in anchor_rows], labels)
+    held_depth, held_depth_offsets = parse_depth_cells([depth_cells[r] for r in anchor_rows],
+                                                       labels)
+    _require_same_counts(offsets, held_depth_offsets, anchor_rows, "held original")
+
+    # Interpolated panel: anchor cell, filled cell or nothing.
+    anchor_set = set(anchor_rows.tolist())
+    status_of: List[str] = []
+    shown_cells: List[str] = []
+    shown_depth_cells: List[str] = []
+    for r in rows.tolist():
+        cell, depth_cell = interpolated_cells[r], depth_cells[r]
+        if r in anchor_set:
+            if flags[r]:
+                raise ValueError(f"row {r} is an anchor but flagged as interpolated")
+            status_of.append("MEASURED")
+        elif flags[r]:
+            status_of.append("INTERPOLATED")
+        else:
+            for value in (cell, depth_cell):
+                if isinstance(value, str):
+                    raise ValueError(f"row {r} carries {value!r} but is not flagged as "
+                                     "interpolated")
+            status_of.append("NOT FILLED")
+            cell, depth_cell = "[]", "[]"
+        shown_cells.append(cell)
+        shown_depth_cells.append(depth_cell)
+    row_labels = [f"row {r}" for r in rows]
+    shown_coords, shown_offsets = parse_contact_point_cells(shown_cells, row_labels)
+    shown_depths, shown_depth_offsets = parse_depth_cells(shown_depth_cells, row_labels)
+    _require_same_counts(shown_offsets, shown_depth_offsets, rows, "interpolated")
+
+    def frames() -> Iterator[FrameContacts]:
+        for k, r in enumerate(rows.tolist()):
+            held_k = int(np.searchsorted(anchor_rows, r, side="right")) - 1
+            yield FrameContacts(
+                row=r,
+                held_points=coords[offsets[held_k]:offsets[held_k + 1]],
+                held_depths=held_depth[held_depth_offsets[held_k]:held_depth_offsets[held_k + 1]],
+                shown_points=shown_coords[shown_offsets[k]:shown_offsets[k + 1]],
+                shown_depths=shown_depths[shown_depth_offsets[k]:shown_depth_offsets[k + 1]],
+                status=status_of[k],
+            )
+
+    return frames()
+
+
 def render_block_review(
     out_path: Path,
     *,
@@ -431,51 +518,61 @@ def render_block_review(
         RuntimeError: if the video cannot be opened for writing.
     """
     anchor_rows = np.asarray(anchor_rows, dtype=np.int64)
+    if not len(anchor_rows) == len(anchor_frames) == len(anchor_labels):
+        raise ValueError(f"{len(anchor_rows)} anchor rows, {len(anchor_frames)} frame indices "
+                         f"and {len(anchor_labels)} labels")
+    frames = frame_contacts_from_cells(
+        original_cells=original_cells, interpolated_cells=interpolated_cells,
+        depth_cells=depth_cells, is_interpolated=is_interpolated, anchor_rows=anchor_rows,
+        sample_every_n_rows=params.sample_every_n_rows)
+    return render_review_frames(
+        out_path, frames=frames, time_s=time_s, anchor_rows=anchor_rows,
+        anchor_frames=anchor_frames, anchor_labels=anchor_labels,
+        forearm_vertices=forearm_vertices, forearm_colours_rgb=forearm_colours_rgb,
+        camera=camera, penetration_clim_mm=penetration_clim_mm, block_line=block_line,
+        params=params, rgb_frame=rgb_frame)
+
+
+def render_review_frames(
+    out_path: Path,
+    *,
+    frames: Iterable[FrameContacts],
+    time_s: Sequence[float],
+    anchor_rows: np.ndarray,
+    anchor_frames: np.ndarray,
+    anchor_labels: Sequence[str],
+    forearm_vertices: np.ndarray,
+    forearm_colours_rgb: np.ndarray,
+    camera: ReviewCamera,
+    penetration_clim_mm: Tuple[float, float],
+    block_line: str,
+    params: RenderParams,
+    rgb_frame: Optional[Callable[[int], np.ndarray]],
+) -> RenderedVideo:
+    """Draw and encode the video of one block from its per-frame contacts.
+
+    ``frames`` gives one :class:`FrameContacts` per sampled row
+    (:func:`aligned_sample_rows` of ``anchor_rows``), in that order. It is
+    consumed one frame at a time, so a streamed source keeps memory bounded.
+    Where the contacts come from is the caller's business
+    (:func:`frame_contacts_from_cells`, or the pipeline stage's outputs,
+    ``review_stage_source``). The other arguments are those of
+    :func:`render_block_review`.
+
+    Raises:
+        ValueError: if ``frames`` yields a row other than the next sampled
+            row, too few or too many frames, points and depths of different
+            lengths or an unknown status; and as :func:`render_block_review`.
+        RuntimeError: if the video cannot be opened for writing.
+    """
+    anchor_rows = np.asarray(anchor_rows, dtype=np.int64)
     anchor_frames = np.asarray(anchor_frames, dtype=np.int64)
     if not len(anchor_rows) == len(anchor_frames) == len(anchor_labels):
         raise ValueError(f"{len(anchor_rows)} anchor rows, {len(anchor_frames)} frame indices "
                          f"and {len(anchor_labels)} labels")
     rows = aligned_sample_rows(anchor_rows, params.sample_every_n_rows)
-    flags = np.asarray(is_interpolated, dtype=bool)
     times = np.asarray(time_s, dtype=np.float64)
     clim = validate_colour_range(penetration_clim_mm)
-
-    # Held original: parsed once per anchor, with the anchor's measured depths.
-    labels = [f"row {r}" for r in anchor_rows.tolist()]
-    coords, offsets = parse_contact_point_cells([original_cells[r] for r in anchor_rows], labels)
-    held_depth, held_depth_offsets = parse_depth_cells([depth_cells[r] for r in anchor_rows],
-                                                       labels)
-    _require_same_counts(offsets, held_depth_offsets, anchor_rows, "held original")
-    held = [coords[offsets[k]:offsets[k + 1]] for k in range(len(anchor_rows))]
-    held_depths = [held_depth[held_depth_offsets[k]:held_depth_offsets[k + 1]]
-                   for k in range(len(anchor_rows))]
-
-    # Interpolated panel: anchor cell, filled cell or nothing.
-    anchor_set = set(anchor_rows.tolist())
-    status_of: List[str] = []
-    shown_cells: List[str] = []
-    shown_depth_cells: List[str] = []
-    for r in rows.tolist():
-        cell, depth_cell = interpolated_cells[r], depth_cells[r]
-        if r in anchor_set:
-            if flags[r]:
-                raise ValueError(f"row {r} is an anchor but flagged as interpolated")
-            status_of.append("MEASURED")
-        elif flags[r]:
-            status_of.append("INTERPOLATED")
-        else:
-            for value in (cell, depth_cell):
-                if isinstance(value, str):
-                    raise ValueError(f"row {r} carries {value!r} but is not flagged as "
-                                     "interpolated")
-            status_of.append("NOT FILLED")
-            cell, depth_cell = "[]", "[]"
-        shown_cells.append(cell)
-        shown_depth_cells.append(depth_cell)
-    row_labels = [f"row {r}" for r in rows]
-    shown_coords, shown_offsets = parse_contact_point_cells(shown_cells, row_labels)
-    shown_depths, shown_depth_offsets = parse_depth_cells(shown_depth_cells, row_labels)
-    _require_same_counts(shown_offsets, shown_depth_offsets, rows, "interpolated")
 
     forearm = np.asarray(forearm_vertices, dtype=np.float64)
     forearm_rgb = np.asarray(forearm_colours_rgb)
@@ -508,8 +605,22 @@ def render_block_review(
     colour_bar: Optional[np.ndarray] = None
     current_label = None
     writer: Optional[cv2.VideoWriter] = None
+    frame_iter = iter(frames)
     try:
         for k, r in enumerate(rows.tolist()):
+            contacts = next(frame_iter, None)
+            if contacts is None:
+                raise ValueError(f"the frame source ended after {k} of {n_frames} frames")
+            if contacts.row != r:
+                raise ValueError(f"frame {k}: the frame source gave row {contacts.row}, "
+                                 f"the sampled row is {r}")
+            if contacts.status not in BADGES:
+                raise ValueError(f"row {r}: unknown status {contacts.status!r}")
+            for what, points, depths in (("held", contacts.held_points, contacts.held_depths),
+                                         ("shown", contacts.shown_points, contacts.shown_depths)):
+                if len(points) != len(depths):
+                    raise ValueError(f"row {r}: {len(points)} {what} point(s) but "
+                                     f"{len(depths)} depth(s)")
             held_k = int(np.searchsorted(anchor_rows, r, side="right")) - 1
             frame_index = int(anchor_frames[held_k])
             if anchor_labels[held_k] != current_label:  # new touch: clear trails
@@ -519,18 +630,17 @@ def render_block_review(
                 colours_right.reset()
 
             left = trail_left.copy()
-            pts = held[held_k]
+            pts = contacts.held_points
             _draw_contacts(left, pts, view, colours_left(pts),
-                           penetration_colours(held_depths[held_k], clim), params.colour_by)
+                           penetration_colours(contacts.held_depths, clim), params.colour_by)
             _title(left, "HELD ORIGINAL (last Kinect frame)")
             _draw_points(trail_left, pts, view, TRAIL_COLOR, 1)
 
             right = trail_right.copy()
-            pts = shown_coords[shown_offsets[k]:shown_offsets[k + 1]]
-            depths = shown_depths[shown_depth_offsets[k]:shown_depth_offsets[k + 1]]
+            pts = contacts.shown_points
             _draw_contacts(right, pts, view, colours_right(pts),
-                           penetration_colours(depths, clim), params.colour_by)
-            _title(right, f"INTERPOLATED ({status_of[k].lower()})")
+                           penetration_colours(contacts.shown_depths, clim), params.colour_by)
+            _title(right, f"INTERPOLATED ({contacts.status.lower()})")
             _draw_points(trail_right, pts, view, TRAIL_COLOR, 1)
 
             separator = np.full((PANEL, 4, 3), 90, np.uint8)
@@ -542,7 +652,7 @@ def render_block_review(
             body = np.hstack(panels)
             status = (f"t = {times[r]:.3f} s   Kinect frame {frame_index}   row {r}   "
                       f"video {k / params.playback_fps:.1f} s ({k + 1}/{n_frames})   {slowmo}")
-            header = _header(body.shape[1], [block_line, current_label, status], status_of[k])
+            header = _header(body.shape[1], [block_line, current_label, status], contacts.status)
             parts = [header, body]
             if bar is not None:
                 if colour_bar is None or colour_bar.shape[1] != body.shape[1]:
@@ -557,6 +667,8 @@ def render_block_review(
                 if not writer.isOpened():
                     raise RuntimeError(f"cannot open {out_path} for writing (mp4v)")
             writer.write(image)
+        if next(frame_iter, None) is not None:
+            raise ValueError(f"the frame source holds more than the {n_frames} sampled rows")
     finally:
         if writer is not None:
             writer.release()
