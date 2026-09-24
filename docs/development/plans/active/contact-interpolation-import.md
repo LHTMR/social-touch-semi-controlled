@@ -424,12 +424,13 @@ code/tests/test_contact_interpolation.py
 **Completed:** 2026-09-24 (first run interrupted after 8 of 11 sessions; resumed at 3876e32, all 11 verified)
 **Goal:** The 11 `valid_configs_ST*` sessions of the postprocess DAG YAML (Decision S; list unchanged) have `blocks_contact_interpolated/`, the session interpolated parquet and a refreshed aggregated CSV.
 
-> **Decision 54 (2026-09-24): a full recompute is required.** The outputs of the run below predate the within-touch gap rule, `in_valid_touch` and `touch_id` (block parquet v2, session v1), and the new readers refuse them. Rerun `interpolate_contacts_on_forearm` with `force_processing: true` for all 11 sessions (99 blocks), then `aggregate_session`, then re-render the review videos. The results table below describes the pre-Decision 54 outputs.
+> **Decision 54 (2026-09-24): a full recompute is required.** The outputs of the run below predate the within-touch gap rule, `in_valid_touch` and `touch_id` (block parquet v2, session v1), and the new readers refuse them. Rerun `interpolate_contacts_on_forearm` with `force_processing: true` for all 11 sessions (99 blocks), then `aggregate_session`, then re-render the review videos. **Done 2026-09-24 (task 6.6):** the results table below describes the within-touch outputs; the pre-Decision 54 (touch-agnostic) totals are kept in the comparison table under it.
 
 - [x] 6.1 Prerequisite (Decision T): the RF-passthrough copies in `center_on_receptive_field.py` use `shutil.copyfile`, so the passthrough sessions are no longer stale on every run. Test `test_rf_passthrough_outputs_are_not_older_than_inputs` (fails on the `copy2` code, passes on the fix).
 - [x] 6.2 Check free disk space against the Phase 5 size estimate: F: has 722 GB free (2026-09-23); the 11 sessions need an estimated 32–39 GB (measured sidecars 0.73 GB × 20–25 for the block parquets, the same again for the session parquets, plus the CSV and sidecar copies, 1.8 GB + 0.7 GB). ST16-05 alone is 11–13 GB.
 - [x] 6.3 Run `postprocess_workflow_kinect_auto.py` with the shipped DAG YAML; confirm in the log which stages ran. First run 2026-09-23 22:13 → 2026-09-24 ~04:26 (at 010dac6), stopped by Claude Code's memory-pressure reaper during ST16-05 block 12, after ST13-01, ST13-02, ST13-03, ST14-01, ST14-02, ST14-04, ST16-02, ST16-03 and ST16-05 blocks 01–11. **Resumed 2026-09-24 05:04 → 09:41 (4 h 37 min, exit 0) at 3876e32:** ST16-05 blocks 12–16 and aggregate, ST18-01 and ST18-04. In both runs every stage up to and including `center_on_receptive_field` logged up to date; only `interpolate_contacts_on_forearm` and `aggregate_session` ran, and in the resume only for the missing blocks and the three unfinished sessions.
 - [x] 6.4 Check each session's reports (`gap_counts`, `no_nerve_time_*`, ST14-02 block 01 zero head of 360 rows) and read back every parquet with its reader. **All 11 sessions, 99 blocks, passed** (`scratchpad/pipeline/verify_phase6.py`, `verify_<sid>.json`, re-run for all 11 after the resume). ST14-02 block 01: span rows 360–71 953 of 73 100, so the head is 360 rows and the tail 1 146 (`no_nerve_time_rows` 1 506, anchors 45).
+- [x] 6.6 Decision 54 recompute. `interpolate_contacts_on_forearm` with `force_processing: true` (scratch copy of the shipped DAG YAML, that one line changed; `scratchpad/final/postprocess_force_interp.yaml`) at 23f4382, 2026-09-24 10:10 → 13:40 (3 h 30 min wall, 3.32 h of stage `runtime_s`, exit 0), log `scratchpad/final/recompute.log`. The guarded read-only preflight (`preflight_all.py`, copy in `scratchpad/final/`) found every stage through `center_on_receptive_field` up to date in all 11 sessions, and the log confirms it (11 × forearm source, ICP, dedup, PCA, RF centring; 99 × projection up to date); `interpolate_contacts_on_forearm` ran for 99/99 blocks and `aggregate_session` for 11/11. **All 11 sessions, 99 blocks, passed** `scratchpad/final/verify_final.py` (0 failures). Then the max-speed review videos of all 11 sessions were re-rendered from the new outputs (see Phase 6 notes).
 - [ ] 6.5 Tick the Phase 6 success criterion; move the plan to `completed/` when Basil accepts.
 
 **Phase 6 notes:**
@@ -437,6 +438,7 @@ code/tests/test_contact_interpolation.py
 - **The RF passthrough outputs were rewritten once, on 2026-09-23 22:06–22:08,** by a first version of the preflight whose patch of `should_process_task` missed the stage modules (the `_5_postprocessing` package rebinds the module names to the functions). For the 7 `no_cluster_found` sessions the real check returned stale and the stage ran with the Decision T code: 60 block CSVs, 60 sidecars, 7 forearm PLYs and 7 `rf_center_origin.json` were rewritten, byte-identical to their `blocks_pca_calibrated/` / `forearm_pca_calibrated/` sources (checked). This is the one re-run Decision T predicts; `center_on_receptive_field` is now up to date in all 11 sessions. Side effect: the review harness's ST13-01 outputs (`contact_interpolation_review/`, finished 21:41) now have older mtimes than their `blocks_rf_centered/` inputs, so a later review run re-interpolates and re-renders ST13-01 unless its outputs are kept deliberately.
 
 - **Phase 6 run (2026-09-23 22:13 → 2026-09-24 ~04:26, 6 h 13 min, interrupted).** The command was `postprocess_workflow_kinect_auto.py --dag-config configs/postprocess_workflow_kinect_auto_dag.yaml` at 010dac6, with the log at `scratchpad/pipeline/phase6_run.log`. Guard A was re-checked just before the run with the read-only preflight (every stage patched through `sys.modules`, `clean_task_outputs` raising): all 11 sessions were up to date through `center_on_receptive_field`, `interpolate_contacts_on_forearm` would run for 99/99 blocks, and `aggregate_session` would run after it. The harness killed the run for low system memory right after ST16-05 block 12 (5.15 M sidecar rows, 2 623 gaps, 84 810 filled rows) had logged its gap counts, before its outputs were written. Blocks 12–16 have no output files and no `.partial` left behind. The ST16-05, ST18-01 and ST18-04 aggregated CSVs are still the 2026-08-19 ones, from before interpolation. A re-run skips everything already written and resumes at ST16-05 block 12. That block and ST18-01 (the largest sidecars) are the likely memory peaks: for comparison, block 04 took 47 min and produced 115 M parquet rows.
+- **Max-speed review video set (Decision 54 outputs, 2026-09-24 13:44 → 14:59, exit 0).** `contact_interpolation_review.py` with a scratch copy of the review YAML at 23f4382 (`scratchpad/final/review_max_11sessions.yaml`: `source: pipeline_stage`, `touch_filter.speed: session_max`, the 11 `valid_configs_*` sessions, `interpolate_contacts` disabled, render `depends_on: []` and `force_processing: true`): **11 sessions, 99 blocks → 26 videos (73 blocks skipped with `skip_reason` "no touch at session max speed"), 2 118 touches, 79.0 min, 2.01 GB.** Session max speeds: 24 cm/s (ST13-01, ST13-03, ST14-02, ST16-02, ST16-05, ST18-01), 18 cm/s (ST13-02, ST14-01, ST14-04, ST18-04), 9 cm/s (ST16-03). Every video opens (first and last frame), its duration matches the index, its chapters CSV exists, and it is newer than the recompute; the 84 full-block review files are unchanged (`scratchpad/final/verify_max11.py`). Peak RSS 1.81 GB. The earlier 9-session max-speed render (from the pre-Decision 54 outputs) was stopped at ST16-05 block 11 and superseded; its partial block-11 mp4 was moved to `scratchpad/final/partial/`.
 - **Verification** (`verify_phase6.py`, read-only), per block:
   - The CSV equals the input line by line, plus `,<flag>`, and its columns are the input's plus `contact_points_is_interpolated`.
   - The `contact_points` column has the same SHA-256 as the input, and the row count equals `blocks_rf_centered`.
@@ -448,25 +450,48 @@ code/tests/test_contact_interpolation.py
   - The session parquet row count equals the sum of the block parquets. It reads back with `read_session_depth_field` at ≤ 60 M rows; above that, the reader's metadata, column and dtype checks run batch by batch, because a pandas load of 250 M+ rows does not fit in RAM.
   - The PLY copy is byte-identical to `forearm_rf_centered/`.
 
-  Every check passed for every session and block listed below.
-- **Results.** Gap reasons are onset / offset / frame_skip / no_contact. Block parquet GB is the total of the block parquets. Runtime is the total of the reports' `runtime_s`.
+  Every check passed for every session and block of the pre-Decision 54 outputs.
+- **Results (Decision 54 recompute, `touch_scope: within_touch`, 2026-09-24 at 23f4382).** Gap reasons are onset / offset / frame_skip / no_contact; `touch_boundary` (Decision 54) is listed on its own. Block parquet GB is the total of the block parquets. Runtime is the total of the reports' `runtime_s`. Block parquet schema v3, session schema v2 (checked on all 99 + 11 files; no older version remains).
 
-| Session | blocks | rows | rows interpolated | gaps filled | gap reasons | empty_share_single_vertex | no_nerve_time rows / anchors | interp. parquet rows | block parquet GB | session parquet GB | runtime |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| ST13-01 | 4 | 354 865 | 206 088 | 6 374 | 352 / 353 / 0 / 3 540 | 619 | 799 / 23 | 24 990 875 | 0.24 | 0.24 | 4.4 min |
-| ST13-02 | 8 | 455 764 | 233 122 | 7 210 | 152 / 151 / 0 / 6 050 | 230 | 3 477 / 102 | 42 200 739 | 0.38 | 0.38 | 6.9 min |
-| ST13-03 | 10 | 642 596 | 298 512 | 9 232 | 283 / 280 / 0 / 9 359 | 517 | 3 916 / 114 | 76 075 890 | 0.69 | 0.69 | 12.0 min |
-| ST14-01 | 9 | 495 297 | 243 951 | 7 545 | 224 / 221 / 0 / 6 688 | 345 | 5 804 / 172 | 77 656 540 | 0.71 | 0.71 | 14.1 min |
-| ST14-02 | 6 | 495 666 | 317 224 | 9 811 | 327 / 321 / 0 / 4 326 | 935 | 2 662 / 79 | 154 723 575 | 1.47 | 1.48 | 35.4 min |
-| ST14-04 | 3 | 157 633 | 70 299 | 2 174 | 115 / 115 / 0 / 2 076 | 83 | 8 249 / 246 | 17 052 063 | 0.16 | 0.16 | 3.1 min |
-| ST16-02 | 15 | 950 896 | 469 630 | 14 525 | 329 / 326 / 0 / 13 118 | 694 | 7 285 / 214 | 249 462 662 | 2.30 | 2.30 | 57.0 min |
-| ST16-03 | 5 | 276 498 | 130 500 | 4 036 | 61 / 61 / 0 / 4 089 | 125 | 1 458 / 43 | 36 012 775 | 0.33 | 0.33 | 6.0 min |
-| ST16-05 | 16 | 1 296 462 | 736 663 | 22 783 | 941 / 930 / 0 / 14 207 | 2 434 | 553 / 16 | 565 244 558 | 5.64 | 5.66 | 239.4 min |
-| ST18-01 | 16 | 1 267 962 | 783 327 | 24 227 | 762 / 751 / 0 / 12 225 | 2 480 | 1 963 / 58 | 155 161 148 | 1.35 | 1.36 | 145.2 min |
-| ST18-04 | 7 | 404 698 | 172 561 | 5 337 | 118 / 116 / 0 / 6 495 | 210 | 2 311 / 68 | 54 298 905 | 0.50 | 0.50 | 6.5 min |
-| **Total (11)** | **99** | **6 798 337** | **3 661 877** | **113 254** | **3 664 / 3 625 / 0 / 82 173** | **8 672** | **38 477 / 1 135** | **1 452 879 730** | **13.76** | **13.80** | **8.83 h** |
+| Session | blocks | rows | rows interpolated | gaps filled | touch_boundary | onset / offset / frame_skip / no_contact | empty_share_single_vertex | no_nerve_time rows / anchors | interp. parquet rows | block parquet GB | session parquet GB | runtime |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ST13-01 | 4 | 354 865 | 162 496 | 5 026 | 1 348 | 352 / 353 / 0 / 3 540 | 531 | 799 / 23 | 21 089 388 | 0.21 | 0.21 | 3.2 min |
+| ST13-02 | 8 | 455 764 | 221 383 | 6 847 | 363 | 152 / 151 / 0 / 6 050 | 216 | 3 477 / 102 | 40 753 246 | 0.37 | 0.37 | 4.6 min |
+| ST13-03 | 10 | 642 596 | 257 963 | 7 978 | 1 254 | 283 / 280 / 0 / 9 359 | 479 | 3 916 / 114 | 62 813 102 | 0.57 | 0.58 | 7.9 min |
+| ST14-01 | 9 | 495 297 | 200 368 | 6 197 | 1 348 | 224 / 221 / 0 / 6 688 | 286 | 5 804 / 172 | 63 274 856 | 0.57 | 0.57 | 11.5 min |
+| ST14-02 | 6 | 495 666 | 216 796 | 6 705 | 3 106 | 327 / 321 / 0 / 4 326 | 605 | 2 662 / 79 | 67 000 784 | 0.63 | 0.64 | 22.6 min |
+| ST14-04 | 3 | 157 633 | 53 837 | 1 665 | 509 | 115 / 115 / 0 / 2 076 | 82 | 8 249 / 246 | 11 451 882 | 0.11 | 0.11 | 1.6 min |
+| ST16-02 | 15 | 950 896 | 421 299 | 13 030 | 1 495 | 329 / 326 / 0 / 13 118 | 614 | 7 285 / 214 | 230 834 279 | 2.12 | 2.14 | 35.2 min |
+| ST16-03 | 5 | 276 498 | 126 844 | 3 923 | 113 | 61 / 61 / 0 / 4 089 | 124 | 1 458 / 43 | 35 514 188 | 0.32 | 0.32 | 4.0 min |
+| ST16-05 | 16 | 1 296 462 | 552 321 | 17 082 | 5 701 | 941 / 930 / 0 / 14 207 | 1 905 | 553 / 16 | 341 003 005 | 3.31 | 3.32 | 77.1 min |
+| ST18-01 | 16 | 1 267 962 | 553 406 | 17 116 | 7 111 | 762 / 751 / 0 / 12 225 | 1 893 | 1 963 / 58 | 123 770 186 | 1.08 | 1.08 | 25.5 min |
+| ST18-04 | 7 | 404 698 | 152 393 | 4 713 | 624 | 118 / 116 / 0 / 6 495 | 194 | 2 311 / 68 | 49 638 435 | 0.45 | 0.46 | 5.9 min |
+| **Total (11)** | **99** | **6 798 337** | **2 919 106** | **90 282** | **22 972** | **3 664 / 3 625 / 0 / 82 173** | **6 929** | **38 477 / 1 135** | **1 047 143 351** | **9.75** | **9.79** | **3.32 h** |
 
-  ST14-04 equals the smoke run (157 633 aggregated rows, 17.05 M parquet rows). `frame_skip` is 0 in every block. The 32 WARNINGs in the log are all the Decision J/P "rows without a nerve time" message, one per block with a head or tail (ST13-01 1, ST13-02 4, ST13-03 6, ST14-01 6, ST14-02 2, ST14-04 3, ST16-02 7, ST16-03 2, ST16-05 1). There is no other warning, error or traceback.
+  **Comparison with the pre-Decision 54 (touch-agnostic) outputs** (the Phase 6 run and resume at 010dac6 / 3876e32: 3 661 877 rows interpolated, 113 254 gaps filled over 11 sessions). onset, offset, frame_skip, no_contact and `no_nerve_time_*` are unchanged in every session; in every session the earlier filled count equals filled + `touch_boundary`, so no gap is filled now that was not filled before.
+
+| Session | rows interpolated before → after | change | gaps filled before → after | touch_boundary | before = after + touch_boundary | parquet rows before → after | block parquet GB before → after | runtime before → after |
+|---|---|---|---|---|---|---|---|---|
+| ST13-01 | 206 088 → 162 496 | -21.2 % | 6 374 → 5 026 | 1 348 | yes | 24 990 875 → 21 089 388 | 0.24 → 0.21 | 4.4 → 3.2 min |
+| ST13-02 | 233 122 → 221 383 | -5.0 % | 7 210 → 6 847 | 363 | yes | 42 200 739 → 40 753 246 | 0.38 → 0.37 | 6.9 → 4.6 min |
+| ST13-03 | 298 512 → 257 963 | -13.6 % | 9 232 → 7 978 | 1 254 | yes | 76 075 890 → 62 813 102 | 0.69 → 0.57 | 12.0 → 7.9 min |
+| ST14-01 | 243 951 → 200 368 | -17.9 % | 7 545 → 6 197 | 1 348 | yes | 77 656 540 → 63 274 856 | 0.71 → 0.57 | 14.1 → 11.5 min |
+| ST14-02 | 317 224 → 216 796 | -31.7 % | 9 811 → 6 705 | 3 106 | yes | 154 723 575 → 67 000 784 | 1.47 → 0.63 | 35.4 → 22.6 min |
+| ST14-04 | 70 299 → 53 837 | -23.4 % | 2 174 → 1 665 | 509 | yes | 17 052 063 → 11 451 882 | 0.16 → 0.11 | 3.1 → 1.6 min |
+| ST16-02 | 469 630 → 421 299 | -10.3 % | 14 525 → 13 030 | 1 495 | yes | 249 462 662 → 230 834 279 | 2.30 → 2.12 | 57.0 → 35.2 min |
+| ST16-03 | 130 500 → 126 844 | -2.8 % | 4 036 → 3 923 | 113 | yes | 36 012 775 → 35 514 188 | 0.33 → 0.32 | 6.0 → 4.0 min |
+| ST16-05 | 736 663 → 552 321 | -25.0 % | 22 783 → 17 082 | 5 701 | yes | 565 244 558 → 341 003 005 | 5.64 → 3.31 | 239.4 → 77.1 min |
+| ST18-01 | 783 327 → 553 406 | -29.4 % | 24 227 → 17 116 | 7 111 | yes | 155 161 148 → 123 770 186 | 1.35 → 1.08 | 145.2 → 25.5 min |
+| ST18-04 | 172 561 → 152 393 | -11.7 % | 5 337 → 4 713 | 624 | yes | 54 298 905 → 49 638 435 | 0.50 → 0.45 | 6.5 → 5.9 min |
+| **Total (11)** | **3 661 877 → 2 919 106** | **-20.3 %** | **113 254 → 90 282** | **22 972** | **yes** | **1 452 879 730 → 1 047 143 351** | **13.76 → 9.75** | **8.83 → 3.32 h** |
+
+  Verification (`scratchpad/final/verify_final.py`, read-only; adapted from `verify_phase6.py`; block parquets streamed row group by row group, session parquets batch by batch): every earlier check, plus: the CSV equals the input line by line with `,<flag>,<in_valid_touch>` appended; `in_valid_touch` equals `single_touch_id` carried forward (0 before the first anchor) on every row; no interpolated row has `in_valid_touch` 0; every parquet entry's `touch_id` equals its row's `in_valid_touch` and no filled entry has `touch_id` 0; the report's `n_rows_in_valid_touch` and `touch_scope: within_touch`; `gap_counts` (report, parquet metadata, session `blocks` metadata) holds `touch_boundary`; the session parquet's per-block entries, filled entries and `touch_id` sum equal the block parquets'; the aggregated CSV's `in_valid_touch` > 0 count equals the blocks'; `blocks_contact_interpolated/` holds exactly the 4 × 99 expected files, all newer than the recompute start.
+
+  The recompute log has 37 WARNINGs, all the Decision J/P "rows without a nerve time" message (the same 37 blocks as the pre-Decision 54 run and resume), and no error, traceback or FAILED stage. Memory (psutil RSS, `scratchpad/final/recompute_mem.log`): peak **3.47 GB** (12:51, ST16-05); system available RAM never below 17.3 GB (13:25, with other work on the machine). The monitor itself crashed at ~10:36 (a psutil `OSError` outside its try) and was restarted at 11:11, so 10:36–11:11 (end of ST14-01 to ST16-02 block 03) has no sample.
+
+  **Pre-Decision 54 notes** (the run below, touch-agnostic outputs, now replaced):
+
+  Pre-Decision 54: ST14-04 equals the smoke run (157 633 aggregated rows, 17.05 M parquet rows). `frame_skip` is 0 in every block. The 32 WARNINGs in the log are all the Decision J/P "rows without a nerve time" message, one per block with a head or tail (ST13-01 1, ST13-02 4, ST13-03 6, ST14-01 6, ST14-02 2, ST14-04 3, ST16-02 7, ST16-03 2, ST16-05 1). There is no other warning, error or traceback.
   The resume log (`scratchpad/pipeline/phase6_resume.log`) has 5 more, the same message (ST18-01 blocks 02 and 12; ST18-04 blocks 01, 02, 03), so 37 over the whole of Phase 6; ST16-05 blocks 12–16 have none. No traceback, no FAILED stage, exit code 0. ST18-01 has no blocks 09–10 and ST18-04 no block 04 among the resolved block configs (16 and 7 blocks, as in the preflight).
 - **Resume run (2026-09-24 05:04 → 09:41, 4 h 37 min, at 3876e32).** Same command and YAML, log `scratchpad/pipeline/phase6_resume.log`. Guard A was re-checked just before with the read-only preflight (module names unchanged by Decision U; `scratchpad/pipeline/preflight_all.py`): every stage through `center_on_receptive_field` up to date in all 11 sessions; `interpolate_contacts_on_forearm` would run for ST16-05 blocks 12–16, ST18-01 16/16 and ST18-04 7/7 only (the 83 finished blocks skip); `aggregate_session` would run for ST16-05, ST18-01 and ST18-04 and skip for the 8 finished sessions. The log matches: the 8 finished sessions logged `aggregated outputs up to date`. A size + mtime snapshot of every file in `blocks_contact_interpolated/` and the session folders, before and after, shows no file of the 8 finished sessions or of ST16-05 blocks 01–11 rewritten; the only changed files are the three sessions' aggregated CSV and PLY copy. ST16-05 block 12 alone took 101 min (6 084 s; 5.15 M measured + 135.5 M filled rows).
   - **Memory (psutil RSS of the workflow process, sampled every 60 s, `phase6_resume_mem.log`; blocks shorter than 60 s have no sample).** Peak per block: ST16-05 block 12 **4.45 GB** (transient, 06:03–06:28, 7 samples above 3.5 GB; RSS 2.7–3.0 GB before and after), blocks 14/15/16 2.59 / 2.31 / 2.93 GB, aggregate 1.48 GB; ST18-01 blocks 0.79–2.17 GB (block 14: 2.17 GB), aggregate 1.53 GB; ST18-04 blocks 1.09–1.67 GB, aggregate 1.26 GB. System available RAM never fell below 32 GB. The block 12 peak is above the ≤ 3.5 GB estimate of Decision U by ~1 GB but did not grow with the block; the 60 s sampling can miss shorter spikes, so the true peak may be higher. No temporary Arrow spill file was left in %TEMP%.
@@ -683,3 +708,42 @@ code/tests/test_contact_interpolation.py
 - Source branch: `origin/dev-haonan-interpolate-contact-point` @ `e4c264950630c0d1b6fff56516273f839bc90b5e` (author `qsm9za@virginia.edu`)
 - Knowledge base: `bug-rf-explorer-nearest-vertex-distance.md`, `note-spatial-alignment-pipeline.md`, `bug-rf-explorer-contact-parsing-scale.md`, `issue-open3d-filament-opengl-crash.md`, `note-artifact-serialization-formats.md`, `note-git-merge-autonomous-fast-forward.md`, `note-kinect-depth-access-single-path.md`
 - Pattern sources: `code/scripts/postprocess_workflow_kinect_auto.py`, `code/src/utils/pipeline/session_config_resolver.py:13`, `code/src/postprocessing/gui/stage_depth_field.py:752`, `code/src/preprocessing/common/data_access/video_mp4_manager.py:37`
+
+## Modified Files
+
+<!-- auto-generated by /plan-implement — do not edit manually -->
+- code/scripts/_4_merging/aggregate_blocks_session.py
+- code/scripts/_5_postprocessing/__init__.py
+- code/scripts/_5_postprocessing/center_on_receptive_field.py
+- code/scripts/_5_postprocessing/interpolate_contacts_on_forearm.py
+- code/scripts/contact_interpolation_review.py
+- code/scripts/postprocess_workflow_kinect_auto.py
+- code/src/postprocessing/contact_interpolation/__init__.py
+- code/src/postprocessing/contact_interpolation/interpolate_contact_points.py
+- code/src/postprocessing/contact_interpolation/interpolate_depth_field.py
+- code/src/postprocessing/contact_interpolation/interpolated_depth_field_io.py
+- code/src/postprocessing/contact_interpolation/interpolation_params.py
+- code/src/postprocessing/contact_interpolation/interpolation_rules.py
+- code/src/postprocessing/contact_interpolation/pipeline_stage.py
+- code/src/postprocessing/contact_interpolation/README.md
+- code/src/postprocessing/contact_interpolation/review_camera.py
+- code/src/postprocessing/contact_interpolation/review_stage_source.py
+- code/src/postprocessing/contact_interpolation/review_tasks.py
+- code/src/postprocessing/contact_interpolation/review_touch_filter.py
+- code/src/postprocessing/contact_interpolation/review_touches.py
+- code/src/postprocessing/contact_interpolation/review_video.py
+- code/src/postprocessing/contact_interpolation/surface_morph.py
+- code/src/postprocessing/depth_field_stage_io.py
+- code/tests/test_contact_interpolation.py
+- code/tests/test_postprocess_contact_interpolation_stage.py
+- configs/contact_interpolation_review_dag.yaml
+- configs/launcher.yaml
+- configs/postprocess_workflow_kinect_auto_dag.yaml
+- docs/changelogs/contact-interpolation-import.md
+- docs/development/knowledge-base/note-importing-collaborator-history.md
+- docs/development/knowledge-base/README.md
+- docs/development/plans/active/contact-interpolation-import.md
+- docs/development/plans/ideas/empty-share-leave-unfilled.md
+- docs/development/plans/ideas/fail-fast-single-touch-metadata.md
+- docs/development/plans/ideas/harden-depth-field-interpolation.md
+- docs/development/plans/ideas/viewer-contact-interpolated-stage.md
