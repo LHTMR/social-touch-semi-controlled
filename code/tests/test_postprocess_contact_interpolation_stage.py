@@ -1377,13 +1377,16 @@ def test_shipped_review_yaml_declares_its_source():
 # the touches at the session's highest speed_metadata, back to back, with
 # separator cards; names carry the speed; `all` keeps the earlier output.
 
-# SHA-256 over every frame (and of the chapters CSV) that the code of commit
-# 2d233b8 (before Decisions 42-46) rendered for build_block(exact_grid=True)
-# with _review_touches(), identical for both review sources. OpenCV draws
+# SHA-256 over every frame (and of the chapters CSV) rendered for
+# build_block(exact_grid=True) with _review_touches(), identical for both review
+# sources. First pinned from commit 2d233b8 (before Decisions 42-46); the frame
+# hashes were re-pinned deliberately for Decisions 52-53, which change pixels
+# only (trail colour and blending, ring palette, panel title, colour bar
+# labels): the frame counts and the chapters CSV are unchanged. OpenCV draws
 # deterministically; a different OpenCV build could change these bytes.
 PRE_42_FRAMES_SHA256 = {
-    "default": (100, "28e1765e6e4e36f0ab0737b9d5eeb7926757e41dc96d40b43071c745a9445fd0"),
-    "nan_tail_40": (78, "b56ec9031c7ade0c02e2f248b761f8670d90caf3555ad55ef1ec2daa3f4fc952"),
+    "default": (100, "a61200b38180c205e6334104ead54f57f2cbc2a7ff6338d01489ed58828d0101"),
+    "nan_tail_40": (78, "2ce9d94ad24eb059db0911191d4b7235d0f1268cb078cb51cd3edb09b8eb17e0"),
 }
 PRE_42_CHAPTERS_SHA256 = "7f72236481a383b915bca34622c49d4ebbb5123252d2c7a77b70e6153b8ec936"
 # Touches of the max-speed tests: (id, anchor positions, speed). Session max 24.

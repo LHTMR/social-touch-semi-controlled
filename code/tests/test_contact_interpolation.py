@@ -1349,6 +1349,87 @@ def test_both_colour_by_modes_render_a_frame(tmp_path):
         assert tuple(int(c) for c in canvas[centre[1], centre[0]]) == expected
 
 
+# Decisions 52-53: the trail must not read as a contact or as a ring.
+MIN_DELTA_E = 25.0  # CIE76 Delta E in CIELAB; the closest pre-existing pair is 28.6
+
+
+def _lab(bgr_colours):
+    cv2 = pytest.importorskip("cv2")
+    bgr = np.asarray(bgr_colours, dtype=np.float32).reshape(-1, 1, 3) / 255.0
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2Lab).reshape(-1, 3).astype(np.float64)
+
+
+def _min_delta_e(colour, others):
+    return float(np.sqrt(((_lab([colour]) - _lab(others)) ** 2).sum(axis=1)).min())
+
+
+def test_trail_and_ring_colours_are_distinct_from_inferno_and_each_other():
+    from postprocessing.contact_interpolation.review_video import (
+        INFERNO_BGR, RING_COLORS, TRAIL_COLOR,
+    )
+
+    assert (150, 150, 150) not in RING_COLORS  # the old trail grey
+    assert TRAIL_COLOR not in RING_COLORS
+    assert len(set(RING_COLORS)) == len(RING_COLORS)
+    assert _min_delta_e(TRAIL_COLOR, INFERNO_BGR) >= MIN_DELTA_E
+    assert _min_delta_e(TRAIL_COLOR, RING_COLORS) >= MIN_DELTA_E
+    for i, ring in enumerate(RING_COLORS):
+        assert _min_delta_e(ring, INFERNO_BGR) >= MIN_DELTA_E, ring
+        others = RING_COLORS[:i] + RING_COLORS[i + 1:]
+        assert _min_delta_e(ring, others) >= MIN_DELTA_E, ring
+
+
+def test_trail_is_blended_over_the_forearm_at_partial_opacity():
+    from postprocessing.contact_interpolation.review_video import (
+        PANEL, TRAIL_ALPHA, TRAIL_COLOR, _blend_trail,
+    )
+
+    assert 0.0 < TRAIL_ALPHA < 1.0
+    base = np.full((PANEL, PANEL, 3), 200, np.uint8)
+    mask = np.zeros((PANEL, PANEL), np.uint8)
+    mask[10, 10] = 255
+    out = _blend_trail(base, mask)
+    expected = np.round(200 * (1 - TRAIL_ALPHA) + np.array(TRAIL_COLOR) * TRAIL_ALPHA)
+    np.testing.assert_array_equal(out[10, 10], expected.astype(np.uint8))
+    np.testing.assert_array_equal(out[11, 11], base[11, 11])  # no trail, forearm untouched
+
+
+@pytest.mark.parametrize("value, text", [(-0.0, "0.00"), (-0.004, "0.00"), (0.004, "0.00"),
+                                         (-0.005, "-0.01"), (-0.2, "-0.20"), (6.5, "6.50")])
+def test_colour_bar_limit_never_prints_negative_zero(value, text):
+    from postprocessing.contact_interpolation.review_video import _limit_text
+
+    assert _limit_text(value) == text
+
+
+def test_colour_bar_strip_prints_no_negative_zero(monkeypatch):
+    from postprocessing.contact_interpolation import review_video
+
+    texts = []
+    real_put_text = review_video.cv2.putText
+
+    def recording_put_text(image, text, *args, **kwargs):
+        texts.append(text)
+        return real_put_text(image, text, *args, **kwargs)
+
+    monkeypatch.setattr(review_video.cv2, "putText", recording_put_text)
+    clim = (-0.001, 6.5)  # as -max(signed) with a tiny positive signed depth
+    review_video.colour_bar_strip(1000, clim)
+    assert "-0.00" not in texts and "0.00" in texts and "6.50" in texts
+
+
+def test_interpolated_panel_title_is_a_single_label(tmp_path, monkeypatch):
+    from postprocessing.contact_interpolation import review_video
+
+    titles = []
+    real_title = review_video._title
+    monkeypatch.setattr(review_video, "_title",
+                        lambda canvas, text: (titles.append(text), real_title(canvas, text))[1])
+    video, _ = _render_one_touch(tmp_path, "depth")
+    assert titles.count("INTERPOLATED") == video.n_frames
+    assert not any(t.startswith("INTERPOLATED (") for t in titles)
+
+
 def test_render_params_reject_an_unknown_colour_by():
     from postprocessing.contact_interpolation.review_video import RenderParams
 

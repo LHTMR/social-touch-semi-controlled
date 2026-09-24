@@ -21,7 +21,8 @@ Both point panels share one view of the whole forearm, seen by the caller's
 a small margin; how the camera is chosen is ``review_camera``'s job), drawn in its real
 per-vertex colours (from the PLY), faded :data:`FOREARM_FADE` of the way to
 white so the contacts and the trail stand out, under the contacts. A faint trail of the
-contacts already shown builds up within a touch and is cleared when the touch
+contacts already shown (small pale blue-grey dots, :data:`TRAIL_COLOR` blended
+at :data:`TRAIL_ALPHA`) builds up within a touch and is cleared when the touch
 changes.
 
 Contact colours (``colour_by``, required in the YAML):
@@ -30,7 +31,7 @@ Contact colours (``colour_by``, required in the YAML):
   (``-signed_depth_mm``) on a colour range fixed for the whole block, and a
   colour bar labelled "penetration depth (mm)" is drawn under the panels.
   Patch identity is kept as a ring around each patch, in a ring palette of
-  blues, greens and greys that does not clash with inferno. The held panel
+  blues, greens, cyan and a dark grey that does not clash with inferno. The held panel
   shows the measured depths, the interpolated panel the depths carried
   through the morph.
 * ``patch`` - each contact is filled with its patch colour (no colour bar).
@@ -96,16 +97,23 @@ HEADER_H = 96
 TITLE_H = 24
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 TEXT_COLOR = (30, 30, 30)
-TRAIL_COLOR = (150, 150, 150)    # BGR - accumulated trail within a touch
+# Accumulated trail of the contacts shown within a touch: a pale blue-grey,
+# blended at TRAIL_ALPHA over the forearm, so it reads as "past path" and not as
+# a contact. It is used by no ring colour and lies far from inferno (a test
+# asserts the colour distances), unlike the old mid grey (150, 150, 150), which
+# was also a ring colour and merged into grey patches in whole-hand strokes.
+TRAIL_COLOR = (225, 200, 175)    # BGR = RGB (175, 200, 225), light steel blue
+TRAIL_ALPHA = 0.6
+TRAIL_RADIUS = 1
 # The forearm is drawn in its real per-vertex colours, faded this fraction of
 # the way to white: its darker vertices (shadowed edges) would otherwise read as
 # shallow contacts at inferno's black end, and the trail would vanish on them.
 FOREARM_FADE = 0.4
 PATCH_COLORS = [(0, 90, 230), (200, 60, 0), (40, 160, 40), (170, 0, 160),
                 (20, 190, 210), (130, 120, 0), (60, 60, 140)]  # BGR, colour_by = patch
-# colour_by = depth: patch rings in blues, greens and greys, away from inferno's
-# black-purple-red-orange-yellow.
-RING_COLORS = [(230, 110, 0), (60, 170, 30), (150, 150, 150), (130, 70, 0),
+# colour_by = depth: patch rings in blues, greens, cyan and a dark grey, away
+# from inferno's black-purple-red-orange-yellow and from TRAIL_COLOR.
+RING_COLORS = [(230, 110, 0), (60, 170, 30), (255, 200, 0), (130, 70, 0),
                (180, 200, 0), (60, 100, 20), (90, 90, 90)]  # BGR
 COLOUR_BY_MODES = ("depth", "patch")
 # Inferno as a 256-entry BGR lookup table (OpenCV's own colormap; matplotlib is
@@ -122,6 +130,8 @@ BADGES = {  # label -> BGR background
     "INTERPOLATED": (0, 130, 240),
     "NOT FILLED": (130, 130, 130),
 }
+HELD_TITLE = "HELD ORIGINAL (last Kinect frame)"
+INTERPOLATED_TITLE = "INTERPOLATED"
 BBOX_PAD_FRACTION = 0.05
 TRACK_MAX_JUMP_MM = 20.0  # a patch centroid moving further than this gets a new colour
 
@@ -282,7 +292,7 @@ def colour_bar_strip(width: int, clim: Tuple[float, float]) -> np.ndarray:
     strip = np.full((COLOUR_BAR_H, width, 3), 245, np.uint8)
     (title_w, _), _ = cv2.getTextSize(COLOUR_BAR_TITLE, FONT, 0.55, 1)
     cv2.putText(strip, COLOUR_BAR_TITLE, (10, 26), FONT, 0.55, TEXT_COLOR, 1, cv2.LINE_AA)
-    low_text, high_text = f"{low:.2f}", f"{high:.2f}"
+    low_text, high_text = _limit_text(low), _limit_text(high)
     (low_w, _), _ = cv2.getTextSize(low_text, FONT, 0.5, 1)
     x0 = 10 + title_w + 20 + low_w + 8
     x1 = x0 + COLOUR_BAR_W
@@ -294,6 +304,32 @@ def colour_bar_strip(width: int, clim: Tuple[float, float]) -> np.ndarray:
     cv2.putText(strip, low_text, (x0 - 8 - low_w, 26), FONT, 0.5, TEXT_COLOR, 1, cv2.LINE_AA)
     cv2.putText(strip, high_text, (x1 + 8, 26), FONT, 0.5, TEXT_COLOR, 1, cv2.LINE_AA)
     return strip
+
+
+def _limit_text(value: float) -> str:
+    """A colour bar limit to 2 decimals; |value| < 0.005 prints "0.00", never "-0.00"."""
+    return "0.00" if abs(value) < 0.005 else f"{value:.2f}"
+
+
+def _blend_trail(base: np.ndarray, trail_mask: np.ndarray) -> np.ndarray:
+    """``base`` with :data:`TRAIL_COLOR` blended over it where ``trail_mask`` > 0.
+
+    ``trail_mask`` is uint8 coverage (255 = full dot); the trail's opacity is
+    ``TRAIL_ALPHA`` times the coverage.
+    """
+    alpha = trail_mask.astype(np.float32)[:, :, None] * (TRAIL_ALPHA / 255.0)
+    out = base.astype(np.float32) * (1.0 - alpha) + np.float32(TRAIL_COLOR) * alpha
+    return np.round(out).astype(np.uint8)
+
+
+def _stamp_trail(trail_mask: np.ndarray, pts, view) -> None:
+    """Add the dots of ``pts`` to ``trail_mask`` (uint8 coverage, PANEL x PANEL)."""
+    if not len(pts):
+        return
+    px, _ = _project(pts, view)
+    for x, y in px:
+        if 0 <= x < PANEL and 0 <= y < PANEL:
+            cv2.circle(trail_mask, (int(x), int(y)), TRAIL_RADIUS, 255, -1, cv2.LINE_AA)
 
 
 def _draw_contacts(canvas, pts, view, patch_colours, depth_colours, colour_by: str) -> None:
@@ -669,7 +705,8 @@ def render_review_frames(
     # tuples (cv2 rejects numpy scalars).
     faded = np.round(forearm_rgb * (1.0 - FOREARM_FADE) + 255.0 * FOREARM_FADE).astype(int)
     _draw_points(base, forearm, view, [tuple(int(c) for c in rgb[::-1]) for rgb in faded], 2)
-    trail_left, trail_right = base.copy(), base.copy()
+    trail_left = np.zeros((PANEL, PANEL), np.uint8)
+    trail_right = np.zeros((PANEL, PANEL), np.uint8)
     palette = RING_COLORS if params.colour_by == "depth" else PATCH_COLORS
     colours_left = PatchColours(params.cluster_eps, params.min_cluster_size, palette)
     colours_right = PatchColours(params.cluster_eps, params.min_cluster_size, palette)
@@ -723,23 +760,24 @@ def render_review_frames(
             frame_index = int(anchor_frames[held_k])
             if anchor_labels[held_k] != current_label:  # new touch: clear trails
                 current_label = anchor_labels[held_k]
-                trail_left, trail_right = base.copy(), base.copy()
+                trail_left[:] = 0
+                trail_right[:] = 0
                 colours_left.reset()
                 colours_right.reset()
 
-            left = trail_left.copy()
+            left = _blend_trail(base, trail_left)
             pts = contacts.held_points
             _draw_contacts(left, pts, view, colours_left(pts),
                            penetration_colours(contacts.held_depths, clim), params.colour_by)
-            _title(left, "HELD ORIGINAL (last Kinect frame)")
-            _draw_points(trail_left, pts, view, TRAIL_COLOR, 1)
+            _title(left, HELD_TITLE)
+            _stamp_trail(trail_left, pts, view)
 
-            right = trail_right.copy()
+            right = _blend_trail(base, trail_right)
             pts = contacts.shown_points
             _draw_contacts(right, pts, view, colours_right(pts),
                            penetration_colours(contacts.shown_depths, clim), params.colour_by)
-            _title(right, f"INTERPOLATED ({contacts.status.lower()})")
-            _draw_points(trail_right, pts, view, TRAIL_COLOR, 1)
+            _title(right, INTERPOLATED_TITLE)  # the status is the header badge
+            _stamp_trail(trail_right, pts, view)
 
             separator = np.full((PANEL, 4, 3), 90, np.uint8)
             panels = [left, separator, right]
