@@ -47,7 +47,7 @@ from .interpolation_rules import (
     clip_anchors_to_nerve_span,
 )
 from .review_touches import (
-    Touch, anchor_labels, block_labels, chapters_table, clip_touches_to_anchor_rows,
+    TOUCH_COL, Touch, anchor_labels, block_labels, chapters_table, clip_touches_to_anchor_rows,
 )
 from .review_camera import ReviewCamera
 from .review_touch_filter import VideoCut
@@ -105,7 +105,7 @@ def interpolate_block_contacts(
     check_reference_vertex_count(len(surface.vertices), read_parquet_metadata(depth_field_parquet),
                                  depth_field_parquet.name)
     frame = pd.read_csv(block_csv, low_memory=False)
-    for required in (FRAME_COL, TIME_COL, CONTACT_COL):
+    for required in (FRAME_COL, TIME_COL, CONTACT_COL, TOUCH_COL):
         if required not in frame.columns:
             raise KeyError(f"'{required}' not found in {block_csv.name}")
     rows, frames = anchor_rows_from_frame_index(frame[FRAME_COL], block_csv.name)
@@ -113,6 +113,8 @@ def interpolate_block_contacts(
     result, counts = interpolate_contact_column(
         frame, rows, frames, surface,
         times=frame[TIME_COL].to_numpy(np.float64),
+        touch_ids=frame[TOUCH_COL].to_numpy(np.float64),
+        touch_scope=params.touch_scope,
         column=CONTACT_COL,
         precision=int(params.precision_decimals),
         contact_mode=params.contact_mode,

@@ -161,15 +161,9 @@ class RenderTaskOptions:
 def interpolation_options(dag: DagConfigHandler) -> tuple:
     options = dag.get_task_options(INTERPOLATE_TASK)
     where = f"tasks.{INTERPOLATE_TASK}.options"
-    params = InterpolationParams(
-        k_neighbours=int(_require(options, "k_neighbours", where)),
-        cluster_eps_mm=float(_require(options, "cluster_eps_mm", where)),
-        min_cluster_size=int(_require(options, "min_cluster_size", where)),
-        contact_mode=str(_require(options, "contact_mode", where)),
-        precision_decimals=int(_require(options, "precision_decimals", where)),
-        max_surface_distance_mm=float(_require(options, "max_surface_distance_mm", where)),
-        geodesic_cache_sources=int(_require(options, "geodesic_cache_sources", where)),
-    )
+    # The same validation as the pipeline stage's, so the two YAMLs are read alike.
+    params = InterpolationParams.from_options(
+        {key: value for key, value in options.items() if key != "force_processing"}, where)
     force = _require(options, "force_processing", where)
     if not isinstance(force, bool):
         raise TypeError(f"{where}.force_processing must be a bool, got {force!r}")

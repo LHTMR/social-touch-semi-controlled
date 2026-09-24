@@ -36,6 +36,7 @@ PARAMS = dict(
     cluster_eps=4.0,
     min_cluster_size=3,
     max_surface_distance_mm=15.0,
+    touch_scope="any",  # the pre-Decision 54 rule; within_touch has its own tests
     source="synthetic-block",
 )
 
@@ -111,7 +112,8 @@ def _run(frame: pd.DataFrame, vertices: np.ndarray, **overrides):
     rows, frames = anchor_rows_from_frame_index(frame["frame_index"], "synthetic-block")
     params = {**PARAMS, "measured_depths": _measured_depths(frame, vertices),
               "depth_output_column": "contact_depths_interpolated",
-              "times": np.arange(len(frame), dtype=np.float64) / 1000.0, **overrides}
+              "times": np.arange(len(frame), dtype=np.float64) / 1000.0,
+              "touch_ids": np.ones(len(frame), dtype=np.float64), **overrides}
     return interpolate_contact_column(frame, rows, frames, _model(vertices),
                                       **params)
 
@@ -141,7 +143,7 @@ def test_flat_strip_morph_follows_the_geodesic():
     # vertices, so the last inner row may already sit on B (walk rounds up).
     assert a[0] < xyz[0, 0] < xyz[-1, 0] <= b[0]
     assert counts == GapReasonCounts(interpolated=1, onset=0, offset=0, frame_skip=0,
-                                     no_contact=0, rows_interpolated=ROWS_PER_GAP,
+                                     no_contact=0, touch_boundary=0, rows_interpolated=ROWS_PER_GAP,
                                      empty_share_single_vertex=0, no_nerve_time_rows=0,
                                      no_nerve_time_anchors=0)
 
@@ -192,7 +194,7 @@ def test_the_four_gap_reasons_are_left_empty_and_counted():
     result, counts = _run(frame, vertices)
 
     assert counts.as_dict() == {"interpolated": 2, "onset": 1, "offset": 1, "frame_skip": 1,
-                                "no_contact": 1, "rows_interpolated": 2 * ROWS_PER_GAP,
+                                "no_contact": 1, "touch_boundary": 0, "rows_interpolated": 2 * ROWS_PER_GAP,
                                 "empty_share_single_vertex": 0, "no_nerve_time_rows": 0,
                                 "no_nerve_time_anchors": 0}
     flags = result["contact_points_is_interpolated"].to_numpy()
@@ -202,6 +204,43 @@ def test_the_four_gap_reasons_are_left_empty_and_counted():
         assert result["contact_points_interpolated"].iloc[gap(k)].isna().all()
     for k in (1, 2):
         assert flags[gap(k)].all()
+
+
+def test_within_touch_leaves_touch_boundary_gaps_empty():
+    """Decision 54: the touch labels are an array from the caller, read on anchors only."""
+    vertices = _strip()
+    cells = [_cell((float(x), 2.0, 0.0)) for x in range(2, 18, 2)]  # 8 contacting anchors
+    frame = _block(cells, list(range(10, 18)), lead=3, tail=3)
+    anchors = np.flatnonzero(frame["frame_index"].notna().to_numpy())
+    labels = np.full(len(frame), np.nan)  # NaN on the 1 kHz rows, as in the merged CSVs
+    #                  fill boundary fill boundary boundary boundary fill
+    labels[anchors] = [1, 1, 2, 2, 0, 0, 3, 3]
+
+    within, c_within = _run(frame, vertices, touch_ids=labels, touch_scope="within_touch")
+    anyone, c_any = _run(frame, vertices, touch_ids=labels, touch_scope="any")
+
+    assert (c_within.interpolated, c_within.touch_boundary) == (3, 4)
+    assert (c_any.interpolated, c_any.touch_boundary) == (7, 0)
+    gap = lambda k: slice(anchors[k] + 1, anchors[k + 1])
+    flags = within["contact_points_is_interpolated"].to_numpy()
+    for k in range(7):
+        filled = k in (0, 2, 6)
+        assert (flags[gap(k)] == filled).all()
+    pd.testing.assert_frame_equal(within[flags], anyone[flags])  # filled as under 'any'
+    assert within.loc[~flags & frame["frame_index"].isna().to_numpy(),
+                      "contact_points_interpolated"].isna().all()
+
+
+@pytest.mark.parametrize("bad", [np.nan, 0.5, -1.0])
+def test_missing_or_invalid_touch_label_on_an_anchor_raises(bad):
+    frame = _block([_cell((0.0, 2.0, 0.0)), _cell((1.0, 2.0, 0.0))], [4, 5])
+    labels = np.full(len(frame), np.nan)
+    labels[[0, ROWS_PER_GAP + 1]] = [1.0, bad]
+    for scope in ("within_touch", "any"):
+        with pytest.raises(ValueError, match=r"row 34 \(a Kinect-frame row\): touch label"):
+            _run(frame, _strip(), touch_ids=labels, touch_scope=scope)
+    with pytest.raises(ValueError, match="touch_scope"):
+        _run(frame, _strip(), touch_ids=np.ones(len(frame)), touch_scope="touch")
 
 
 def test_single_anchor_touch_is_left_unfilled():
@@ -730,7 +769,8 @@ def test_review_tasks_end_to_end_on_a_synthetic_session(tmp_path):
     out_dir = tmp_path / "contact_interpolation_review"
     params = InterpolationParams(k_neighbours=8, cluster_eps_mm=4.0, min_cluster_size=3,
                                  contact_mode="auto", precision_decimals=1,
-                                 max_surface_distance_mm=15.0, geodesic_cache_sources=50)
+                                 max_surface_distance_mm=15.0, geodesic_cache_sources=50,
+                                 touch_scope="within_touch")
     out_csv, out_json = out_dir / f"{stem}_contact-interpolated.csv", out_dir / "report.json"
     counts = interpolate_block_contacts(csv, parquet, ply, _model(vertices), params, out_csv,
                                         out_json, session="S", block="block-order-01")
@@ -1005,7 +1045,7 @@ def test_depth_the_four_gap_reasons_are_left_empty_and_counted():
     result, counts, mode = _run_depth(table, rows, anchor_frames, times, vertices)
 
     assert counts.as_dict() == {"interpolated": 2, "onset": 1, "offset": 1, "frame_skip": 1,
-                                "no_contact": 1, "rows_interpolated": 2 * ROWS_PER_GAP,
+                                "no_contact": 1, "touch_boundary": 0, "rows_interpolated": 2 * ROWS_PER_GAP,
                                 "empty_share_single_vertex": 0, "no_nerve_time_rows": 0,
                                 "no_nerve_time_anchors": 0}
     assert mode == "single"
@@ -1487,7 +1527,7 @@ def test_nan_tail_excludes_its_anchors_and_forms_no_gap_into_it():
 
     assert len(result) == len(frame) and result.index.equals(frame.index)
     assert counts.as_dict() == {"interpolated": 2, "onset": 0, "offset": 0, "frame_skip": 0,
-                                "no_contact": 0, "rows_interpolated": 2 * ROWS_PER_GAP,
+                                "no_contact": 0, "touch_boundary": 0, "rows_interpolated": 2 * ROWS_PER_GAP,
                                 "empty_share_single_vertex": 0, "no_nerve_time_rows": tail,
                                 "no_nerve_time_anchors": 1}
     flags = result["contact_points_is_interpolated"].to_numpy()

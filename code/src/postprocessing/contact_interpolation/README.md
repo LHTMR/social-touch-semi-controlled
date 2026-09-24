@@ -264,9 +264,9 @@ Import record: `docs/changelogs/contact-interpolation-import.md`.*
 | `review_video.py` | Haonan's `interpolate_video.py`, renamed | side-by-side review renderer (OpenCV projection, no OpenGL) |
 | `interpolation_rules.py` | Basil | anchor/gap rule, nerve-recorded span, on-surface and vertex checks, depth rules |
 | `review_touches.py`, `review_tasks.py` | Basil | touches, chapters, `review_index.csv`; the two file-level tasks |
-| `interpolation_params.py` | Basil | the seven required interpolation options, validated once (`InterpolationParams.from_options`) |
+| `interpolation_params.py` | Basil | the eight required interpolation options, validated once (`InterpolationParams.from_options`) |
 | `pipeline_stage.py` | Basil | file-level task of the canonical stage `interpolate_contacts_on_forearm` |
-| `interpolated_depth_field_io.py` | Basil | writer/reader of the stage's parquets (block v2, session v1) |
+| `interpolated_depth_field_io.py` | Basil | writer/reader of the stage's parquets (block v3, session v2; older versions refused with a message to recompute) |
 
 `interpolate_test.py`, `inspect_rf_centered.py` and `plot_contact_depth_field.py`
 were not imported.
@@ -282,15 +282,18 @@ between `center_on_receptive_field` and `aggregate_session`. Driver:
 - **Inputs:** `blocks_rf_centered/<block>_merged_data_pca-xyz.csv` + its
   `_contact_depth_field_pca-xyz.parquet`, and `forearm_rf_centered/<session>_forearm.ply`.
 - **Outputs,** in `3_merged/<session>/blocks_contact_interpolated/`, per block:
-  - the CSV under its input name, byte for byte the input plus one column,
-    `contact_points_is_interpolated` (bool). `contact_points` is never
-    overwritten; no string point or depth column is added;
+  - the CSV under its input name, byte for byte the input plus two columns,
+    `contact_points_is_interpolated` (bool) and `in_valid_touch` (int: the
+    row's validated touch, 0 = none; `single_touch_id` on Kinect-frame rows,
+    carried forward over the 1 kHz rows up to the next frame, 0 before the
+    first frame; plan Decision 54). `contact_points` is never overwritten; no
+    string point or depth column is added;
   - the measured sidecar, a byte copy under its own name (so
     `depth_field_path_for_csv` and the viewers keep working);
   - `<block>_contact_depth_field_interpolated_pca-xyz.parquet`, schema
-    `contact_depth_field_interpolated` v2: `row` int32, `time_nerve` float64,
+    `contact_depth_field_interpolated` v3: `row` int32, `time_nerve` float64,
     `x/y/z` float32, `signed_depth_mm` float64, `vertex_id` int32, `is_measured`
-    bool. Measured rows are the sidecar's rows of that frame, verbatim and in
+    bool, `touch_id` int32 (the row's `in_valid_touch`). Measured rows are the sidecar's rows of that frame, verbatim and in
     order (duplicates kept), with `row` = the anchor's CSV row; filled rows hold
     one entry per `(row, vertex)` of the morph, depth blended deepest-wins. Rows
     left empty or outside the nerve-recorded span have no entry. Metadata:
@@ -362,6 +365,7 @@ Every option is required; the code has no defaults. From
 | `precision_decimals` | `1` | decimals of the filled coordinates (anchors are copied verbatim) |
 | `max_surface_distance_mm` | `15.0` | every morph endpoint and filled point must lie this close to a vertex |
 | `geodesic_cache_sources` | `6000` | single-source geodesic rows kept (LRU); ~1.3 GB at 17 929 vertices; results do not depend on it |
+| `touch_scope` | `within_touch` | `within_touch`: fill a gap only between two Kinect frames of the same validated touch (`single_touch_id` > 0), else `touch_boundary`; `any`: ignore the touch labels (the rule before plan Decision 54). Equal in both YAMLs |
 | `render_review_videos.options.force_processing` | `false` | as above |
 | `include_rgb` | `true` | third panel with the Kinect RGB frame (the primary MP4 must exist) |
 | `sample_every_n_rows` | `3` | rows advanced per video frame |
@@ -417,7 +421,7 @@ The interpolated columns:
   the parquet; filled rows carry the depths blended along each morph path.
 
 `gap_counts` in the report holds `interpolated`, `onset`, `offset`,
-`frame_skip`, `no_contact`, `rows_interpolated`, `empty_share_single_vertex`,
+`frame_skip`, `no_contact`, `touch_boundary`, `rows_interpolated`, `empty_share_single_vertex`,
 `no_nerve_time_rows` and `no_nerve_time_anchors` (see the rules below).
 
 The review video shows three panels side by side: the held original (the last
@@ -443,6 +447,13 @@ force or trial raises.
   33-or-34-row spacing. Every other gap stays empty and is counted by reason:
   `onset` (the earlier anchor is empty), `offset` (the later one is empty),
   `frame_skip` (a Kinect frame is missing) or `no_contact` (both are empty).
+- **Within one validated touch** (plan Decision 54, `touch_scope: within_touch`).
+  A gap that passes the rule above is filled only if both anchors carry the
+  same `single_touch_id` > 0; otherwise (two touches, touch and no touch, or no
+  touch on either side) it stays empty and is counted as `touch_boundary`.
+  Every Kinect-frame row must carry an integer `single_touch_id` >= 0, or the
+  run raises. The standalone `interpolate_depth_field.py` reads no touch
+  labels and applies no touch scope.
 - **15 mm on-surface check.** Every morph endpoint and every filled point, as
   written, must lie within `max_surface_distance_mm` (15 mm) of a forearm
   vertex, or the run raises.

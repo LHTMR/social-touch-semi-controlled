@@ -6,9 +6,11 @@ The review harness can render what the canonical stage
 Per block, in ``3_merged/<session>/blocks_contact_interpolated/``:
 
 * ``<block>_merged_data_pca-xyz.csv`` - ``time_nerve``, ``frame_index``,
-  ``contact_points`` (measured) and ``contact_points_is_interpolated``;
+  ``contact_points`` (measured), ``contact_points_is_interpolated`` and
+  ``in_valid_touch`` (Decision 54);
 * ``<block>_contact_depth_field_interpolated_pca-xyz.parquet`` - schema
-  ``contact_depth_field_interpolated`` v2 (``interpolated_depth_field_io``);
+  ``contact_depth_field_interpolated`` v3 (``interpolated_depth_field_io``;
+  older versions are refused with a message to recompute);
 * ``<block>_contact_depth_field_pca-xyz.parquet`` - the measured sidecar (colour
   range and camera contacts);
 * ``<block>_merged_data_pca-xyz_interpolation_report.json`` - the stage's
@@ -23,7 +25,7 @@ What the frames show:
 
 A block's parquet reaches 115-150 M rows, so it is never loaded whole: it is
 read one row group at a time (``interpolated_depth_field_io.iter_block_row_groups``),
-once for the checks (``row`` and ``is_measured`` only, every group) and once,
+once for the checks (``row``, ``is_measured`` and ``touch_id`` only, every group) and once,
 alongside the sampled rows, for the frames (only the groups whose ``row`` range
 holds a sampled row: a video of selected touches, Decision 43, skips the rest
 unread).
@@ -57,9 +59,10 @@ CONTACT_COL = "contact_points"
 FRAME_COL = "frame_index"
 TIME_COL = "time_nerve"
 IS_INTERPOLATED_COL = f"{CONTACT_COL}_is_interpolated"
-# The v2 columns the frames need, and the ones the checks need.
+IN_VALID_TOUCH_COL = "in_valid_touch"  # Decision 54
+# The v3 columns the frames need, and the ones the checks need.
 FRAME_COLUMNS = ("row", "x", "y", "z", "signed_depth_mm", "is_measured")
-CHECK_COLUMNS = ("row", "is_measured")
+CHECK_COLUMNS = ("row", "is_measured", "touch_id")
 REPORT_KEYS = ("n_rows", "n_rows_interpolated", "interpolated_depth_field_rows", "gap_counts",
                "params", "inputs")
 
@@ -93,9 +96,13 @@ class StageBlockFiles:
 
 
 def read_stage_columns(stage_csv: Path) -> pd.DataFrame:
-    """``time_nerve``, ``frame_index``, ``contact_points`` and the flag of a stage CSV."""
-    columns = [TIME_COL, FRAME_COL, CONTACT_COL, IS_INTERPOLATED_COL]
+    """``time_nerve``, ``frame_index``, ``contact_points``, the flag and ``in_valid_touch``."""
+    columns = [TIME_COL, FRAME_COL, CONTACT_COL, IS_INTERPOLATED_COL, IN_VALID_TOUCH_COL]
     header = pd.read_csv(stage_csv, nrows=0).columns
+    if IS_INTERPOLATED_COL in header and IN_VALID_TOUCH_COL not in header:
+        raise KeyError(f"{Path(stage_csv).name}: no '{IN_VALID_TOUCH_COL}' column; it was "
+                       "written before Decision 54. Recompute it: rerun "
+                       "interpolate_contacts_on_forearm with force_processing: true")
     missing = [c for c in columns if c not in header]
     if missing:
         raise KeyError(f"{Path(stage_csv).name}: column(s) {missing} not found")
@@ -103,6 +110,9 @@ def read_stage_columns(stage_csv: Path) -> pd.DataFrame:
     if frame[IS_INTERPOLATED_COL].dtype != bool:
         raise ValueError(f"{IS_INTERPOLATED_COL} of {Path(stage_csv).name} is "
                          f"{frame[IS_INTERPOLATED_COL].dtype}, expected bool")
+    if frame[IN_VALID_TOUCH_COL].dtype != np.int64 or (frame[IN_VALID_TOUCH_COL] < 0).any():
+        raise ValueError(f"{IN_VALID_TOUCH_COL} of {Path(stage_csv).name} is not an "
+                         f"integer >= 0 on every row (dtype {frame[IN_VALID_TOUCH_COL].dtype})")
     return frame
 
 
@@ -165,7 +175,8 @@ def check_stage_block(
     Checks: the parquet's metadata and vertex count; the report's row count,
     flagged-row count, entry counts, gap counts, parameters and forearm PLY;
     per row, measured entries only on the span anchors and as many as the
-    CSV cell's points, filled entries exactly on the flagged rows.
+    CSV cell's points, filled entries exactly on the flagged rows, and every
+    entry's ``touch_id`` equal to its row's ``in_valid_touch``.
 
     Returns:
         The report.
@@ -192,10 +203,16 @@ def check_stage_block(
 
     measured_count = np.zeros(n_rows, dtype=np.int64)
     filled_count = np.zeros(n_rows, dtype=np.int64)
+    row_touch = columns[IN_VALID_TOUCH_COL].to_numpy(np.int64)
     for group in iter_block_row_groups(files.interpolated, CHECK_COLUMNS):
         rows = group["row"].astype(np.int64)
         if len(rows) and int(rows[-1]) >= n_rows:
             raise ValueError(f"{source}: parquet row {int(rows[-1])} beyond the CSV's {n_rows} rows")
+        differs = group["touch_id"].astype(np.int64) != row_touch[rows]
+        if differs.any():
+            row = int(rows[np.flatnonzero(differs)[0]])
+            raise ValueError(f"{source}: row {row}: parquet touch_id differs from the CSV's "
+                             f"{IN_VALID_TOUCH_COL} ({int(row_touch[row])})")
         measured = group["is_measured"]
         measured_count += np.bincount(rows[measured], minlength=n_rows)
         filled_count += np.bincount(rows[~measured], minlength=n_rows)

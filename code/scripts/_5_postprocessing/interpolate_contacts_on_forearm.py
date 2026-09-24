@@ -8,17 +8,22 @@ Haonan's geodesic morph (``postprocessing.contact_interpolation``) and records
 the result without touching what was measured:
 
 * ``blocks_contact_interpolated/<block>_merged_data_pca-xyz.csv`` - the input
-  CSV, byte for byte, plus one column ``contact_points_is_interpolated``.
+  CSV, byte for byte, plus two columns: ``contact_points_is_interpolated`` and
+  ``in_valid_touch`` (the validated touch of each row, 0 = none; Decision 54).
   ``contact_points`` is never overwritten;
 * ``<block>_contact_depth_field_pca-xyz.parquet`` - the measured sidecar, a
   byte copy, so ``depth_field_path_for_csv`` pairs it with the CSV as before;
 * ``<block>_contact_depth_field_interpolated_pca-xyz.parquet`` - measured and
-  filled contacts, long form, with depth (schema
-  ``contact_depth_field_interpolated`` v2);
+  filled contacts, long form, with depth and ``touch_id`` (schema
+  ``contact_depth_field_interpolated`` v3);
 * ``<block>_interpolation_report.json``.
 
 Inputs: ``blocks_rf_centered/`` (CSV + sidecar per block) and
 ``forearm_rf_centered/<session>_forearm.ply``. No forearm folder is written.
+
+The option ``touch_scope`` (required) decides which gaps may be filled:
+``within_touch`` only between two Kinect frames of the same validated touch,
+``any`` regardless of the touch labels (Decision 54).
 
 Idempotency is per block and by modification time only
 (``should_process_task``): a change of an interpolation option or of the code

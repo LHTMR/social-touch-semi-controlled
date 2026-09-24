@@ -89,6 +89,10 @@ tasks:
       # Single-source geodesic rows kept in memory (LRU); ~1.3 GB at 17 929 vertices.
       # Results do not depend on it.
       geodesic_cache_sources: 6000
+      # within_touch | any. within_touch fills a gap only between two Kinect frames of
+      # the same validated touch (single_touch_id > 0); the others count as
+      # touch_boundary. any ignores the touch labels. Keep equal to the review YAML.
+      touch_scope: within_touch
     depends_on: [center_on_receptive_field]
 
   # Step 7: Aggregate fully-processed blocks into session-level files: the CSV,

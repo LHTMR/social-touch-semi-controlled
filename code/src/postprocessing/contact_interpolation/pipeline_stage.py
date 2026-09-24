@@ -4,17 +4,27 @@ One block of ``blocks_rf_centered/`` in, four files of
 ``blocks_contact_interpolated/`` out (Decision M of the plan):
 
 1. the block CSV under its input name, byte-identical to the input except for
-   one appended column, ``contact_points_is_interpolated`` (bool): every other
-   column, ``contact_points`` included, is copied as text, never re-serialised;
+   two appended columns, ``contact_points_is_interpolated`` (bool) and
+   ``in_valid_touch`` (int, Decision 54): every other column, ``contact_points``
+   included, is copied as text, never re-serialised;
 2. the measured depth-field sidecar, as a byte copy under its own name, so
    ``depth_field_path_for_csv``, the shared reader and the viewers keep working
    on the new folder;
 3. the interpolated depth field (``interpolated_depth_field_io``, schema
-   ``contact_depth_field_interpolated`` v2), built from the contact morph's
+   ``contact_depth_field_interpolated`` v3), built from the contact morph's
    long-form table (``interpolate_contact_points.ContactMorph``), so the CSV
    flag and the parquet are consistent by construction; both are also asserted
    per row against the morph's string cells;
 4. ``<block>_interpolation_report.json``.
+
+``in_valid_touch`` (Decision 54) is the validated touch each row belongs to,
+0 = none: on a Kinect-frame row it is that row's ``single_touch_id``; on the
+1 kHz rows after it, up to the next Kinect frame, it is carried forward from
+it; the rows before the first Kinect frame hold 0. The rows outside the
+nerve-recorded span keep the carried value (they are neither interpolated nor
+emitted, but the column is defined on every row). The parquet's ``touch_id``
+is ``in_valid_touch`` of each entry's row. With ``touch_scope: within_touch``
+every interpolated row has ``in_valid_touch > 0`` (asserted).
 
 Memory (Decision U): a whole-hand block holds over 100 M table rows, which do
 not fit in memory with their per-row strings. The morph therefore runs as a
@@ -50,6 +60,7 @@ from .interpolate_contact_points import (
     CONTACT_COL,
     DEFAULT_FRAME_COL,
     DEFAULT_TIME_COL,
+    DEFAULT_TOUCH_COL,
     DEPTH_AGGREGATE,
     MORPH_DEPTH_COL,
     MORPH_MEASURED_COL,
@@ -74,12 +85,15 @@ from .interpolation_rules import (
     GapReasonCounts,
     anchor_rows_from_frame_index,
     check_reference_vertex_count,
+    touch_id_per_row,
+    touch_ids_at_anchors,
 )
 from .surface_morph import SurfaceModel, parse_contact_point_cells
 
 logger = logging.getLogger(__name__)
 
 IS_INTERPOLATED_COL = f"{CONTACT_COL}_is_interpolated"
+IN_VALID_TOUCH_COL = "in_valid_touch"  # Decision 54
 SOURCE_COMMIT = "e4c2649"  # tip of Haonan's origin/dev-haonan-interpolate-contact-point
 
 
@@ -98,33 +112,57 @@ class BlockStageOutputs:
 
 # --------------------------------------------------------------- CSV (text)
 
-def append_column_to_csv_text(source: Path, destination: Path, column: str,
-                              values: np.ndarray) -> None:
-    """Copy ``source`` to ``destination`` as text, appending one boolean column.
+def bool_cells(values: np.ndarray) -> list:
+    """``True`` / ``False`` per value (pandas' own spelling of a bool in a CSV)."""
+    return ["True" if bool(v) else "False" for v in np.asarray(values, dtype=bool)]
 
-    Every existing byte of every line is kept; only ``,<column>`` is appended
-    to the header and ``,True`` / ``,False`` to each data line (pandas' own
-    spelling of a bool), before the line's own terminator. Written atomically.
+
+def int_cells(values: np.ndarray) -> list:
+    """Decimal text per value of an integer array (pandas' spelling of an int64)."""
+    values = np.asarray(values)
+    if not np.issubdtype(values.dtype, np.integer):
+        raise ValueError(f"integer values required, got dtype {values.dtype}")
+    return [str(int(v)) for v in values]
+
+
+def append_columns_to_csv_text(source: Path, destination: Path, columns: dict) -> None:
+    """Copy ``source`` to ``destination`` as text, appending columns of ready-made cells.
+
+    Every existing byte of every line is kept; only ``,<name>`` per column is
+    appended to the header and ``,<cell>`` per column to each data line (cells
+    from :func:`bool_cells` / :func:`int_cells`), in the order of ``columns``,
+    before the line's own terminator. Written atomically.
+
+    Args:
+        columns: ``{name: cells}``, one text cell per data row.
 
     Raises:
-        ValueError: if ``column`` is already in the header, the file has no
-            header, or its line count differs from ``len(values) + 1`` (a
-            quoted multi-line field or a blank line would break the one line
-            per row assumption; the CSV writers of this pipeline emit neither).
+        ValueError: if no column is given, a column is already in the header,
+            the file has no header, the columns differ in length, or the line
+            count differs from the row count + 1 (a quoted multi-line field or
+            a blank line would break the one line per row assumption; the CSV
+            writers of this pipeline emit neither).
     """
+    if not columns:
+        raise ValueError(f"{Path(source).name}: no column to append")
     raw = Path(source).read_bytes().decode("utf-8")
     lines = raw.splitlines(keepends=True)
     if not lines:
         raise ValueError(f"{Path(source).name}: empty file, no header")
     header_fields = lines[0].rstrip("\r\n").split(",")
-    if column in header_fields:
-        raise ValueError(f"{Path(source).name}: already has a '{column}' column")
-    if len(lines) != len(values) + 1:
+    for column in columns:
+        if column in header_fields:
+            raise ValueError(f"{Path(source).name}: already has a '{column}' column")
+    lengths = {len(cells) for cells in columns.values()}
+    if len(lengths) != 1:
+        raise ValueError(f"{Path(source).name}: the appended columns differ in length {lengths}")
+    n_values = lengths.pop()
+    if len(lines) != n_values + 1:
         raise ValueError(f"{Path(source).name}: {len(lines) - 1} data line(s) for "
-                         f"{len(values)} row(s); one line per row is required")
-    flags = ["True" if bool(v) else "False" for v in np.asarray(values, dtype=bool)]
+                         f"{n_values} row(s); one line per row is required")
+    suffixes = [",".join(columns)] + [",".join(cells) for cells in zip(*columns.values())]
     out = []
-    for line, suffix in zip(lines, [column] + flags):
+    for line, suffix in zip(lines, suffixes):
         body = line.rstrip("\r\n")
         out.append(f"{body},{suffix}{line[len(body):]}")
     temp = destination.with_name(destination.name + ".partial")
@@ -191,10 +229,11 @@ def build_depth_table_chunk(
     verbatim_rows: np.ndarray,
     verbatim: pd.DataFrame,
     times: np.ndarray,
+    row_touch_ids: np.ndarray,
     vertices: np.ndarray,
     source: str,
 ) -> pd.DataFrame:
-    """The v2 table of consecutive whole rows of a block, from its contact morph.
+    """The v3 table of consecutive whole rows of a block, from its contact morph.
 
     Args:
         morph_table: The morph table of those rows (all of them, or a chunk
@@ -202,6 +241,8 @@ def build_depth_table_chunk(
         verbatim_rows, verbatim: The part of :func:`measured_rows_in_row_order`
             on the same anchors.
         times: The CSV's ``time_nerve``, one value per row.
+        row_touch_ids: The CSV's ``in_valid_touch``, one value per row
+            (``touch_id`` of each entry).
         vertices: The forearm the ids index.
         source: Names the block in error messages.
 
@@ -234,6 +275,7 @@ def build_depth_table_chunk(
             "signed_depth_mm": verbatim["signed_depth_mm"].to_numpy(np.float64),
             "vertex_id": verbatim["vertex_id"].to_numpy(np.int64),
             "is_measured": np.ones(len(rows), dtype=bool),
+            "touch_id": row_touch_ids[rows],
         }),
         pd.DataFrame({
             "row": filled_rows, "time_nerve": times[filled_rows],
@@ -241,12 +283,14 @@ def build_depth_table_chunk(
             "signed_depth_mm": filled[MORPH_DEPTH_COL].to_numpy(np.float64),
             "vertex_id": filled_ids,
             "is_measured": np.zeros(len(filled_rows), dtype=bool),
+            "touch_id": row_touch_ids[filled_rows],
         }),
     ], ignore_index=True)
     parts = parts.iloc[np.argsort(parts["row"].to_numpy(), kind="stable")].reset_index(drop=True)
     if len(parts) and (parts["row"].max() > np.iinfo(np.int32).max
-                       or parts["vertex_id"].max() > np.iinfo(np.int32).max):
-        raise ValueError(f"{source}: row or vertex_id exceeds int32")
+                       or parts["vertex_id"].max() > np.iinfo(np.int32).max
+                       or parts["touch_id"].max() > np.iinfo(np.int32).max):
+        raise ValueError(f"{source}: row, vertex_id or touch_id exceeds int32")
     return parts.astype({column: dtype for column, dtype in BLOCK_COLUMN_DTYPES.items()})
 
 
@@ -255,12 +299,14 @@ def build_interpolated_depth_table(
     measured_rows: pd.DataFrame,
     anchor_row_of_frame: dict,
     times: np.ndarray,
+    row_touch_ids: np.ndarray,
     vertices: np.ndarray,
     source: str,
 ) -> pd.DataFrame:
-    """The whole v2 table of one block (the stage builds it chunk by chunk instead)."""
+    """The whole v3 table of one block (the stage builds it chunk by chunk instead)."""
     verbatim_rows, verbatim = measured_rows_in_row_order(measured_rows, anchor_row_of_frame, source)
-    return build_depth_table_chunk(morph.table, verbatim_rows, verbatim, times, vertices, source)
+    return build_depth_table_chunk(morph.table, verbatim_rows, verbatim, times, row_touch_ids,
+                                   vertices, source)
 
 
 def iter_morph_chunks(
@@ -416,13 +462,18 @@ def interpolate_block_on_forearm(
     depth_table, input_metadata = load_depth_field(depth_field_parquet)
     check_reference_vertex_count(len(surface.vertices), input_metadata, depth_field_parquet.name)
     frame = pd.read_csv(block_csv, low_memory=False)
-    for required in (DEFAULT_FRAME_COL, DEFAULT_TIME_COL, CONTACT_COL):
+    for required in (DEFAULT_FRAME_COL, DEFAULT_TIME_COL, CONTACT_COL, DEFAULT_TOUCH_COL):
         if required not in frame.columns:
             raise KeyError(f"'{required}' not found in {block_csv.name}")
-    if IS_INTERPOLATED_COL in frame.columns:
-        raise ValueError(f"{block_csv.name} already has '{IS_INTERPOLATED_COL}'")
+    for added in (IS_INTERPOLATED_COL, IN_VALID_TOUCH_COL):
+        if added in frame.columns:
+            raise ValueError(f"{block_csv.name} already has '{added}'")
     times = frame[DEFAULT_TIME_COL].to_numpy(np.float64)
+    touch_ids = frame[DEFAULT_TOUCH_COL].to_numpy(np.float64)
     rows, frames = anchor_rows_from_frame_index(frame[DEFAULT_FRAME_COL], block_csv.name)
+    # in_valid_touch (Decision 54), from every anchor, those outside the nerve span included.
+    in_valid_touch = touch_id_per_row(len(frame), rows,
+                                      touch_ids_at_anchors(touch_ids, rows, source))
     measured = MeasuredDepths(
         frame_index=depth_table["frame_index"].to_numpy(np.int64),
         vertex_id=depth_table["vertex_id"].to_numpy(np.int64),
@@ -431,7 +482,8 @@ def interpolate_block_on_forearm(
     precision = int(params.precision_decimals)
     run = prepare_contact_morph(
         frame, rows, frames, surface,
-        times=times, column=CONTACT_COL, precision=precision,
+        times=times, touch_ids=touch_ids, touch_scope=params.touch_scope,
+        column=CONTACT_COL, precision=precision,
         contact_mode=params.contact_mode, cluster_eps=float(params.cluster_eps_mm),
         min_cluster_size=int(params.min_cluster_size),
         max_surface_distance_mm=float(params.max_surface_distance_mm),
@@ -461,7 +513,8 @@ def interpolate_block_on_forearm(
                                    "anchor of the contact morph")
             consumed = hi
             table = build_depth_table_chunk(morph_chunk, verbatim_rows[lo:hi],
-                                            verbatim.iloc[lo:hi], times, surface.vertices, source)
+                                            verbatim.iloc[lo:hi], times, in_valid_touch,
+                                            surface.vertices, source)
             cell_rows, point_cells, _, filled = morph_row_cells(
                 morph_chunk, is_anchor, surface.vertices, precision, with_depths=False)
             chunk_flags = np.zeros(n_rows, dtype=bool)
@@ -484,6 +537,10 @@ def interpolate_block_on_forearm(
         if int(is_interpolated.sum()) != run.n_rows_filled:
             raise RuntimeError(f"{source}: {int(is_interpolated.sum())} row(s) flagged "
                                f"interpolated but {run.n_rows_filled} row(s) filled")
+        outside = is_interpolated & (in_valid_touch <= 0)
+        if params.touch_scope == "within_touch" and outside.any():
+            raise RuntimeError(f"{source}: row {int(np.flatnonzero(outside)[0])} was interpolated "
+                               "outside a validated touch under touch_scope 'within_touch'")
         counts = run.finish()
         metadata = build_block_metadata(
             input_metadata, merged_csv=outputs.csv.name, params=asdict(params),
@@ -491,7 +548,10 @@ def interpolate_block_on_forearm(
             contact_mode=run.mode if run.mode is not None else "none",
             source_commit=SOURCE_COMMIT, source=depth_field_parquet.name)
 
-        append_column_to_csv_text(block_csv, outputs.csv, IS_INTERPOLATED_COL, is_interpolated)
+        append_columns_to_csv_text(block_csv, outputs.csv, {
+            IS_INTERPOLATED_COL: bool_cells(is_interpolated),
+            IN_VALID_TOUCH_COL: int_cells(in_valid_touch),
+        })
         copy_file_bytes(depth_field_parquet, outputs.depth_field)
         writer.close(metadata)
 
@@ -509,6 +569,7 @@ def interpolate_block_on_forearm(
         "n_rows": int(n_rows),
         "n_anchor_rows": int(len(rows)),
         "n_rows_interpolated": int(is_interpolated.sum()),
+        "n_rows_in_valid_touch": int((in_valid_touch > 0).sum()),
         "interpolated_depth_field_rows": {"measured": n_measured,
                                           "filled": int(n_entries - n_measured)},
         "gap_counts": counts.as_dict(),

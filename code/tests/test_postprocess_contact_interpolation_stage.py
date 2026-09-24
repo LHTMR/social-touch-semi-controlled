@@ -99,9 +99,12 @@ ANCHORS = [
     [(20, 2)],                            # 30
 ]
 FRAMES = [20, 21, 22, 23, 24, 26, 27, 28, 29, 30]
+# touch_scope 'any': the pre-Decision 54 rule, so every test written before it
+# (the pinned SHA-256 below included) checks that 'any' reproduces it exactly.
 PARAMS = InterpolationParams(k_neighbours=8, cluster_eps_mm=4.0, min_cluster_size=3,
                              contact_mode="auto", precision_decimals=1,
-                             max_surface_distance_mm=15.0, geodesic_cache_sources=50)
+                             max_surface_distance_mm=15.0, geodesic_cache_sources=50,
+                             touch_scope="any")
 # SHA-256 of the review harness's interpolated CSV for build_block(), written by
 # the code before the morph table refactor (Decision M): the review outputs must
 # not change.
@@ -134,15 +137,16 @@ def exact_grid_vertices() -> np.ndarray:
 
 def build_block(directory: Path, *, session="S", block="01", lead=3, tail=2,
                 zero_head=0, nan_tail_rows=0, time_start=0.5, meta_overrides=None,
-                exact_grid=False):
+                exact_grid=False, touch_labels=None):
     """A ``blocks_rf_centered``-like block: CSV + measured sidecar + forearm PLY.
 
     The first ``zero_head`` rows get a nerve time of exactly 0.0 (anchors among
     them included); the last ``nan_tail_rows`` rows get a NaN nerve time. With
     ``exact_grid``, the forearm is :func:`exact_grid_vertices` and the measured
     positions are the vertices themselves, so the CSV cells, the sidecar and
-    the rounded filled cells hold the same numbers. Returns
-    ``(csv, parquet, ply, vertices)``.
+    the rounded filled cells hold the same numbers. ``touch_labels`` gives the
+    ``single_touch_id`` of each anchor (default: all 1, one touch); the other
+    rows hold NaN, as in the merged CSVs. Returns ``(csv, parquet, ply, vertices)``.
     """
     import plyfile
 
@@ -155,12 +159,15 @@ def build_block(directory: Path, *, session="S", block="01", lead=3, tail=2,
     n_rows = lead + (len(ANCHORS) - 1) * (ROWS_PER_GAP + 1) + 1 + tail
     contact = np.full(n_rows, np.nan, dtype=object)
     frame_index = np.full(n_rows, np.nan)
+    single_touch_id = np.full(n_rows, np.nan)
+    labels = [1] * len(ANCHORS) if touch_labels is None else list(touch_labels)
     records = []
     for k, (points, f) in enumerate(zip(ANCHORS, FRAMES)):
         row = lead + k * (ROWS_PER_GAP + 1)
         coords = [vertices[vid(*p)] for p in points]
         contact[row] = "[" + " ".join(f"[{x:.1f} {y:.1f} {z:.1f}]" for x, y, z in coords) + "]"
         frame_index[row] = f
+        single_touch_id[row] = labels[k]
         for j, p in enumerate(points):
             records.append((f, vid(*p), depth_of(f, j)))
     times = time_start + np.arange(n_rows) / 1000.0
@@ -173,6 +180,7 @@ def build_block(directory: Path, *, session="S", block="01", lead=3, tail=2,
         "contact_points": contact,
         "Nerve_spike": (np.arange(n_rows) % 7 == 0).astype(int),
         "contact_depth": np.where(pd.isna(frame_index), np.nan, 1.23456789),
+        "single_touch_id": single_touch_id,
     })
     stem = f"{session}_semicontrolled_block-order-{block}"
     csv = directory / f"{stem}_merged_data_pca-xyz.csv"
@@ -229,7 +237,7 @@ def review_cells(csv: Path, parquet: Path, ply: Path, vertices, out_dir: Path) -
 
 # ------------------------------------------------------------- stage outputs
 
-def test_stage_csv_is_the_input_plus_one_flag_column(tmp_path):
+def test_stage_csv_is_the_input_plus_the_flag_and_touch_columns(tmp_path):
     csv, _, _, _, outputs, counts = run_stage(tmp_path)
     source_lines = csv.read_bytes().decode("utf-8").splitlines(keepends=True)
     out_lines = outputs.csv.read_bytes().decode("utf-8").splitlines(keepends=True)
@@ -237,14 +245,20 @@ def test_stage_csv_is_the_input_plus_one_flag_column(tmp_path):
     for src, out in zip(source_lines, out_lines):
         body = src.rstrip("\r\n")
         assert out.startswith(body + ",")  # every input byte kept
-        assert out[len(body) + 1:].rstrip("\r\n") in (
-            ("contact_points_is_interpolated",) if src is source_lines[0] else ("True", "False"))
+        added = out[len(body) + 1:].rstrip("\r\n")
+        if src is source_lines[0]:
+            assert added == "contact_points_is_interpolated,in_valid_touch"
+        else:
+            flag, touch = added.split(",")
+            assert flag in ("True", "False") and touch.isdigit()
         assert out.endswith(src[len(body):])  # same terminator
 
     written = pd.read_csv(outputs.csv, dtype={"contact_points": object})
     original = pd.read_csv(csv, dtype={"contact_points": object})
-    assert list(written.columns) == list(original.columns) + ["contact_points_is_interpolated"]
+    assert list(written.columns) == list(original.columns) + ["contact_points_is_interpolated",
+                                                              "in_valid_touch"]
     assert written["contact_points_is_interpolated"].dtype == bool
+    assert written["in_valid_touch"].dtype == np.int64
     pd.testing.assert_series_equal(written["contact_points"], original["contact_points"])
     assert int(written["contact_points_is_interpolated"].sum()) == counts.rows_interpolated == 165
     # Anchors are never flagged.
@@ -271,10 +285,10 @@ def test_interpolated_depth_field_schema_and_metadata(tmp_path):
     csv, parquet, _, vertices, outputs, counts = run_stage(tmp_path)
     table, meta = read_block_depth_field(outputs.interpolated_depth_field)
     assert list(table.columns) == ["row", "time_nerve", "x", "y", "z", "signed_depth_mm",
-                                   "vertex_id", "is_measured"]
+                                   "vertex_id", "is_measured", "touch_id"]
     assert [str(t) for t in table.dtypes] == ["int32", "float64", "float32", "float32", "float32",
-                                              "float64", "int32", "bool"]
-    assert meta["schema"] == "contact_depth_field_interpolated" and meta["schema_version"] == "2"
+                                              "float64", "int32", "bool", "int32"]
+    assert meta["schema"] == "contact_depth_field_interpolated" and meta["schema_version"] == "3"
     assert meta["source_schema_version"] == "2"
     source_meta = {k.decode(): v.decode() for k, v in pq.read_schema(parquet).metadata.items()}
     for key in ("coordinate_space", "reference_ply", "reference_ply_vertex_count",
@@ -300,7 +314,8 @@ def _rewrite_metadata(path: Path, **changes):
 
 
 @pytest.mark.parametrize("changes, message", [
-    ({"schema_version": "3"}, "schema_version"),
+    ({"schema_version": "4"}, "schema_version"),
+    ({"schema_version": "2"}, "outdated.*Recompute"),
     ({"schema_version": "1"}, "schema_version"),
     ({"schema": "contact_depth_field"}, "schema"),
     ({"coordinate_space": "kinect_native"}, "coordinate_space"),
@@ -450,7 +465,8 @@ def _driver():
 def _options(**changes):
     return {**{"k_neighbours": 8, "cluster_eps_mm": 4.0, "min_cluster_size": 3,
                "contact_mode": "auto", "precision_decimals": 1,
-               "max_surface_distance_mm": 15.0, "geodesic_cache_sources": 50}, **changes}
+               "max_surface_distance_mm": 15.0, "geodesic_cache_sources": 50,
+               "touch_scope": "within_touch"}, **changes}
 
 
 def test_driver_writes_all_outputs_and_is_idempotent(tmp_path):
@@ -479,6 +495,9 @@ def test_driver_writes_all_outputs_and_is_idempotent(tmp_path):
     (_options(k_neighbours=True), TypeError),
     (_options(cluster_eps_mm="4"), TypeError),
     (_options(contact_mode="both"), ValueError),
+    ({k: v for k, v in _options().items() if k != "touch_scope"}, KeyError),
+    (_options(touch_scope=None), KeyError),
+    (_options(touch_scope="touch"), ValueError),
     (_options(max_surface_distance_mm=0.0), ValueError),
 ])
 def test_driver_rejects_invalid_options(tmp_path, options, error):
@@ -747,7 +766,9 @@ def _morph_options(frame, parquet):
 
     depth_table, _ = load_depth_field(parquet)
     return dict(
-        times=frame["time_nerve"].to_numpy(np.float64), column="contact_points",
+        times=frame["time_nerve"].to_numpy(np.float64),
+        touch_ids=frame["single_touch_id"].to_numpy(np.float64), touch_scope=PARAMS.touch_scope,
+        column="contact_points",
         precision=PARAMS.precision_decimals, contact_mode=PARAMS.contact_mode,
         cluster_eps=PARAMS.cluster_eps_mm, min_cluster_size=PARAMS.min_cluster_size,
         max_surface_distance_mm=PARAMS.max_surface_distance_mm,
@@ -787,7 +808,7 @@ def test_chunked_stage_equals_the_pre_streaming_whole_table_write(tmp_path):
     from postprocessing.contact_interpolation import (
         interpolate_contact_morph, load_depth_field, write_block_depth_field)
     from postprocessing.contact_interpolation.interpolation_rules import (
-        anchor_rows_from_frame_index)
+        anchor_rows_from_frame_index, touch_id_per_row, touch_ids_at_anchors)
     from postprocessing.contact_interpolation.pipeline_stage import (
         build_interpolated_depth_table)
 
@@ -801,9 +822,11 @@ def test_chunked_stage_equals_the_pre_streaming_whole_table_write(tmp_path):
     carried = morph.columns["contact_points_interpolated"].to_numpy(dtype=object)
     span = ~pd.isna(carried[rows])
     depth_table, _ = load_depth_field(parquet)
+    touch = touch_id_per_row(len(frame), rows,
+                             touch_ids_at_anchors(frame["single_touch_id"], rows, "S"))
     table = build_interpolated_depth_table(
         morph, depth_table, dict(zip(frames[span].tolist(), rows[span].tolist())),
-        frame["time_nerve"].to_numpy(np.float64), surface.vertices, "S")
+        frame["time_nerve"].to_numpy(np.float64), touch, surface.vertices, "S")
     metadata = read_block_depth_field(chunked.interpolated_depth_field)[1]
     reference = tmp_path / "reference.parquet"
     write_block_depth_field(table, metadata, reference)
@@ -872,7 +895,7 @@ def _block_table(n: int, seed: int = 0) -> pd.DataFrame:
         "row": rows, "time_nerve": rows / 1000.0 + 0.5,
         "x": rng.normal(size=n), "y": rng.normal(size=n), "z": rng.normal(size=n),
         "signed_depth_mm": -rng.random(n), "vertex_id": rng.integers(0, 500, n),
-        "is_measured": rng.random(n) < 0.1,
+        "is_measured": rng.random(n) < 0.1, "touch_id": rng.integers(0, 4, n),
     }).astype(BLOCK_COLUMN_DTYPES)
 
 
@@ -1696,3 +1719,215 @@ def test_render_options_require_touch_filter_and_separator_frames(monkeypatch):
     for bad in (0, 2.5, True):
         with pytest.raises(ValueError, match="separator_frames"):
             options_with(separator_frames=bad)
+
+
+# ------------------------------------------- Decision 54: touch scope, in_valid_touch
+
+# single_touch_id of the ten anchors of build_block(): touches 1-4, with gaps
+# between two touches, into and out of "no touch" (0), and between two 0s.
+TOUCH_LABELS = [0, 1, 1, 2, 2, 0, 3, 3, 4, 4]
+
+
+def _scoped_run(tmp_path: Path, scope: str, **block_kwargs):
+    import dataclasses
+
+    csv, parquet, ply, vertices = build_block(tmp_path / "blocks_rf_centered",
+                                              touch_labels=TOUCH_LABELS, **block_kwargs)
+    outputs = _outputs(csv, parquet, tmp_path / "blocks_contact_interpolated")
+    counts = interpolate_block_on_forearm(csv, parquet, ply, _surface(vertices),
+                                          dataclasses.replace(PARAMS, touch_scope=scope),
+                                          outputs, session="S", block="block-order-01")
+    return csv, outputs, counts
+
+
+def _anchor_labels(csv: Path):
+    frame = pd.read_csv(csv)
+    rows = np.flatnonzero(frame["frame_index"].notna().to_numpy())
+    return frame, rows, frame["single_touch_id"].to_numpy()[rows].astype(int)
+
+
+def test_touch_scope_rules():
+    from postprocessing.contact_interpolation.interpolation_rules import (
+        apply_touch_scope, touch_id_per_row, touch_ids_at_anchors)
+
+    ids = np.array([1, 1, 2, 2, 0, 0, 3])
+    assert apply_touch_scope([0, 1, 2, 3, 4, 5], ids, "within_touch") == ([0, 2], 4)
+    assert apply_touch_scope([0, 1, 2, 3, 4, 5], ids, "any") == ([0, 1, 2, 3, 4, 5], 0)
+    with pytest.raises(ValueError, match="touch_scope"):
+        apply_touch_scope([0], ids, "touch")
+    # Carried forward from each anchor up to the next; 0 before the first.
+    np.testing.assert_array_equal(touch_id_per_row(10, np.array([2, 5, 8]), np.array([3, 0, 7])),
+                                  [0, 0, 3, 3, 3, 0, 0, 0, 7, 7])
+    np.testing.assert_array_equal(touch_id_per_row(3, np.array([], np.int64),
+                                                   np.array([], np.int64)), [0, 0, 0])
+    labels = np.array([np.nan, 2.0, np.nan, 0.0])
+    np.testing.assert_array_equal(touch_ids_at_anchors(labels, np.array([1, 3]), "b"), [2, 0])
+
+
+@pytest.mark.parametrize("bad", [np.nan, 1.5, -1.0, np.inf])
+def test_touch_label_must_be_an_integer_at_least_zero_on_every_anchor(bad):
+    from postprocessing.contact_interpolation.interpolation_rules import touch_ids_at_anchors
+
+    labels = np.array([np.nan, 2.0, np.nan, 0.0])
+    labels[3] = bad
+    with pytest.raises(ValueError, match=r"row 3 \(a Kinect-frame row\): touch label"):
+        touch_ids_at_anchors(labels, np.array([1, 3]), "b")
+
+
+@pytest.mark.parametrize("scope", ["within_touch", "any"])
+@pytest.mark.parametrize("bad", [np.nan, 2.5, -3.0])
+def test_stage_raises_on_a_missing_or_invalid_touch_label(tmp_path, scope, bad):
+    import dataclasses
+
+    csv, parquet, ply, vertices = build_block(tmp_path / "in", touch_labels=TOUCH_LABELS)
+    frame = pd.read_csv(csv)
+    frame.loc[int(np.flatnonzero(frame["frame_index"].notna())[4]), "single_touch_id"] = bad
+    frame.to_csv(csv, index=False)
+    outputs = _outputs(csv, parquet, tmp_path / "out")
+    with pytest.raises(ValueError, match="touch label"):
+        interpolate_block_on_forearm(csv, parquet, ply, _surface(vertices),
+                                     dataclasses.replace(PARAMS, touch_scope=scope), outputs,
+                                     session="S", block="block-order-01")
+    assert not outputs.csv.exists() and not outputs.interpolated_depth_field.exists()
+
+
+def test_stage_raises_without_a_touch_label_column(tmp_path):
+    csv, parquet, ply, vertices = build_block(tmp_path / "in")
+    pd.read_csv(csv).drop(columns="single_touch_id").to_csv(csv, index=False)
+    with pytest.raises(KeyError, match="single_touch_id"):
+        interpolate_block_on_forearm(csv, parquet, ply, _surface(vertices), PARAMS,
+                                     _outputs(csv, parquet, tmp_path / "out"),
+                                     session="S", block="block-order-01")
+
+
+def test_within_touch_fills_only_gaps_inside_one_validated_touch(tmp_path):
+    csv, within, c_within = _scoped_run(tmp_path / "within", "within_touch")
+    _, anyone, c_any = _scoped_run(tmp_path / "any", "any")
+    _, rows, labels = _anchor_labels(csv)
+    flags_w = pd.read_csv(within.csv)["contact_points_is_interpolated"].to_numpy()
+    flags_a = pd.read_csv(anyone.csv)["contact_points_is_interpolated"].to_numpy()
+
+    # Gaps filled under 'any', split by the touch rule.
+    same, boundary = [], []
+    for k in range(len(rows) - 1):
+        if flags_a[rows[k] + 1]:
+            (same if labels[k] > 0 and labels[k] == labels[k + 1] else boundary).append(k)
+    assert same and boundary  # the fixture exercises both
+    expected = np.zeros_like(flags_a)
+    for k in same:
+        expected[rows[k] + 1:rows[k + 1]] = True
+    np.testing.assert_array_equal(flags_w, expected)
+
+    assert (c_within.interpolated, c_within.touch_boundary) == (len(same), len(boundary))
+    assert (c_any.interpolated, c_any.touch_boundary) == (len(same) + len(boundary), 0)
+    for reason in ("onset", "offset", "frame_skip", "no_contact", "no_nerve_time_rows",
+                   "no_nerve_time_anchors"):
+        assert getattr(c_within, reason) == getattr(c_any, reason)
+    assert c_within.rows_interpolated == int(flags_w.sum())
+
+    # The gaps kept are filled exactly as under 'any'.
+    t_w, meta_w = read_block_depth_field(within.interpolated_depth_field)
+    t_a, meta_a = read_block_depth_field(anyone.interpolated_depth_field)
+    kept = t_a[t_a["is_measured"] | flags_w[t_a["row"].to_numpy()]].reset_index(drop=True)
+    pd.testing.assert_frame_equal(t_w, kept)
+    assert json.loads(meta_w["gap_counts"])["touch_boundary"] == len(boundary)
+    assert meta_w["param_touch_scope"] == "within_touch" and meta_a["param_touch_scope"] == "any"
+    report = json.loads(within.report.read_text())
+    assert report["gap_counts"]["touch_boundary"] == len(boundary)
+    assert report["params"]["touch_scope"] == "within_touch"
+
+
+def test_in_valid_touch_is_each_anchor_label_carried_forward(tmp_path):
+    # A NaN tail of 40 rows holds the last two anchors (both of touch 4).
+    csv, outputs, counts = _scoped_run(tmp_path, "within_touch", lead=3, nan_tail_rows=40)
+    frame, rows, labels = _anchor_labels(csv)
+    written = pd.read_csv(outputs.csv)
+    touch = written["in_valid_touch"].to_numpy()
+    assert written["in_valid_touch"].dtype == np.int64
+
+    assert (touch[:rows[0]] == 0).all()  # before the first Kinect frame
+    np.testing.assert_array_equal(touch[rows], labels)  # = single_touch_id on anchors
+    for k, row in enumerate(rows):  # carried up to the next Kinect frame
+        stop = rows[k + 1] if k + 1 < len(rows) else len(touch)
+        assert (touch[row:stop] == labels[k]).all()
+    first_nan = int(np.flatnonzero(frame["time_nerve"].isna())[0])
+    assert counts.no_nerve_time_anchors == 2
+    assert (touch[first_nan:] > 0).all()  # outside the nerve span: the carried value
+
+    flags = written["contact_points_is_interpolated"].to_numpy()
+    assert flags.any() and (touch[flags] > 0).all()  # never outside a validated touch
+    table, _ = read_block_depth_field(outputs.interpolated_depth_field)
+    np.testing.assert_array_equal(table["touch_id"].to_numpy(), touch[table["row"].to_numpy()])
+    report = json.loads(outputs.report.read_text())
+    assert report["n_rows_in_valid_touch"] == int((touch > 0).sum())
+
+
+def test_session_depth_field_carries_touch_id_and_refuses_the_old_version(tmp_path):
+    aggregate = _aggregate_module()
+    csvs, parquets, ply = _two_block_session(tmp_path)
+    out_csv = tmp_path / "S_semicontrolled_aggregated_session.csv"
+    out_parquet = tmp_path / "S_semicontrolled_aggregated_contact_depth_field_interpolated.parquet"
+    aggregate.aggregate_session_blocks(csvs, out_csv, input_parquets=parquets,
+                                       aggregated_parquet_path=out_parquet, forearm_ply_path=ply)
+    merged = pd.read_csv(out_csv)
+    blocks = [pd.read_csv(p) for p in csvs]
+    np.testing.assert_array_equal(merged["in_valid_touch"].to_numpy(),
+                                  np.concatenate([b["in_valid_touch"].to_numpy() for b in blocks]))
+    table, meta = read_session_depth_field(out_parquet)
+    assert meta["schema_version"] == "2" and table["touch_id"].dtype == np.int32
+    np.testing.assert_array_equal(
+        table["touch_id"].to_numpy(),
+        np.concatenate([read_block_depth_field(p)[0]["touch_id"].to_numpy() for p in parquets]))
+
+    _rewrite_metadata(out_parquet, schema_version="1")
+    with pytest.raises(ValueError, match="outdated.*Recompute"):
+        read_session_depth_field(out_parquet)
+    _rewrite_metadata(out_parquet, schema_version="3")
+    with pytest.raises(ValueError, match="schema_version"):
+        read_session_depth_field(out_parquet)
+
+
+def test_old_block_parquets_are_refused_by_every_reader(tmp_path):
+    from postprocessing.contact_interpolation.interpolated_depth_field_io import (
+        iter_block_row_groups, write_session_depth_field)
+
+    _, _, _, _, outputs, _ = run_stage(tmp_path)
+    _rewrite_metadata(outputs.interpolated_depth_field, schema_version="2")
+    with pytest.raises(ValueError, match="outdated.*Recompute"):
+        next(iter_block_row_groups(outputs.interpolated_depth_field, ["row"]))
+    with pytest.raises(ValueError, match="outdated.*Recompute"):
+        write_session_depth_field([outputs.interpolated_depth_field], ["01"],
+                                  tmp_path / "session.parquet")
+    assert not (tmp_path / "session.parquet").exists()
+
+
+def test_review_stage_source_checks_touch_ids_and_refuses_old_stage_csvs(tmp_path):
+    from postprocessing.contact_interpolation.interpolation_rules import (
+        anchor_rows_from_frame_index)
+    from postprocessing.contact_interpolation.review_stage_source import (
+        check_stage_block, read_stage_columns)
+
+    _, files, ply, vertices = _both_sources(tmp_path)
+    columns = read_stage_columns(files.csv)
+    rows, _ = anchor_rows_from_frame_index(columns["frame_index"], "block")
+    check_stage_block(files, columns, rows, ply, len(vertices), PARAMS, "S")  # consistent
+    wrong = columns.copy()
+    wrong.loc[int(rows[2]), "in_valid_touch"] += 1
+    with pytest.raises(ValueError, match="touch_id"):
+        check_stage_block(files, wrong, rows, ply, len(vertices), PARAMS, "S")
+
+    old = pd.read_csv(files.csv).drop(columns="in_valid_touch")
+    old.to_csv(files.csv, index=False)
+    with pytest.raises(KeyError, match="Decision 54"):
+        read_stage_columns(files.csv)
+
+
+def test_shipped_yamls_scope_interpolation_within_touches():
+    from ruamel.yaml import YAML
+
+    yaml = YAML(typ="rt")
+    stage = yaml.load(WORKFLOW_YAML.read_text(encoding="utf-8"))
+    review = yaml.load(REVIEW_YAML.read_text(encoding="utf-8"))
+    assert stage["tasks"]["interpolate_contacts_on_forearm"]["options"]["touch_scope"] == \
+        "within_touch"
+    assert review["tasks"]["interpolate_contacts"]["options"]["touch_scope"] == "within_touch"

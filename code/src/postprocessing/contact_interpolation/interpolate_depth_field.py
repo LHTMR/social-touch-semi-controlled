@@ -33,7 +33,9 @@ merged-CSV rows whose ``frame_index`` is not null; an anchor's contacts are the
 depth-field rows of that ``frame_index``. A gap between two consecutive anchors
 is interpolated only when their frame indices differ by exactly 1 and both carry
 contacts; every other gap is left empty and counted by reason (``onset``,
-``offset``, ``frame_skip``, ``no_contact``). Gaps whose morph used the
+``offset``, ``frame_skip``, ``no_contact``). This tool reads no touch labels, so
+it applies no touch scope (Decision 54 of the plan concerns the contact tool and
+the pipeline stage): its ``touch_boundary`` count is always 0. Gaps whose morph used the
 single-vertex rule of ``surface_morph.nearest_share`` are still interpolated and
 also counted under ``empty_share_single_vertex``. Anchors without a nerve time
 (a head or tail of the block outside the nerve recording) are left out before
@@ -142,7 +144,7 @@ import pyarrow.parquet as pq
 
 from .interpolation_rules import (
     AGGREGATES,
-    GAP_REASONS,
+    FRAME_CONTACT_REASONS,
     GapReasonCounts,
     anchor_rows_from_frame_index,
     check_reference_vertex_count,
@@ -434,13 +436,17 @@ def interpolate_depth_table(
     counts = GapReasonCounts(interpolated=len(to_fill), rows_interpolated=n_rows_filled,
                              empty_share_single_vertex=n_empty_share_gaps,
                              no_nerve_time_rows=span.no_nerve_time_rows,
-                             no_nerve_time_anchors=span.no_nerve_time_anchors, **reasons)
+                             no_nerve_time_anchors=span.no_nerve_time_anchors,
+                             # This standalone tool reads no touch labels, so it applies no
+                             # touch scope (as touch_scope 'any', Decision 54 of the plan):
+                             # no gap is left empty as a touch boundary.
+                             touch_boundary=0, **reasons)
     logger.info(
         "%s: %d anchors; %d gaps interpolated (%d rows; %d with an empty cluster share "
         "given the single nearest vertex); left empty: %s",
         source, len(rows), counts.interpolated, counts.rows_interpolated,
         counts.empty_share_single_vertex,
-        ", ".join(f"{reason}={reasons[reason]}" for reason in GAP_REASONS),
+        ", ".join(f"{reason}={reasons[reason]}" for reason in FRAME_CONTACT_REASONS),
     )
 
     row = np.concatenate(out_row)

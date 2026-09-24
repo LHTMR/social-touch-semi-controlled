@@ -31,6 +31,25 @@ contact. Every other gap is left as it is and counted by reason:
 * ``offset``     - adjacent frames, the later one has no contact;
 * ``no_contact`` - adjacent frames, neither has a contact.
 
+Touch scope (Decision 54 of the plan)
+-------------------------------------
+A gap that passes the frame and contact rule above is then subject to the
+required option ``touch_scope``:
+
+* ``within_touch`` - the gap is filled only when both anchors carry the same
+  *validated touch* label (a touch id > 0). Every other such gap (two different
+  touches, a touch and no touch, or no touch on either side) is left empty and
+  counted as ``touch_boundary``;
+* ``any`` - the touch labels are not consulted (the rule before Decision 54);
+  ``touch_boundary`` is then 0.
+
+The labels are one integer per anchor, >= 0, where 0 means "not in a validated
+touch" (outside a touch, or a rejected one). The caller passes them in as an
+array (:func:`touch_ids_at_anchors`); this module does not know which column
+they come from. Each row of a block also gets a *touch id per row*
+(:func:`touch_id_per_row`): an anchor's own label, carried forward over the
+rows after it up to the next anchor, and 0 before the first anchor.
+
 Nerve-recorded span (Decision J of the plan)
 --------------------------------------------
 The Kinect recording can outlast the nerve recording (or start before it): the
@@ -63,7 +82,13 @@ import pandas as pd
 from scipy.spatial import cKDTree
 
 REFERENCE_VERTEX_COUNT_KEY = "reference_ply_vertex_count"  # depth-field parquet metadata
-GAP_REASONS = ("onset", "offset", "frame_skip", "no_contact")
+# Reasons of the frame and contact rule (:func:`classify_gaps`), then the touch
+# scope's own reason (:func:`apply_touch_scope`). Every gap left empty is
+# counted under exactly one of GAP_REASONS.
+FRAME_CONTACT_REASONS = ("onset", "offset", "frame_skip", "no_contact")
+TOUCH_BOUNDARY = "touch_boundary"
+GAP_REASONS = FRAME_CONTACT_REASONS + (TOUCH_BOUNDARY,)
+TOUCH_SCOPES = ("within_touch", "any")
 AGGREGATES = ("min", "max", "mean")
 # A blended depth (1 - t) * a + t * b can round one ULP past [a, b]; the bound
 # check allows this much (1 pm) and no more.
@@ -82,7 +107,9 @@ class GapReasonCounts:
 
     Counts are of gaps (spans with at least one row between two anchors), plus
     the number of rows filled. A gap is counted under exactly one of
-    ``interpolated``, ``onset``, ``offset``, ``frame_skip`` and ``no_contact``.
+    ``interpolated``, ``onset``, ``offset``, ``frame_skip``, ``no_contact`` and
+    ``touch_boundary`` (an otherwise interpolable gap whose anchors are not in
+    one validated touch, under ``touch_scope: within_touch``).
     ``empty_share_single_vertex`` is a subset of ``interpolated``: the gaps
     whose morph gave at least one cluster the single-vertex rule of
     ``surface_morph.nearest_share``.
@@ -98,6 +125,7 @@ class GapReasonCounts:
     offset: int
     frame_skip: int
     no_contact: int
+    touch_boundary: int
     rows_interpolated: int
     empty_share_single_vertex: int
     no_nerve_time_rows: int
@@ -307,15 +335,16 @@ def classify_gaps(
 
     Returns:
         ``(reasons, to_fill)``: the count of left-empty gaps per reason in
-        :data:`GAP_REASONS`, and the anchor positions ``k`` whose gap to
-        ``k + 1`` is interpolable. Adjacent anchor rows form no gap and are in
-        neither.
+        :data:`FRAME_CONTACT_REASONS`, and the anchor positions ``k`` whose gap
+        to ``k + 1`` is interpolable under the frame and contact rule (the
+        touch scope, :func:`apply_touch_scope`, is applied after it).
+        Adjacent anchor rows form no gap and are in neither.
     """
     if len(contacts_per_anchor) != len(rows):
         raise ValueError(
             f"{len(contacts_per_anchor)} contact counts for {len(rows)} anchors"
         )
-    reasons = {reason: 0 for reason in GAP_REASONS}
+    reasons = {reason: 0 for reason in FRAME_CONTACT_REASONS}
     to_fill: List[int] = []
     for k in range(len(rows) - 1):
         if rows[k + 1] - rows[k] - 1 <= 0:
@@ -333,6 +362,104 @@ def classify_gaps(
         else:
             to_fill.append(k)
     return reasons, to_fill
+
+
+# ------------------------------------------------------------------ touches
+
+def require_touch_scope(touch_scope: str, source: str) -> str:
+    """Return ``touch_scope`` if it is one of :data:`TOUCH_SCOPES`, else raise."""
+    if touch_scope not in TOUCH_SCOPES:
+        raise ValueError(f"{source}: touch_scope {touch_scope!r} not in {TOUCH_SCOPES}")
+    return touch_scope
+
+
+def touch_ids_at_anchors(
+    touch_ids: Sequence[float], anchor_rows: np.ndarray, source: str,
+) -> np.ndarray:
+    """The touch label of each anchor row, validated, as int64.
+
+    Args:
+        touch_ids: One value per row of the block (only the anchor rows are
+            read; the rows between anchors may hold anything, NaN included).
+        anchor_rows: Positional anchor rows.
+        source: Names the block in error messages.
+
+    Raises:
+        ValueError: if ``touch_ids`` is not 1-D, an anchor row lies outside
+            it, or an anchor row's label is missing (NaN), not finite, not
+            integer-valued or negative.
+    """
+    values = np.asarray(touch_ids, dtype=np.float64)
+    if values.ndim != 1:
+        raise ValueError(f"{source}: touch labels must be 1-D, got shape {values.shape}")
+    rows = np.asarray(anchor_rows, dtype=np.int64)
+    if rows.size and (rows.min() < 0 or rows.max() >= len(values)):
+        raise ValueError(f"{source}: anchor rows outside the {len(values)} touch label(s)")
+    at = values[rows]
+    bad = ~np.isfinite(at)
+    bad[~bad] = (at[~bad] != np.round(at[~bad])) | (at[~bad] < 0)
+    if bad.any():
+        k = int(np.flatnonzero(bad)[0])
+        raise ValueError(
+            f"{source}: row {int(rows[k])} (a Kinect-frame row): touch label {at[k]!r} is not "
+            f"an integer >= 0 ({int(bad.sum())} anchor row(s) affected); every Kinect-frame "
+            "row must carry one (0 = not in a validated touch)"
+        )
+    return at.astype(np.int64)
+
+
+def apply_touch_scope(
+    to_fill: Sequence[int], anchor_touch_ids: np.ndarray, touch_scope: str,
+) -> Tuple[List[int], int]:
+    """Keep the interpolable gaps that ``touch_scope`` allows.
+
+    Args:
+        to_fill: Anchor positions ``k`` interpolable under the frame and
+            contact rule (:func:`classify_gaps`).
+        anchor_touch_ids: The label of each anchor (:func:`touch_ids_at_anchors`).
+        touch_scope: ``'within_touch'`` keeps a gap only if both anchors hold
+            the same label > 0; ``'any'`` keeps every gap.
+
+    Returns:
+        ``(kept, n_touch_boundary)``: the gaps to fill, in order, and the
+        number left empty (counted as ``touch_boundary``).
+    """
+    require_touch_scope(touch_scope, "apply_touch_scope")
+    ids = np.asarray(anchor_touch_ids, dtype=np.int64)
+    if touch_scope == "any":
+        return [int(k) for k in to_fill], 0
+    kept = [int(k) for k in to_fill if ids[k] > 0 and ids[k] == ids[k + 1]]
+    return kept, len(to_fill) - len(kept)
+
+
+def touch_id_per_row(
+    n_rows: int, anchor_rows: np.ndarray, anchor_touch_ids: np.ndarray,
+) -> np.ndarray:
+    """The touch id of every row: each anchor's label carried forward.
+
+    A Kinect-frame (anchor) row holds its own label; the rows after it, up to
+    the next anchor, hold that label too; the rows before the first anchor
+    hold 0. Pass all of the block's anchors, those outside the nerve-recorded
+    span included, so the rows of a head or tail without a nerve time keep the
+    carried value.
+
+    Returns:
+        int64, one value per row, >= 0.
+    """
+    rows = np.asarray(anchor_rows, dtype=np.int64)
+    ids = np.asarray(anchor_touch_ids, dtype=np.int64)
+    if rows.ndim != 1 or rows.shape != ids.shape:
+        raise ValueError(f"anchor rows {rows.shape} and touch ids {ids.shape} must be 1-D "
+                         "and of equal length")
+    if rows.size and (rows[0] < 0 or rows[-1] >= n_rows or (np.diff(rows) <= 0).any()):
+        raise ValueError(f"anchor rows must be strictly increasing inside [0, {n_rows})")
+    if (ids < 0).any():
+        raise ValueError("touch ids must be >= 0")
+    last = np.searchsorted(rows, np.arange(n_rows, dtype=np.int64), side="right") - 1
+    out = np.zeros(n_rows, dtype=np.int64)
+    has = last >= 0
+    out[has] = ids[last[has]]
+    return out
 
 
 # -------------------------------------------------------- on the surface

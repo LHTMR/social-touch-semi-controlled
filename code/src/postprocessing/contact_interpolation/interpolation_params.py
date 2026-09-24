@@ -1,6 +1,6 @@
 """The interpolation options of the contact morph, validated once at the DAG edge.
 
-Both workflows that run the morph read the same seven options from their DAG
+Both workflows that run the morph read the same eight options from their DAG
 YAML: the review harness (``configs/contact_interpolation_review_dag.yaml``,
 task ``interpolate_contacts``) and the canonical postprocessing stage
 (``configs/postprocess_workflow_kinect_auto_dag.yaml``, task
@@ -14,6 +14,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 from typing import Mapping
+
+# The touch scopes (Decision 54) are defined once, with the rule that applies them.
+from .interpolation_rules import TOUCH_SCOPES
 
 CONTACT_MODES = ("auto", "single", "multi")
 
@@ -29,6 +32,7 @@ class InterpolationParams:
     precision_decimals: int
     max_surface_distance_mm: float
     geodesic_cache_sources: int
+    touch_scope: str
 
     @classmethod
     def from_options(cls, options: Mapping, where: str) -> "InterpolationParams":
@@ -42,7 +46,8 @@ class InterpolationParams:
         Raises:
             KeyError: if an option is missing or unknown.
             TypeError: if an option has the wrong type (a bool is not a number).
-            ValueError: if a value is out of range or ``contact_mode`` unknown.
+            ValueError: if a value is out of range, or ``contact_mode`` or
+                ``touch_scope`` unknown.
         """
         names = [f.name for f in fields(cls)]
         missing = [name for name in names if name not in options or options[name] is None]
@@ -71,6 +76,9 @@ class InterpolationParams:
         mode = options["contact_mode"]
         if mode not in CONTACT_MODES:
             raise ValueError(f"{where}.contact_mode {mode!r} not in {CONTACT_MODES}")
+        scope = options["touch_scope"]
+        if scope not in TOUCH_SCOPES:
+            raise ValueError(f"{where}.touch_scope {scope!r} not in {TOUCH_SCOPES}")
         return cls(
             k_neighbours=integer("k_neighbours", 1),
             cluster_eps_mm=positive("cluster_eps_mm"),
@@ -79,4 +87,5 @@ class InterpolationParams:
             precision_decimals=integer("precision_decimals", 0),
             max_surface_distance_mm=positive("max_surface_distance_mm"),
             geodesic_cache_sources=integer("geodesic_cache_sources", 1),
+            touch_scope=str(scope),
         )

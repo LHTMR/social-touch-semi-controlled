@@ -35,6 +35,13 @@ contact point. Every other gap is left as it is and counted by reason:
 The rule is implemented once, in ``interpolation_rules.py``, and shared with
 ``interpolate_depth_field.py``.
 
+A gap that passes it is then subject to the required ``touch_scope``
+(Decision 54 of the plan): with ``within_touch`` it is filled only when both
+anchors carry the same validated touch label (> 0), and is otherwise left
+empty and counted as ``touch_boundary``; with ``any`` the labels are not
+consulted. The labels (one per row, read on the anchor rows only; 0 = not in
+a validated touch) are passed in by the caller as an array.
+
 Rows before the first and after the last anchor are never filled (no
 extrapolation). Rows without a nerve time (a head or tail of the block outside
 the nerve recording) are left out, their anchors included, before the gap rule
@@ -88,9 +95,12 @@ from scipy.spatial import cKDTree
 
 from .interpolation_rules import (
     GAP_REASONS,
+    TOUCH_BOUNDARY,
+    TOUCH_SCOPES,
     GapReasonCounts,
     aggregate_by_key,
     anchor_rows_from_frame_index,
+    apply_touch_scope,
     check_reference_vertex_count,
     check_vertex_ids_in_range,
     classify_gaps,
@@ -98,6 +108,8 @@ from .interpolation_rules import (
     depths_at_vertices,
     require_depths_within,
     require_on_surface,
+    require_touch_scope,
+    touch_ids_at_anchors,
     validate_anchors,
 )
 from .interpolate_depth_field import load_depth_field
@@ -126,6 +138,9 @@ AREA_COL = "contact_area_metadata"  # optional; logged as a cross-check on the d
 DEFAULT_FRAME_COL = "frame_index"  # non-null exactly on kinect-frame (anchor) rows
 DEFAULT_PRECISION = 1  # decimals; matches the input's ~0.1 mm precision
 DEFAULT_TIME_COL = "time_nerve"  # dense (neural-rate) time column carried into the output
+# Validated touch per Kinect-frame row: > 0 a validated touch, 0 outside a touch or a
+# rejected one, NaN on the 1 kHz rows (review_single_touches.py).
+DEFAULT_TOUCH_COL = "single_touch_id"
 # Plan contact-interpolation-import, Success Criteria; precedent in the
 # knowledge-base note bug-rf-explorer-nearest-vertex-distance.md.
 DEFAULT_MAX_SURFACE_DISTANCE_MM = 15.0
@@ -722,6 +737,8 @@ def prepare_contact_morph(
     surface: SurfaceModel,
     *,
     times: np.ndarray,
+    touch_ids: np.ndarray,
+    touch_scope: str,
     column: str,
     precision: Optional[int],
     contact_mode: str,
@@ -741,9 +758,15 @@ def prepare_contact_morph(
         raise KeyError(f"{source}: '{column}' not found. Columns: {list(frame.columns)}")
     if contact_mode not in CONTACT_MODES:
         raise ValueError(f"{source}: contact_mode {contact_mode!r} not in {CONTACT_MODES}")
+    require_touch_scope(touch_scope, source)
     all_rows, all_frames = validate_anchors(len(frame), anchor_rows, anchor_frames, source)
     if len(np.asarray(times)) != len(frame):
         raise ValueError(f"{source}: {len(np.asarray(times))} times for {len(frame)} rows")
+    if len(np.asarray(touch_ids)) != len(frame):
+        raise ValueError(f"{source}: {len(np.asarray(touch_ids))} touch labels for "
+                         f"{len(frame)} rows")
+    # Every Kinect-frame row must carry a valid label, whatever the scope.
+    touch_ids_at_anchors(touch_ids, all_rows, source)
     span = clip_anchors_to_nerve_span(times, all_rows, all_frames, source)
     rows, frames = span.rows, span.frames
     measured_depths, n_depth_rows_dropped = drop_measured_frames(measured_depths,
@@ -767,6 +790,8 @@ def prepare_contact_morph(
 
     # Classify every gap first, so the mode is detected only when needed.
     reasons, to_fill = classify_gaps(rows, frames, counts_per_anchor)
+    to_fill, reasons[TOUCH_BOUNDARY] = apply_touch_scope(
+        to_fill, touch_ids_at_anchors(touch_ids, rows, source), touch_scope)
     mode_used: Optional[str] = None
     if to_fill:
         # One decision per block, held for the whole block.
@@ -797,6 +822,8 @@ def interpolate_contact_morph(
     surface: SurfaceModel,
     *,
     times: np.ndarray,
+    touch_ids: np.ndarray,
+    touch_scope: str,
     column: str,
     precision: Optional[int],
     contact_mode: str,
@@ -827,6 +854,12 @@ def interpolate_contact_morph(
         times: The block's nerve time, one value per row (NaN outside the
             nerve recording). Anchors outside the nerve-recorded span are left
             out (``interpolation_rules.clip_anchors_to_nerve_span``).
+        touch_ids: The touch label of each row (the caller's column of
+            validated touch ids); only the anchor rows are read, and each must
+            be an integer >= 0 (0 = not in a validated touch).
+        touch_scope: ``'within_touch'`` fills a gap only between two anchors
+            of the same touch (> 0), counting the others as ``touch_boundary``;
+            ``'any'`` does not consult the labels (Decision 54).
         column: The contact-points column.
         precision: Decimals of the filled coordinates (``None`` = full).
         contact_mode: ``'auto'``, ``'single'`` or ``'multi'``.
@@ -852,15 +885,17 @@ def interpolate_contact_morph(
         no table entry. The row count is that of ``frame``.
 
     Raises:
-        ValueError: on invalid anchors, a row without a nerve time inside the
-            nerve-recorded span, an unparsable or non-string anchor cell,
+        ValueError: on invalid anchors, an unknown ``touch_scope``, a missing
+            or invalid touch label on an anchor row, a row without a nerve
+            time inside the nerve-recorded span, an unparsable or non-string anchor cell,
             a contact value on a non-anchor row, an unknown ``contact_mode``, or
             a point off the surface, depth rows that do not match the anchor
             points one to one, or a blended depth outside its anchors' range.
         RuntimeError: when two contacts cannot be joined over the surface.
     """
     run = prepare_contact_morph(
-        frame, anchor_rows, anchor_frames, surface, times=times, column=column,
+        frame, anchor_rows, anchor_frames, surface, times=times, touch_ids=touch_ids,
+        touch_scope=touch_scope, column=column,
         precision=precision, contact_mode=contact_mode, cluster_eps=cluster_eps,
         min_cluster_size=min_cluster_size, max_surface_distance_mm=max_surface_distance_mm,
         measured_depths=measured_depths, source=source,
@@ -941,6 +976,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--frame-col", default=DEFAULT_FRAME_COL,
                         help=f"Kinect frame-index column, non-null on anchor rows "
                              f"(default: {DEFAULT_FRAME_COL})")
+    parser.add_argument("--touch-col", default=DEFAULT_TOUCH_COL,
+                        help=f"Validated-touch label column, an integer >= 0 on every anchor row "
+                             f"(0 = not in a validated touch; default: {DEFAULT_TOUCH_COL})")
+    parser.add_argument("--touch-scope", required=True, choices=TOUCH_SCOPES,
+                        help="'within_touch' fills a gap only between two Kinect frames of the "
+                             "same validated touch; 'any' ignores the touch labels (Decision 54)")
     parser.add_argument("-k", type=int, default=DEFAULT_K, help=f"kNN neighbours (default: {DEFAULT_K})")
     parser.add_argument("--geodesic-cache-sources", type=int, default=DEFAULT_GEODESIC_CACHE_SOURCES,
                         help=f"Single-source geodesic rows kept in memory "
@@ -980,7 +1021,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args.outdir.mkdir(parents=True, exist_ok=True)
     for csv_path, parquet in zip(args.contacts, args.depth_fields):
         frame = pd.read_csv(csv_path, low_memory=False)
-        for required in (args.frame_col, args.time_col):
+        for required in (args.frame_col, args.time_col, args.touch_col):
             if required not in frame.columns:
                 raise KeyError(f"'{required}' not found in {csv_path.name}. Columns: {list(frame.columns)}")
         if AREA_COL in frame.columns:  # cross-check only; never drives the algorithm
@@ -991,6 +1032,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         interpolated, _ = interpolate_contact_column(
             frame, rows, frames, surface,
             times=frame[args.time_col].to_numpy(np.float64),
+            touch_ids=frame[args.touch_col].to_numpy(np.float64), touch_scope=args.touch_scope,
             column=args.column, precision=precision, contact_mode=args.contact_mode,
             cluster_eps=args.cluster_eps, min_cluster_size=args.min_cluster_size,
             max_surface_distance_mm=args.max_surface_distance_mm,

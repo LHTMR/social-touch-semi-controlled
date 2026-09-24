@@ -5,7 +5,7 @@ form, ragged per row, self-describing, consumed by the analysis repository):
 
 1. **Per block**, ``<block>_contact_depth_field_interpolated_pca-xyz.parquet`` in
    ``3_merged/<session>/blocks_contact_interpolated/``, schema
-   ``contact_depth_field_interpolated`` version ``2`` (:data:`BLOCK_COLUMN_DTYPES`)::
+   ``contact_depth_field_interpolated`` version ``3`` (:data:`BLOCK_COLUMN_DTYPES`)::
 
        row              int32    positional row of the block CSV (the neural timeline)
        time_nerve       float64  the CSV's time_nerve on that row
@@ -14,6 +14,9 @@ form, ragged per row, self-describing, consumed by the analysis repository):
        signed_depth_mm  float64  negative = penetrating
        vertex_id        int32    index into the reference forearm PLY
        is_measured      bool     True on anchor (Kinect-frame) rows
+       touch_id         int32    the stage CSV's ``in_valid_touch`` on that row: the
+                                 validated touch the row belongs to, 0 = none
+                                 (Decision 54)
 
    Measured rows are the input sidecar's rows of that Kinect frame, verbatim and
    in file order, duplicates included, with ``row`` set to the anchor's CSV row.
@@ -22,11 +25,14 @@ form, ragged per row, self-describing, consumed by the analysis repository):
    gap left empty, and rows outside the nerve-recorded span, have no entry.
    Version 1 of the same schema name is the standalone depth-field tool's output
    (``interpolate_depth_field.py``: per-vertex aggregated anchors, its own
-   morph); the two readers refuse each other's version.
+   morph); the two readers refuse each other's version. Version 2 is this
+   stage's output before Decision 54 (no ``touch_id``, and gaps filled across
+   touch boundaries); the reader refuses it with a message to recompute.
 
 2. **Per session**, ``<session>_semicontrolled_aggregated_contact_depth_field_interpolated.parquet``
    in ``3_merged/<session>/``, schema ``contact_depth_field_interpolated_session``
-   version ``1``: the blocks' tables concatenated in block order, ``row`` kept
+   version ``2`` (version 1: before Decision 54, no ``touch_id``; refused, with
+   a message to recompute): the blocks' tables concatenated in block order, ``row`` kept
    per block, plus ``source_block_file`` (the block parquet's file name) and
    ``block_order_id`` (the ``NN`` of ``block-order-NN``, a string, as in the
    aggregated CSV). The metadata lists the blocks with their gap counts.
@@ -68,11 +74,19 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 BLOCK_SCHEMA = "contact_depth_field_interpolated"
-BLOCK_SCHEMA_VERSION = "2"
+BLOCK_SCHEMA_VERSION = "3"
 SUPPORTED_BLOCK_SCHEMA_VERSIONS = frozenset({BLOCK_SCHEMA_VERSION})
 SESSION_SCHEMA = "contact_depth_field_interpolated_session"
-SESSION_SCHEMA_VERSION = "1"
+SESSION_SCHEMA_VERSION = "2"
 SUPPORTED_SESSION_SCHEMA_VERSIONS = frozenset({SESSION_SCHEMA_VERSION})
+# Earlier versions of the stage's own outputs (Decision 54 added touch_id and the
+# within-touch gap rule). They are refused with a message to recompute, never read.
+# Block version 1 is the standalone depth-field tool's schema, not an older stage output.
+OUTDATED_BLOCK_SCHEMA_VERSIONS = frozenset({"2"})
+OUTDATED_SESSION_SCHEMA_VERSIONS = frozenset({"1"})
+RECOMPUTE_HINT = ("it was written before Decision 54 (no touch_id column; gaps filled across "
+                  "touch boundaries). Recompute it: rerun interpolate_contacts_on_forearm "
+                  "with force_processing: true, then aggregate_session")
 PRODUCED_BY = "postprocessing.contact_interpolation.pipeline_stage"
 SESSION_PRODUCED_BY = "_4_merging.aggregate_blocks_session"
 
@@ -102,6 +116,7 @@ BLOCK_COLUMN_DTYPES: Dict[str, np.dtype] = {
     "signed_depth_mm": np.dtype(np.float64),
     "vertex_id": np.dtype(np.int32),
     "is_measured": np.dtype(bool),
+    "touch_id": np.dtype(np.int32),
 }
 _BLOCK_ARROW_SCHEMA = pa.schema([
     pa.field(ROW_COL, pa.int32()),
@@ -112,6 +127,7 @@ _BLOCK_ARROW_SCHEMA = pa.schema([
     pa.field("signed_depth_mm", pa.float64()),
     pa.field("vertex_id", pa.int32()),
     pa.field("is_measured", pa.bool_()),
+    pa.field("touch_id", pa.int32()),
 ])
 # Rows held in memory at a time by the streaming writers (Decision U): the
 # pipeline stage's chunks of the block table and the session concatenation's
@@ -188,9 +204,18 @@ def build_block_metadata(
     return out
 
 
+def _require_schema_version(version: str, supported, outdated, source: str) -> None:
+    """Raise on an outdated version with the recompute hint; others fall through."""
+    if version in outdated:
+        raise ValueError(f"{source}: schema_version {version!r} is outdated (this reader "
+                         f"accepts only {sorted(supported)}); {RECOMPUTE_HINT}")
+
+
 def _validate_block_metadata(metadata: Mapping[str, str], source: str) -> None:
     _require_keys(metadata, BLOCK_REQUIRED_KEYS, source)
     _require_value(metadata, "schema", BLOCK_SCHEMA, source)
+    _require_schema_version(metadata["schema_version"], SUPPORTED_BLOCK_SCHEMA_VERSIONS,
+                            OUTDATED_BLOCK_SCHEMA_VERSIONS, source)
     if metadata["schema_version"] not in SUPPORTED_BLOCK_SCHEMA_VERSIONS:
         raise ValueError(f"{source}: schema_version {metadata['schema_version']!r} not in "
                          f"{sorted(SUPPORTED_BLOCK_SCHEMA_VERSIONS)}; refusing to decode it on a guess")
@@ -222,6 +247,8 @@ def _validate_block_table(table: pd.DataFrame, source: str) -> None:
             raise ValueError(f"{source}: column '{column}' holds a non-finite value")
     if (table["vertex_id"].to_numpy() < 0).any():
         raise ValueError(f"{source}: negative vertex_id")
+    if (table["touch_id"].to_numpy() < 0).any():
+        raise ValueError(f"{source}: negative touch_id")
 
 
 def _write_atomically(arrow: pa.Table, path: Path) -> None:
@@ -472,6 +499,8 @@ def iter_block_row_groups(path: Path, columns: Sequence[str], *,
                     raise ValueError(f"{path.name}: column '{column}' holds a non-finite value")
             if "vertex_id" in arrays and (arrays["vertex_id"] < 0).any():
                 raise ValueError(f"{path.name}: negative vertex_id")
+            if "touch_id" in arrays and (arrays["touch_id"] < 0).any():
+                raise ValueError(f"{path.name}: negative touch_id")
             rows = arrays[ROW_COL]
             if len(rows):
                 if int(rows[0]) < 0 or int(rows[0]) < last_row or (np.diff(rows) < 0).any():
@@ -596,6 +625,8 @@ def read_session_depth_field(path: Path) -> Tuple[pd.DataFrame, Dict[str, str]]:
     metadata = _decode_metadata(arrow.schema)
     _require_keys(metadata, SESSION_REQUIRED_KEYS, path.name)
     _require_value(metadata, "schema", SESSION_SCHEMA, path.name)
+    _require_schema_version(metadata["schema_version"], SUPPORTED_SESSION_SCHEMA_VERSIONS,
+                            OUTDATED_SESSION_SCHEMA_VERSIONS, path.name)
     if metadata["schema_version"] not in SUPPORTED_SESSION_SCHEMA_VERSIONS:
         raise ValueError(f"{path.name}: schema_version {metadata['schema_version']!r} not in "
                          f"{sorted(SUPPORTED_SESSION_SCHEMA_VERSIONS)}; refusing to decode it on a guess")

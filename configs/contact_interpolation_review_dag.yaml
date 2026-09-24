@@ -39,6 +39,10 @@ tasks:
       # Single-source geodesic rows kept in memory (LRU). 6000 rows = ~1.3 GB at the
       # 17 929-vertex ST16-05 forearm (all-pairs would be ~4 GB); results do not depend on it.
       geodesic_cache_sources: 6000
+      # within_touch | any. within_touch fills a gap only between two Kinect frames of
+      # the same validated touch (single_touch_id > 0); the others count as
+      # touch_boundary. any ignores the touch labels. Keep equal to the postprocess YAML.
+      touch_scope: within_touch
     depends_on: []
 
   # Step 2: one side-by-side review video per block (first to last Kinect frame,
