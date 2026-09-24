@@ -98,7 +98,7 @@ Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` 
 - [x] **Review outputs unchanged by the refactor:** the review CSV of a synthetic block has the same SHA-256 as before (test).
 - [x] **aggregate_session:** concatenates CSVs and interpolated parquets (`block_order_id` as a string, `row` per block), copies the PLY, and raises on an empty list, an unreadable block, a name without `block-order-NN` or a missing PLY (tests).
 - [x] **Workflow guard:** an empty list parameter raises inside the executor (stage FAILED, never completed); a failed session does not stop the batch, which then raises with a failure summary (tests).
-- [ ] **Phase 6:** the 11 checked sessions recomputed through the workflow (orchestrator).
+- [ ] **Phase 6:** the 11 checked sessions recomputed through the workflow (orchestrator). *Partial:* 8 of 11 complete and verified (ST16-05 blocks 01–11 verified, blocks 12–16 and aggregate missing; ST18-01, ST18-04 not run). The run was stopped by the memory reaper on 2026-09-24.
 
 ## Definitions
 
@@ -414,19 +414,64 @@ code/tests/test_contact_interpolation.py
 **Dependencies:** Phases 3, 3b, 3c.
 
 ### Phase 6: Recompute all checked sessions (orchestrator)
-**Started:** —
-**Completed:** —
+**Started:** 2026-09-23
+**Completed:** — (run interrupted: 8 of 11 sessions complete, see the run notes)
 **Goal:** The 11 `valid_configs_ST*` sessions of the postprocess DAG YAML (Decision S; list unchanged) have `blocks_contact_interpolated/`, the session interpolated parquet and a refreshed aggregated CSV.
 
 - [x] 6.1 Prerequisite (Decision T): the RF-passthrough copies in `center_on_receptive_field.py` use `shutil.copyfile`, so the passthrough sessions are no longer stale on every run. Test `test_rf_passthrough_outputs_are_not_older_than_inputs` (fails on the `copy2` code, passes on the fix).
 - [x] 6.2 Check free disk space against the Phase 5 size estimate: F: has 722 GB free (2026-09-23); the 11 sessions need an estimated 32–39 GB (measured sidecars 0.73 GB × 20–25 for the block parquets, the same again for the session parquets, plus the CSV and sidecar copies, 1.8 GB + 0.7 GB). ST16-05 alone is 11–13 GB.
-- [ ] 6.3 Run `postprocess_workflow_kinect_auto.py` with the shipped DAG YAML; confirm in the log which stages ran.
-- [ ] 6.4 Check each session's reports (`gap_counts`, `no_nerve_time_*`, ST14-02 block 01 zero head of 360 rows) and read back every parquet with its reader.
+- [ ] 6.3 Run `postprocess_workflow_kinect_auto.py` with the shipped DAG YAML; confirm in the log which stages ran. **Partial:** started 2026-09-23 22:13 and stopped at 2026-09-24 ~04:26 by Claude Code's memory-pressure reaper, during ST16-05 block 12. Complete: ST13-01, ST13-02, ST13-03, ST14-01, ST14-02, ST14-04, ST16-02, ST16-03. ST16-05 has blocks 01–11 only, with no aggregate. ST18-01 and ST18-04 were not started. Stage confirmation done: in every session reached, all stages up to and including `center_on_receptive_field` logged up to date; only `interpolate_contacts_on_forearm` and `aggregate_session` ran.
+- [ ] 6.4 Check each session's reports (`gap_counts`, `no_nerve_time_*`, ST14-02 block 01 zero head of 360 rows) and read back every parquet with its reader. **Done for the 8 complete sessions and for ST16-05 blocks 01–11; all passed** (`scratchpad/pipeline/verify_phase6.py`, `verify_<sid>.json`). ST14-02 block 01: span rows 360–71 953 of 73 100, so the head is 360 rows and the tail 1 146 (`no_nerve_time_rows` 1 506, anchors 45).
 - [ ] 6.5 Tick the Phase 6 success criterion; move the plan to `completed/` when Basil accepts.
 
 **Phase 6 notes:**
 - **Read-only preflight (2026-09-23)** of every up-to-date check with the workflow's own path construction (`scratchpad/pipeline/preflight_all.py`): `fetch_forearm_of_reference`, `apply_icp_registration`, `deduplicate_xy`, `project_contacts_onto_forearm` and `calibrate_pca_xyz` are up to date in all 11 sessions; `interpolate_contacts_on_forearm` runs for all 99 blocks (no outputs yet); `aggregate_session` runs for all 11.
 - **The RF passthrough outputs were rewritten once, on 2026-09-23 22:06–22:08,** by a first version of the preflight whose patch of `should_process_task` missed the stage modules (the `_5_postprocessing` package rebinds the module names to the functions). For the 7 `no_cluster_found` sessions the real check returned stale and the stage ran with the Decision T code: 60 block CSVs, 60 sidecars, 7 forearm PLYs and 7 `rf_center_origin.json` were rewritten, byte-identical to their `blocks_pca_calibrated/` / `forearm_pca_calibrated/` sources (checked). This is the one re-run Decision T predicts; `center_on_receptive_field` is now up to date in all 11 sessions. Side effect: the review harness's ST13-01 outputs (`contact_interpolation_review/`, finished 21:41) now have older mtimes than their `blocks_rf_centered/` inputs, so a later review run re-interpolates and re-renders ST13-01 unless its outputs are kept deliberately.
+
+- **Phase 6 run (2026-09-23 22:13 → 2026-09-24 ~04:26, 6 h 13 min, interrupted).** The command was `postprocess_workflow_kinect_auto.py --dag-config configs/postprocess_workflow_kinect_auto_dag.yaml` at 010dac6, with the log at `scratchpad/pipeline/phase6_run.log`. Guard A was re-checked just before the run with the read-only preflight (every stage patched through `sys.modules`, `clean_task_outputs` raising): all 11 sessions were up to date through `center_on_receptive_field`, `interpolate_contacts_on_forearm` would run for 99/99 blocks, and `aggregate_session` would run after it. The harness killed the run for low system memory right after ST16-05 block 12 (5.15 M sidecar rows, 2 623 gaps, 84 810 filled rows) had logged its gap counts, before its outputs were written. Blocks 12–16 have no output files and no `.partial` left behind. The ST16-05, ST18-01 and ST18-04 aggregated CSVs are still the 2026-08-19 ones, from before interpolation. A re-run skips everything already written and resumes at ST16-05 block 12. That block and ST18-01 (the largest sidecars) are the likely memory peaks: for comparison, block 04 took 47 min and produced 115 M parquet rows.
+- **Verification** (`verify_phase6.py`, read-only), per block:
+  - The CSV equals the input line by line, plus `,<flag>`, and its columns are the input's plus `contact_points_is_interpolated`.
+  - The `contact_points` column has the same SHA-256 as the input, and the row count equals `blocks_rf_centered`.
+  - The sidecar is byte-identical to the input's.
+  - The v2 parquet reads back through `read_block_depth_field`. Its filled rows are exactly the flagged rows. Its measured and filled counts and its `gap_counts` metadata equal the report's.
+
+  Per session:
+  - The aggregated CSV rows and flag sum equal the blocks' sums.
+  - The session parquet row count equals the sum of the block parquets. It reads back with `read_session_depth_field` at ≤ 60 M rows; above that, the reader's metadata, column and dtype checks run batch by batch, because a pandas load of 250 M+ rows does not fit in RAM.
+  - The PLY copy is byte-identical to `forearm_rf_centered/`.
+
+  Every check passed for every session and block listed below.
+- **Results.** Gap reasons are onset / offset / frame_skip / no_contact. Block parquet GB is the total of the block parquets. Runtime is the total of the reports' `runtime_s`.
+
+| Session | blocks | rows | rows interpolated | gaps filled | gap reasons | empty_share_single_vertex | no_nerve_time rows / anchors | interp. parquet rows | block parquet GB | session parquet GB | runtime |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| ST13-01 | 4 | 354 865 | 206 088 | 6 374 | 352 / 353 / 0 / 3 540 | 619 | 799 / 23 | 24 990 875 | 0.24 | 0.24 | 4.4 min |
+| ST13-02 | 8 | 455 764 | 233 122 | 7 210 | 152 / 151 / 0 / 6 050 | 230 | 3 477 / 102 | 42 200 739 | 0.38 | 0.38 | 6.9 min |
+| ST13-03 | 10 | 642 596 | 298 512 | 9 232 | 283 / 280 / 0 / 9 359 | 517 | 3 916 / 114 | 76 075 890 | 0.69 | 0.69 | 12.0 min |
+| ST14-01 | 9 | 495 297 | 243 951 | 7 545 | 224 / 221 / 0 / 6 688 | 345 | 5 804 / 172 | 77 656 540 | 0.71 | 0.71 | 14.1 min |
+| ST14-02 | 6 | 495 666 | 317 224 | 9 811 | 327 / 321 / 0 / 4 326 | 935 | 2 662 / 79 | 154 723 575 | 1.47 | 1.48 | 35.4 min |
+| ST14-04 | 3 | 157 633 | 70 299 | 2 174 | 115 / 115 / 0 / 2 076 | 83 | 8 249 / 246 | 17 052 063 | 0.16 | 0.16 | 3.1 min |
+| ST16-02 | 15 | 950 896 | 469 630 | 14 525 | 329 / 326 / 0 / 13 118 | 694 | 7 285 / 214 | 249 462 662 | 2.30 | 2.30 | 57.0 min |
+| ST16-03 | 5 | 276 498 | 130 500 | 4 036 | 61 / 61 / 0 / 4 089 | 125 | 1 458 / 43 | 36 012 775 | 0.33 | 0.33 | 6.0 min |
+| ST16-05 (blocks 01–11 of 16) | 11 | 944 397 | 516 288 | 15 968 | 766 / 758 / 0 / 10 813 | 1 497 | 553 / 16 | 355 203 712 | 3.47 | — | 121.4 min |
+| ST18-01, ST18-04 | not run | | | | | | | | | | |
+
+  ST14-04 equals the smoke run (157 633 aggregated rows, 17.05 M parquet rows). `frame_skip` is 0 in every block. The 32 WARNINGs in the log are all the Decision J/P "rows without a nerve time" message, one per block with a head or tail (ST13-01 1, ST13-02 4, ST13-03 6, ST14-01 6, ST14-02 2, ST14-04 3, ST16-02 7, ST16-03 2, ST16-05 1). There is no other warning, error or traceback.
+- **Disk.** The new stage outputs are 17.6 GB: 11.3 GB in `blocks_contact_interpolated/` and 6.3 GB of session parquets. F: free space fell by 30.9 GB, of which 13.7 GB is the concurrent review render of ST16-05 (`contact_interpolation_review/`, finished 03:54). The session parquet is about 1.0× the total of its blocks, as estimated. For the 8 complete sessions, the block parquets are 6.28 GB against 0.295 GB of measured sidecars, or 21×, which is inside the 20–25× estimate.
+- **Memory fix before the resume (Decision U, 2026-09-24).** Measured with psutil RSS sampling at 20 ms, on real blocks run into the scratchpad (`scratchpad/measure_block.py`, `verify_block.py`, `probe_block.py`). "Above baseline" is measured after the surface model is built (baseline 0.34 GB).
+
+  | block | parquet rows | before: peak above baseline | after: peak above baseline |
+  |---|---|---|---|
+  | ST16-05 block 07 | 5.69 M | 2.73 GB (check_table_matches_cells) | 1.41 GB |
+  | ST14-04 block 02 (whole hand) | 7.71 M | 2.94 GB (check_table_matches_cells) | 1.04 GB |
+  | ST16-05 block 12 (probe, first 10 chunks = 20.4 M rows, then stopped; nothing written) | — | killed at ~140–160 M rows | 2.82 GB; RSS between chunks flat at 2.56–2.59 GB from chunk 2 on (geodesic cache full, 6 000 slots) |
+
+  Before: ~380–480 B per parquet row, so block 12 (~5.15 M sidecar rows × 26–30 filled/measured ratio → ~140–160 M rows) needed about 55–75 GB on a 64 GB machine. After: the peak no longer grows with the block. It is made of constants (CSV frame, sidecar, parsed anchors, the geodesic cache of ≤ 1.3 GB at 17 929 vertices) plus one chunk (~0.6 GB). The estimate for the whole of block 12 is ≤ 3.5 GB, adding the transient 0.6 GB of the CSV text copy. For ST18-01 (1 094 vertices, cache ≈ 14 MB; largest sidecar block 14, 4.77 M rows) the estimate is ≤ 3 GB. Aggregation: ST14-04 session parquet 1.63 GB → 0.69 GB (bounded by a 2 M-row batch, versus ~210 B per row of the largest block before, so ~30 GB for ST16-05). The streamed session CSV of ST16-05 blocks 01–11 peaked at 0.23 GB.
+- **Identity checks (Decision U).**
+  - Stage re-run on finished real blocks into the scratchpad: ST14-04 block 03 (chunk 50 000, ~53 chunks), ST14-04 block 02 (whole hand, default chunk) and ST16-05 block 07. For each, the interpolated parquet is **byte-identical** to the Phase 6 output, and `Table.equals(check_metadata=True)` holds with the same schema metadata and row groups. The CSV and sidecar are byte-identical, and the report equals the old one except `created`, `runtime_s` and `outputs`.
+  - `aggregate_session` on ST14-04 into the scratchpad: the CSV is byte-identical and the session parquet `Table.equals` the existing one with metadata (18 row groups each). The PLY is byte-identical.
+  - Streamed CSV versus the old `pd.concat` CSV on ST16-05 blocks 01–11 (944 397 rows; dtypes bool, float64, int64, object): byte-identical.
+  - The HEAD session writer and the new one give equal ST14-04 session parquets.
 
 **Dependencies:** Phase 5.
 
@@ -556,6 +601,12 @@ code/tests/test_contact_interpolation.py
 - **R. Plan fix** (Basil, 2026-09-23). The Phase 3b note calling the ST13-01 `coordinate_space: pca_calibrated` label stale is corrected: RF-centring passthrough by design (`no_cluster_found`), 7 of 11 sessions.
 - **S. Checked sessions** (Basil, 2026-09-23). The 11 `valid_configs_ST*` folders already listed in the postprocess DAG YAML's `kinect_configs`; the list is not changed.
 - **T. RF passthrough copies keep this run's mtime** (orchestrator, 2026-09-23). `center_on_receptive_field`'s no-cluster passthrough copied the block CSVs, sidecars and forearm PLY with `shutil.copy2`, which keeps the PCA stage's modification times; its input forearm PLY is written after the PCA block files, so `should_process_task` found the stage stale on every run in the 7 passthrough sessions (e.g. ST14-04: PLY 17:13:07.98 > block 01 CSV 17:13:01.46). The copies now use `shutil.copyfile`, as Phase 5 did for the sidecar and PLY copies: bytes preserved, mtime = time of this run. The stage re-runs once per passthrough session, then stays up to date. The only other `copy2` in postprocessing, `fetch_forearm_of_reference` (single input, single output, equal mtimes, and the check is a strict `>`), is never stale and is left unchanged. Prerequisite of Phase 6 (task 6.1).
+- **U. Memory-bounded stage and aggregation** (orchestrator, under Basil's standing authorisation, 2026-09-24). The Phase 6 run was killed for low memory during ST16-05 block 12. Cause: the stage held a whole block's long-form table in memory several times over (morph parts, sorted table, per-row point strings, the depth table and its sorted copy, the check's parsed coordinates and canonical copies, the arrow table), about 380–480 B per parquet row at peak (measured, Phase 6 notes); block 12 has ~140–160 M rows. `aggregate_session` read each block parquet whole into pandas plus two Python string lists (~210 B per row of the largest block) and concatenated every block CSV before writing. Rule: memory is bounded by a chunk size, and no output value changes.
+  - The morph runs as a stream (`prepare_contact_morph` → `ContactMorphRun.segments()`, one `MorphSegment` per anchor inside the nerve span: its measured entries, then its gap if filled). `interpolate_contact_morph` concatenates all segments, so the review path and its outputs are unchanged.
+  - The stage groups whole segments into chunks of ≥ `STREAM_CHUNK_ROWS` = 2 000 000 entries (`iter_morph_chunks`; a chunk never splits a CSV row) and, per chunk, builds the v2 rows (`build_depth_table_chunk`), derives the chunk's string cells (`morph_row_cells`), runs every assertion of `check_table_matches_cells` and the sidecar-vs-morph comparison on it, and writes it. Across chunks it keeps only per-CSV-row arrays; it also checks that each sidecar row is consumed exactly once, that no row is flagged in two chunks, and that the flagged total equals the rows filled.
+  - `BlockDepthFieldWriter` validates each chunk as the whole-table writer does, plus `row` sorted across chunks. The metadata (gap counts, including `empty_share_single_vertex`) is known only after the last gap, and pyarrow's `ParquetWriter` fixes the Arrow schema metadata at open (`add_key_value_metadata` does not reach `schema_arrow.metadata`, tested). So chunks are spilled to an LZ4 Arrow IPC file in a temporary directory of the system temp folder (not the OneDrive data folder) and transcoded into the parquet at `close(metadata)`, re-cut into 1 Mi-row groups like a whole-table write. The spill is removed on success and on any exception.
+  - `write_session_depth_field` streams record batches (`batch_rows`, default `STREAM_CHUNK_ROWS`), validating each batch as `read_block_depth_field` validates a table, plus `row` sorted across batches. `write_aggregated_csv` writes the session CSV one block at a time: a first pass reads each block to learn the column set and the dtypes `pd.concat` gives (a proxy of row 0 plus each column's first non-NA row keeps dtype, emptiness and all-NA state, which are what concat's typing depends on), and the second pass re-reads, aligns and appends each block. It costs one extra read of each block CSV.
+  - No config option: the chunk size bounds memory and changes no output. The postprocess YAML is unchanged. Putting it in the interpolation options would also have changed the `param_*` metadata.
 
 ## Noted, out of scope
 

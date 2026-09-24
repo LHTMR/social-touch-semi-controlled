@@ -39,6 +39,11 @@ Metadata carried from the input sidecar without restamping
 (``rf_center_origin`` status ``no_cluster_found``) and ``rf_centered``
 otherwise; both are valid in ``blocks_rf_centered/`` and nothing else is.
 
+Both tables are written in bounded pieces (Decision U: a whole-hand block
+holds over 100 M rows): the block table chunk by chunk
+(:class:`BlockDepthFieldWriter`), the session table record batch by record
+batch; the files are those a whole-table write gives, row groups aside.
+
 Writes are atomic (temporary file + ``os.replace``). Readers raise on an
 unknown schema, version, column set, dtype or metadata value, rather than
 decode on a guess. The shared ``contact_depth_field_io`` reader cannot read
@@ -52,6 +57,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Mapping, Sequence, Tuple
 
@@ -106,6 +113,12 @@ _BLOCK_ARROW_SCHEMA = pa.schema([
     pa.field("vertex_id", pa.int32()),
     pa.field("is_measured", pa.bool_()),
 ])
+# Rows held in memory at a time by the streaming writers (Decision U): the
+# pipeline stage's chunks of the block table and the session concatenation's
+# record batches. A memory bound only; no output value depends on it.
+STREAM_CHUNK_ROWS = 2_000_000
+# pyarrow's default maximum row-group length, which a whole-table write uses.
+_ROW_GROUP_ROWS = 1024 * 1024
 SESSION_COLUMNS = tuple(BLOCK_COLUMN_DTYPES) + (SOURCE_BLOCK_FILE_COL, BLOCK_ORDER_ID_COL)
 _SESSION_ARROW_SCHEMA = pa.schema(list(_BLOCK_ARROW_SCHEMA) + [
     pa.field(SOURCE_BLOCK_FILE_COL, pa.string()),
@@ -238,6 +251,119 @@ def write_block_depth_field(table: pd.DataFrame, metadata: Mapping[str, str], pa
     _write_atomically(arrow.replace_schema_metadata(dict(metadata)), path)
 
 
+class BlockDepthFieldWriter:
+    """Write a block table chunk by chunk, so memory stays bounded (Decision U).
+
+    The file is the one :func:`write_block_depth_field` writes from the whole
+    table: same schema, metadata, row order and values; only the row-group
+    layout may differ. The metadata (it holds the gap counts) is known only
+    once the last chunk is built, and parquet keeps the Arrow schema metadata
+    in the footer written at open time by ``pq.ParquetWriter``
+    (``add_key_value_metadata`` does not reach ``schema_arrow.metadata``).
+    The chunks are therefore spilled to an LZ4-compressed Arrow IPC file in a
+    temporary directory of the system temp folder, and :meth:`close`
+    transcodes it batch by batch into the parquet, written atomically.
+
+    Every chunk is validated as :func:`write_block_depth_field` validates a
+    whole table, and ``row`` must not decrease across chunks. Use as a context
+    manager: leaving the block on an exception removes the spill and writes
+    nothing.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._spill_dir = Path(tempfile.mkdtemp(prefix="contact_depth_field_"))
+        self._spill = self._spill_dir / "chunks.arrow"
+        self._sink = pa.OSFile(str(self._spill), "wb")
+        self._ipc = pa.ipc.new_file(self._sink, _BLOCK_ARROW_SCHEMA,
+                                    options=pa.ipc.IpcWriteOptions(compression="lz4"))
+        self._last_row = -1
+        self.n_rows = 0
+        self._open = True
+
+    def write_chunk(self, table: pd.DataFrame) -> None:
+        """Append consecutive rows of the block table (columns and dtypes as the whole)."""
+        if not self._open:
+            raise RuntimeError(f"{self.path.name}: writer already closed")
+        _validate_block_table(table, self.path.name)
+        rows = table[ROW_COL].to_numpy()
+        if len(rows) and int(rows[0]) < self._last_row:
+            raise ValueError(f"{self.path.name}: chunk starts at {ROW_COL} {int(rows[0])}, "
+                             f"after a chunk that ended at {self._last_row}; "
+                             f"'{ROW_COL}' must be sorted across chunks")
+        arrow = pa.Table.from_pandas(table, schema=_BLOCK_ARROW_SCHEMA, preserve_index=False)
+        self._ipc.write_table(arrow.replace_schema_metadata(None))
+        if len(rows):
+            self._last_row = int(rows[-1])
+        self.n_rows += len(rows)
+
+    def close(self, metadata: Mapping[str, str]) -> None:
+        """Write the parquet with ``metadata`` (validated as the whole-table writer does)."""
+        if not self._open:
+            raise RuntimeError(f"{self.path.name}: writer already closed")
+        for key, value in metadata.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise ValueError(f"{self.path.name}: metadata {key!r}: {value!r} is not str -> str")
+        _validate_block_metadata(metadata, self.path.name)
+        self._close_spill()
+        temp = self.path.with_name(self.path.name + ".partial")
+        try:
+            schema = _BLOCK_ARROW_SCHEMA.with_metadata(dict(metadata))
+            n_read = 0
+            with pa.OSFile(str(self._spill), "rb") as source:
+                reader = pa.ipc.open_file(source)
+                with pq.ParquetWriter(temp, schema, compression="zstd") as writer:
+                    # Re-cut the chunks into full row groups, as a whole-table write
+                    # would: every group _ROW_GROUP_ROWS rows but the last.
+                    pending = pa.Table.from_batches([], schema=_BLOCK_ARROW_SCHEMA)
+                    for i in range(reader.num_record_batches):
+                        batch = reader.get_batch(i)
+                        n_read += batch.num_rows
+                        pending = pa.concat_tables([pending, pa.Table.from_batches([batch])])
+                        full = (pending.num_rows // _ROW_GROUP_ROWS) * _ROW_GROUP_ROWS
+                        if full:
+                            writer.write_table(pending.slice(0, full).replace_schema_metadata(
+                                dict(metadata)), row_group_size=_ROW_GROUP_ROWS)
+                            pending = pending.slice(full)
+                    if pending.num_rows or n_read == 0:
+                        writer.write_table(pending.replace_schema_metadata(dict(metadata)),
+                                           row_group_size=_ROW_GROUP_ROWS)
+            if n_read != self.n_rows:
+                raise RuntimeError(f"{self.path.name}: read {n_read} spilled rows, "
+                                   f"wrote {self.n_rows}")
+            os.replace(temp, self.path)
+        finally:
+            if temp.exists():
+                temp.unlink()
+            self._remove_spill()
+
+    def abort(self) -> None:
+        """Drop everything written so far; nothing reaches ``path``."""
+        if self._open:
+            self._close_spill()
+        self._remove_spill()
+
+    def _close_spill(self) -> None:
+        self._open = False
+        self._ipc.close()
+        self._sink.close()
+
+    def _remove_spill(self) -> None:
+        if self._spill_dir.exists():
+            shutil.rmtree(self._spill_dir)
+
+    def __enter__(self) -> "BlockDepthFieldWriter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is not None:
+            self.abort()
+        elif self._open:
+            self.abort()
+            raise RuntimeError(f"{self.path.name}: writer left without close(metadata); "
+                               "nothing was written")
+
+
 def read_block_depth_field_metadata(path: Path) -> Dict[str, str]:
     """The validated metadata of a block table, without reading its rows."""
     path = Path(path)
@@ -259,17 +385,46 @@ def read_block_depth_field(path: Path) -> Tuple[pd.DataFrame, Dict[str, str]]:
 
 # ----------------------------------------------------------------- session
 
+def _iter_block_batches(path: Path, batch_rows: int):
+    """The rows of a block table as record batches of at most ``batch_rows`` rows.
+
+    Each batch passes the checks :func:`read_block_depth_field` applies to the
+    whole table (schema, dtypes, finite values, non-negative ids), and ``row``
+    must be sorted across batches as well as within them.
+    """
+    last_row = -1
+    with pq.ParquetFile(path) as file:
+        if not file.schema_arrow.remove_metadata().equals(_BLOCK_ARROW_SCHEMA):
+            raise ValueError(f"{path.name}: schema {file.schema_arrow.remove_metadata()} is not "
+                             f"{_BLOCK_ARROW_SCHEMA}")
+        for batch in file.iter_batches(batch_size=batch_rows):
+            frame = batch.to_pandas()
+            _validate_block_table(frame, path.name)
+            rows = frame[ROW_COL].to_numpy()
+            if len(rows) and int(rows[0]) < last_row:
+                raise ValueError(f"{path.name}: '{ROW_COL}' must be non-negative and sorted")
+            if len(rows):
+                last_row = int(rows[-1])
+            yield batch
+
+
 def write_session_depth_field(
     block_parquets: Sequence[Path],
     block_order_ids: Sequence[str],
     path: Path,
+    *,
+    batch_rows: int = STREAM_CHUNK_ROWS,
 ) -> Dict[str, str]:
-    """Concatenate block tables into the session table, streaming one block at a time.
+    """Concatenate block tables into the session table, streaming by record batch.
+
+    Peak memory is bounded by ``batch_rows`` (Decision U), not by a block's
+    or the session's size; the output does not depend on it.
 
     Args:
         block_parquets: The blocks' interpolated depth fields, in block order.
         block_order_ids: The ``NN`` of each block (string), same order.
         path: The session parquet.
+        batch_rows: Rows read, checked and written at a time.
 
     Returns:
         The metadata written.
@@ -280,6 +435,8 @@ def write_session_depth_field(
             must describe one forearm in one space).
     """
     path = Path(path)
+    if isinstance(batch_rows, bool) or not isinstance(batch_rows, int) or batch_rows < 1:
+        raise ValueError(f"{path.name}: batch_rows must be a positive integer, got {batch_rows!r}")
     if not block_parquets:
         raise ValueError(f"{path.name}: no block depth field to aggregate")
     if len(block_parquets) != len(block_order_ids):
@@ -311,15 +468,20 @@ def write_session_depth_field(
     try:
         with pq.ParquetWriter(temp, schema, compression="zstd") as writer:
             for parquet, block_id, entry in zip(block_parquets, block_order_ids, blocks):
-                table, _ = read_block_depth_field(parquet)
-                arrow = pa.Table.from_pandas(table, schema=_BLOCK_ARROW_SCHEMA, preserve_index=False)
-                n = arrow.num_rows
-                arrow = arrow.append_column(SOURCE_BLOCK_FILE_COL,
-                                            pa.array([entry[SOURCE_BLOCK_FILE_COL]] * n, pa.string()))
-                arrow = arrow.append_column(BLOCK_ORDER_ID_COL, pa.array([block_id] * n, pa.string()))
+                n = 0
+                for batch in _iter_block_batches(Path(parquet), batch_rows):
+                    k = batch.num_rows
+                    arrow = pa.Table.from_batches([batch]).replace_schema_metadata(None)
+                    repeat = pa.array(np.zeros(k, dtype=np.int32))
+                    arrow = arrow.append_column(
+                        SOURCE_BLOCK_FILE_COL,
+                        pa.array([entry[SOURCE_BLOCK_FILE_COL]], pa.string()).take(repeat))
+                    arrow = arrow.append_column(
+                        BLOCK_ORDER_ID_COL, pa.array([block_id], pa.string()).take(repeat))
+                    writer.write_table(arrow.replace_schema_metadata(metadata))
+                    n += k
                 if n != entry["n_rows"]:
                     raise RuntimeError(f"{Path(parquet).name}: read {n} rows, footer says {entry['n_rows']}")
-                writer.write_table(arrow.replace_schema_metadata(metadata))
         os.replace(temp, path)
     finally:
         if temp.exists():

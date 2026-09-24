@@ -80,7 +80,7 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, NamedTuple, Optional, Sequence, Tuple
+from typing import Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -423,17 +423,110 @@ class ContactMorph:
 
 def _morph_table(rows: Sequence[np.ndarray], ids: Sequence[np.ndarray],
                  depths: Sequence[np.ndarray], measured: Sequence[np.ndarray]) -> pd.DataFrame:
-    """Concatenate table parts and sort them stably by row."""
-    row = np.concatenate([np.asarray(r, np.int64) for r in rows])
-    vertex = np.concatenate([np.asarray(v, np.int64) for v in ids])
-    depth = np.concatenate([np.asarray(d, np.float64) for d in depths])
-    flag = np.concatenate([np.asarray(m, bool) for m in measured])
+    """Concatenate table parts and sort them stably by row (no parts: an empty table)."""
+    def joined(parts, dtype):
+        return (np.concatenate([np.asarray(p, dtype) for p in parts]) if len(parts)
+                else np.empty(0, dtype=dtype))
+
+    row = joined(rows, np.int64)
+    vertex = joined(ids, np.int64)
+    depth = joined(depths, np.float64)
+    flag = joined(measured, bool)
     if not (len(row) == len(vertex) == len(depth) == len(flag)):
         raise ValueError(f"morph table parts of unequal length ({len(row)}, {len(vertex)}, "
                          f"{len(depth)}, {len(flag)})")
     order = np.argsort(row, kind="stable")
     return pd.DataFrame({MORPH_ROW_COL: row[order], MORPH_VERTEX_COL: vertex[order],
                          MORPH_DEPTH_COL: depth[order], MORPH_MEASURED_COL: flag[order]})
+
+
+@dataclass(frozen=True)
+class MorphSegment:
+    """The morph-table entries of one anchor and of the gap that follows it.
+
+    ``row``, ``vertex_id``, ``signed_depth_mm`` and ``is_measured`` are the
+    columns of :data:`MORPH_TABLE_COLUMNS` for the anchor row ``anchor_row``
+    (its measured entries, cell order) followed, when that gap was filled, by
+    the gap's rows (ids sorted per row). A segment covers whole CSV rows, so
+    grouping consecutive segments never splits a row.
+    """
+
+    anchor_row: int
+    row: np.ndarray  # int64
+    vertex_id: np.ndarray  # int64
+    signed_depth_mm: np.ndarray  # float64
+    is_measured: np.ndarray  # bool
+
+    def __len__(self) -> int:
+        return len(self.row)
+
+
+def morph_table_from_segments(segments: Sequence[MorphSegment]) -> pd.DataFrame:
+    """The morph table of consecutive segments (the whole table when given all of them).
+
+    Segments come in row order and each covers rows no other covers, so the
+    stable sort of :func:`_morph_table` keeps them as they are; it is kept so
+    the table is the one :class:`ContactMorph` has always held.
+    """
+    return _morph_table([s.row for s in segments], [s.vertex_id for s in segments],
+                        [s.signed_depth_mm for s in segments], [s.is_measured for s in segments])
+
+
+def morph_row_cells(
+    table: pd.DataFrame,
+    is_anchor: np.ndarray,
+    vertices: np.ndarray,
+    precision: Optional[int],
+    *,
+    with_depths: bool,
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray]:
+    """The string cells of every row present in (a row-complete slice of) a morph table.
+
+    Args:
+        table: The morph table, or consecutive whole rows of it.
+        is_anchor: Over all rows of the block, True on the anchors inside
+            the nerve-recorded span.
+        vertices: The forearm ``vertex_id`` indexes.
+        precision: Decimals of the filled coordinates (``None`` = full).
+        with_depths: Also serialise each row's depths.
+
+    Returns:
+        ``(rows, points, depths, filled)``, one entry per distinct row of
+        ``table`` in row order: ``points`` holds the serialised
+        ``vertices[ids]`` on filled rows (``None`` on measured rows),
+        ``depths`` the serialised depths (``None`` when ``with_depths`` is
+        False) and ``filled`` whether the row is a filled one.
+
+    Raises:
+        ValueError: if the table is not sorted by row, mixes measured and
+            filled entries on one row, or has measured entries off an anchor
+            (or filled entries on one).
+    """
+    row = table[MORPH_ROW_COL].to_numpy(np.int64)
+    ids = table[MORPH_VERTEX_COL].to_numpy(np.int64)
+    depths = table[MORPH_DEPTH_COL].to_numpy(np.float64)
+    measured = table[MORPH_MEASURED_COL].to_numpy(bool)
+    if len(row) and (np.diff(row) < 0).any():
+        raise ValueError("morph table is not sorted by row")
+    starts = np.flatnonzero(np.r_[True, row[1:] != row[:-1]]) if len(row) else np.empty(0, np.int64)
+    stops = np.r_[starts[1:], len(row)].astype(np.int64)
+    points = np.full(len(starts), None, dtype=object)
+    depth_cells = np.full(len(starts), None, dtype=object) if with_depths else None
+    filled = np.zeros(len(starts), dtype=bool)
+    for i, (a, b) in enumerate(zip(starts.tolist(), stops.tolist())):
+        r = int(row[a])
+        kinds = measured[a:b]
+        if kinds.all() != kinds.any():
+            raise ValueError(f"row {r}: the morph table mixes measured and filled entries")
+        if bool(kinds[0]) != bool(is_anchor[r]):
+            raise ValueError(f"row {r}: {'measured' if kinds[0] else 'filled'} morph entries, "
+                             f"but the row {'is not' if kinds[0] else 'is'} an anchor")
+        if with_depths:
+            depth_cells[i] = serialize_depths(depths[a:b])
+        if not kinds[0]:
+            points[i] = serialize_contact_points(vertices[ids[a:b]], precision=precision)
+            filled[i] = True
+    return row[starts].astype(np.int64), points, depth_cells, filled
 
 
 def contact_cells_from_morph(
@@ -462,9 +555,7 @@ def contact_cells_from_morph(
         blended depths, and the flag True. Every other row: NaN and False.
 
     Raises:
-        ValueError: if the table is not sorted by row, mixes measured and
-            filled entries on one row, or has measured entries off an anchor
-            (or filled entries on one).
+        ValueError: as :func:`morph_row_cells`.
     """
     points = np.full(n_rows, np.nan, dtype=object)
     depth_cells = np.full(n_rows, np.nan, dtype=object)
@@ -473,29 +564,230 @@ def contact_cells_from_morph(
     points[anchor_rows] = anchor_cells
     depth_cells[anchor_rows] = "[]"  # an anchor without contact has no table entry
 
-    row = table[MORPH_ROW_COL].to_numpy(np.int64)
-    ids = table[MORPH_VERTEX_COL].to_numpy(np.int64)
-    depths = table[MORPH_DEPTH_COL].to_numpy(np.float64)
-    measured = table[MORPH_MEASURED_COL].to_numpy(bool)
-    if len(row) and (np.diff(row) < 0).any():
-        raise ValueError("morph table is not sorted by row")
-    starts = np.flatnonzero(np.r_[True, row[1:] != row[:-1]]) if len(row) else np.empty(0, np.int64)
-    stops = np.r_[starts[1:], len(row)].astype(np.int64)
     is_anchor = np.zeros(n_rows, dtype=bool)
     is_anchor[anchor_rows] = True
-    for a, b in zip(starts.tolist(), stops.tolist()):
-        r = int(row[a])
-        kinds = measured[a:b]
-        if kinds.all() != kinds.any():
-            raise ValueError(f"row {r}: the morph table mixes measured and filled entries")
-        if bool(kinds[0]) != bool(is_anchor[r]):
-            raise ValueError(f"row {r}: {'measured' if kinds[0] else 'filled'} morph entries, "
-                             f"but the row {'is not' if kinds[0] else 'is'} an anchor")
-        depth_cells[r] = serialize_depths(depths[a:b])
-        if not kinds[0]:
-            points[r] = serialize_contact_points(vertices[ids[a:b]], precision=precision)
-            filled[r] = True
+    rows, row_points, row_depths, row_filled = morph_row_cells(
+        table, is_anchor, vertices, precision, with_depths=True)
+    depth_cells[rows] = row_depths
+    points[rows[row_filled]] = row_points[row_filled]
+    filled[rows[row_filled]] = True
     return points, depth_cells, filled
+
+
+class ContactMorphRun:
+    """The contact morph of one block, produced one anchor at a time (Decision U).
+
+    Built by :func:`prepare_contact_morph`, which does everything that comes
+    before the gap loop (anchor and nerve-span checks, cell parsing, depth
+    alignment, gap classification, contact-mode detection). :meth:`segments`
+    then runs the gap loop lazily and yields one :class:`MorphSegment` per
+    anchor inside the nerve-recorded span, in row order; their concatenation
+    is :attr:`ContactMorph.table` exactly. :meth:`finish` returns the gap
+    counts once every segment has been consumed.
+
+    This lets the pipeline stage write the long-form table in bounded chunks:
+    a whole-hand block has ~1 000 table entries per filled row, and its full
+    table (plus the per-row strings) does not fit in memory.
+
+    Attributes:
+        rows, frames: The anchors inside the nerve-recorded span.
+        anchor_cells: Their ``contact_points`` cells (the input objects).
+        n_rows: Rows of the block.
+        mode: The contact mode used (``None`` when no gap is interpolable).
+        n_rows_filled: Rows filled so far.
+    """
+
+    def __init__(self, *, surface: SurfaceModel, source: str, precision: Optional[int],
+                 n_rows: int, rows: np.ndarray, frames: np.ndarray, anchor_cells: np.ndarray,
+                 coords: np.ndarray, offsets: np.ndarray, aligned: AlignedDepths,
+                 reasons: dict, to_fill: Sequence[int], mode: Optional[str],
+                 min_cluster_size: int, cluster_eps: float, max_surface_distance_mm: float,
+                 span, n_depth_rows_dropped: int) -> None:
+        self.surface = surface
+        self.source = source
+        self.precision = precision
+        self.n_rows = int(n_rows)
+        self.rows = rows
+        self.frames = frames
+        self.anchor_cells = anchor_cells
+        self.mode = mode
+        self._coords = coords
+        self._offsets = offsets
+        self._aligned = aligned
+        self._reasons = reasons
+        self._to_fill = [int(k) for k in to_fill]
+        self._eps = cluster_eps if mode == "multi" else None
+        self._min_cluster_size = min_cluster_size
+        self._max_surface_distance_mm = max_surface_distance_mm
+        self._span = span
+        self._n_depth_rows_dropped = n_depth_rows_dropped
+        self.n_rows_filled = 0
+        self._n_empty_share_gaps = 0
+        self._started = False
+        self._done = False
+
+    def segments(self) -> Iterator[MorphSegment]:
+        """Yield the segments in row order; may be iterated once.
+
+        Raises:
+            ValueError, RuntimeError: as :func:`interpolate_contact_morph`,
+                for the gap being morphed.
+        """
+        if self._started:
+            raise RuntimeError(f"{self.source}: the contact morph segments can be read once")
+        self._started = True
+        surface, rows, frames, offsets = self.surface, self.rows, self.frames, self._offsets
+        to_fill = set(self._to_fill)
+        for k in range(len(rows)):
+            a, b = int(offsets[k]), int(offsets[k + 1])
+            # Measured entries: every anchor point, in cell order, duplicates kept.
+            part_rows = [np.full(b - a, rows[k], dtype=np.int64)]
+            part_ids = [self._aligned.vertex_id[a:b]]
+            part_depths = [self._aligned.signed_depth_mm[a:b]]
+            part_measured = [np.ones(b - a, dtype=bool)]
+            if k in to_fill:
+                r0, r1, f0, f1 = int(rows[k]), int(rows[k + 1]), int(frames[k]), int(frames[k + 1])
+                where = f"{self.source}: gap rows {r0 + 1}-{r1 - 1} (frames {f0} -> {f1})"
+                start = self._coords[offsets[k]:offsets[k + 1]]
+                end = self._coords[offsets[k + 1]:offsets[k + 2]]
+                require_on_surface(np.vstack([start, end]), surface.tree,
+                                   self._max_surface_distance_mm, f"{where}, endpoint contacts")
+                n_inner = r1 - r0 - 1
+                try:
+                    step_ids, step_depths, n_single_vertex = interpolate_between(
+                        surface.vertices, surface.geodesics, surface.tree,
+                        start, end, n_inner, cluster_eps=self._eps,
+                        min_cluster_size=self._min_cluster_size,
+                        start_depths=self._aligned.per_vertex[k],
+                        end_depths=self._aligned.per_vertex[k + 1],
+                    )
+                except (ValueError, RuntimeError) as exc:
+                    raise type(exc)(f"{where}: {exc}") from exc
+                self._n_empty_share_gaps += int(n_single_vertex > 0)
+
+                gap_ids = np.concatenate(step_ids)
+                emitted_coords = surface.vertices[gap_ids]
+                if self.precision is not None:
+                    emitted_coords = np.round(emitted_coords, self.precision)  # as written
+                require_on_surface(emitted_coords, surface.tree, self._max_surface_distance_mm,
+                                   f"{where}, interpolated contacts")
+                part_rows.append(np.repeat(np.arange(r0 + 1, r1, dtype=np.int64),
+                                           [len(ids) for ids in step_ids]))
+                part_ids.append(gap_ids)
+                part_depths.append(np.concatenate(step_depths))
+                part_measured.append(np.zeros(len(gap_ids), dtype=bool))
+                self.n_rows_filled += n_inner
+            yield MorphSegment(
+                anchor_row=int(rows[k]),
+                row=np.concatenate([np.asarray(p, np.int64) for p in part_rows]),
+                vertex_id=np.concatenate([np.asarray(p, np.int64) for p in part_ids]),
+                signed_depth_mm=np.concatenate([np.asarray(p, np.float64) for p in part_depths]),
+                is_measured=np.concatenate(part_measured),
+            )
+        self._done = True
+
+    def finish(self) -> GapReasonCounts:
+        """The block's gap counts, logged; raises unless every segment was consumed."""
+        if not self._done:
+            raise RuntimeError(f"{self.source}: the gap counts are final only once every "
+                               "contact morph segment has been consumed")
+        reasons, span, source = self._reasons, self._span, self.source
+        counts = GapReasonCounts(interpolated=len(self._to_fill),
+                                 rows_interpolated=self.n_rows_filled,
+                                 empty_share_single_vertex=self._n_empty_share_gaps,
+                                 no_nerve_time_rows=span.no_nerve_time_rows,
+                                 no_nerve_time_anchors=span.no_nerve_time_anchors, **reasons)
+        logger.info(
+            "%s: %d anchors; %d gaps interpolated (%d rows; %d with an empty cluster share "
+            "given the single nearest vertex); left empty: %s",
+            source, len(self.rows), counts.interpolated, counts.rows_interpolated,
+            counts.empty_share_single_vertex,
+            ", ".join(f"{reason}={reasons[reason]}" for reason in GAP_REASONS),
+        )
+        if span.no_nerve_time_rows:
+            logger.warning(
+                "%s: %d row(s) without a nerve time outside rows %d-%d, left out with their %d "
+                "anchor(s) (Kinect frames %s) and %d depth-field row(s)",
+                source, span.no_nerve_time_rows, span.span_start, span.span_stop - 1,
+                span.no_nerve_time_anchors, _frame_range(span.excluded_frames),
+                self._n_depth_rows_dropped,
+            )
+        return counts
+
+
+def prepare_contact_morph(
+    frame: pd.DataFrame,
+    anchor_rows: np.ndarray,
+    anchor_frames: np.ndarray,
+    surface: SurfaceModel,
+    *,
+    times: np.ndarray,
+    column: str,
+    precision: Optional[int],
+    contact_mode: str,
+    cluster_eps: float,
+    min_cluster_size: int,
+    max_surface_distance_mm: float,
+    measured_depths: MeasuredDepths,
+    source: str,
+) -> ContactMorphRun:
+    """Everything of :func:`interpolate_contact_morph` that precedes the gap loop.
+
+    Arguments and the checks raised here are those of
+    :func:`interpolate_contact_morph` (without ``depth_output_column``); the
+    gap loop runs as :meth:`ContactMorphRun.segments` is consumed.
+    """
+    if column not in frame.columns:
+        raise KeyError(f"{source}: '{column}' not found. Columns: {list(frame.columns)}")
+    if contact_mode not in CONTACT_MODES:
+        raise ValueError(f"{source}: contact_mode {contact_mode!r} not in {CONTACT_MODES}")
+    all_rows, all_frames = validate_anchors(len(frame), anchor_rows, anchor_frames, source)
+    if len(np.asarray(times)) != len(frame):
+        raise ValueError(f"{source}: {len(np.asarray(times))} times for {len(frame)} rows")
+    span = clip_anchors_to_nerve_span(times, all_rows, all_frames, source)
+    rows, frames = span.rows, span.frames
+    measured_depths, n_depth_rows_dropped = drop_measured_frames(measured_depths,
+                                                                 span.excluded_frames)
+
+    cells = frame[column].to_numpy(dtype=object)
+    off_anchor = np.ones(len(cells), dtype=bool)
+    off_anchor[all_rows] = False
+    stray = off_anchor & ~pd.isna(cells)
+    if stray.any():
+        row = int(np.flatnonzero(stray)[0])
+        raise ValueError(
+            f"{source}: row {row} is not a kinect-frame row but carries {column} = "
+            f"{cells[row]!r}; the anchor rows and the contact column disagree"
+        )
+
+    labels = [f"{source}: row {r} (frame {f})" for r, f in zip(rows.tolist(), frames.tolist())]
+    coords, offsets = parse_contact_point_cells(cells[rows], labels=labels)
+    counts_per_anchor = np.diff(offsets)
+    aligned = align_measured_depths(coords, offsets, frames, measured_depths, surface.tree, source)
+
+    # Classify every gap first, so the mode is detected only when needed.
+    reasons, to_fill = classify_gaps(rows, frames, counts_per_anchor)
+    mode_used: Optional[str] = None
+    if to_fill:
+        # One decision per block, held for the whole block.
+        mode = contact_mode
+        if mode == "auto":
+            mode = detect_contact_mode(
+                [coords[offsets[k]:offsets[k + 1]] for k in range(len(rows))],
+                cluster_eps, min_cluster_size,
+            )
+        else:
+            logger.info("  contact mode forced to '%s'", mode)
+        mode_used = mode
+
+    return ContactMorphRun(
+        surface=surface, source=source, precision=precision, n_rows=len(cells),
+        rows=rows, frames=frames, anchor_cells=cells[rows], coords=coords, offsets=offsets,
+        aligned=aligned, reasons=reasons, to_fill=to_fill, mode=mode_used,
+        min_cluster_size=min_cluster_size, cluster_eps=cluster_eps,
+        max_surface_distance_mm=max_surface_distance_mm, span=span,
+        n_depth_rows_dropped=n_depth_rows_dropped,
+    )
 
 
 def interpolate_contact_morph(
@@ -567,123 +859,25 @@ def interpolate_contact_morph(
             points one to one, or a blended depth outside its anchors' range.
         RuntimeError: when two contacts cannot be joined over the surface.
     """
-    if column not in frame.columns:
-        raise KeyError(f"{source}: '{column}' not found. Columns: {list(frame.columns)}")
-    if contact_mode not in CONTACT_MODES:
-        raise ValueError(f"{source}: contact_mode {contact_mode!r} not in {CONTACT_MODES}")
-    all_rows, all_frames = validate_anchors(len(frame), anchor_rows, anchor_frames, source)
-    if len(np.asarray(times)) != len(frame):
-        raise ValueError(f"{source}: {len(np.asarray(times))} times for {len(frame)} rows")
-    span = clip_anchors_to_nerve_span(times, all_rows, all_frames, source)
-    rows, frames = span.rows, span.frames
-    measured_depths, n_depth_rows_dropped = drop_measured_frames(measured_depths,
-                                                                 span.excluded_frames)
-
-    cells = frame[column].to_numpy(dtype=object)
-    off_anchor = np.ones(len(cells), dtype=bool)
-    off_anchor[all_rows] = False
-    stray = off_anchor & ~pd.isna(cells)
-    if stray.any():
-        row = int(np.flatnonzero(stray)[0])
-        raise ValueError(
-            f"{source}: row {row} is not a kinect-frame row but carries {column} = "
-            f"{cells[row]!r}; the anchor rows and the contact column disagree"
-        )
-
-    labels = [f"{source}: row {r} (frame {f})" for r, f in zip(rows.tolist(), frames.tolist())]
-    coords, offsets = parse_contact_point_cells(cells[rows], labels=labels)
-    counts_per_anchor = np.diff(offsets)
-    aligned = align_measured_depths(coords, offsets, frames, measured_depths, surface.tree, source)
-
-    def anchor_points(k: int) -> np.ndarray:
-        return coords[offsets[k]:offsets[k + 1]]
-
-    # Classify every gap first, so the mode is detected only when needed.
-    reasons, to_fill = classify_gaps(rows, frames, counts_per_anchor)
-
-    # Measured entries: every anchor point, in cell order, duplicates kept.
-    part_rows = [np.repeat(rows, counts_per_anchor)]
-    part_ids = [aligned.vertex_id]
-    part_depths = [aligned.signed_depth_mm]
-    part_measured = [np.ones(len(coords), dtype=bool)]
-    n_rows_filled = 0
-    n_empty_share_gaps = 0
-    mode_used: Optional[str] = None
-
-    if to_fill:
-        # One decision per block, held for the whole block.
-        mode = contact_mode
-        if mode == "auto":
-            mode = detect_contact_mode(
-                [anchor_points(k) for k in range(len(rows))], cluster_eps, min_cluster_size,
-            )
-        else:
-            logger.info("  contact mode forced to '%s'", mode)
-        mode_used = mode
-        eps = cluster_eps if mode == "multi" else None
-
-        for k in to_fill:
-            r0, r1, f0, f1 = int(rows[k]), int(rows[k + 1]), int(frames[k]), int(frames[k + 1])
-            where = f"{source}: gap rows {r0 + 1}-{r1 - 1} (frames {f0} -> {f1})"
-            start, end = anchor_points(k), anchor_points(k + 1)
-            require_on_surface(np.vstack([start, end]), surface.tree,
-                                max_surface_distance_mm, f"{where}, endpoint contacts")
-            n_inner = r1 - r0 - 1
-            try:
-                step_ids, step_depths, n_single_vertex = interpolate_between(
-                    surface.vertices, surface.geodesics, surface.tree,
-                    start, end, n_inner, cluster_eps=eps, min_cluster_size=min_cluster_size,
-                    start_depths=aligned.per_vertex[k], end_depths=aligned.per_vertex[k + 1],
-                )
-            except (ValueError, RuntimeError) as exc:
-                raise type(exc)(f"{where}: {exc}") from exc
-            n_empty_share_gaps += int(n_single_vertex > 0)
-
-            gap_ids = np.concatenate(step_ids)
-            emitted_coords = surface.vertices[gap_ids]
-            if precision is not None:
-                emitted_coords = np.round(emitted_coords, precision)  # as written
-            require_on_surface(emitted_coords, surface.tree, max_surface_distance_mm,
-                                f"{where}, interpolated contacts")
-            part_rows.append(np.repeat(np.arange(r0 + 1, r1, dtype=np.int64),
-                                       [len(ids) for ids in step_ids]))
-            part_ids.append(gap_ids)
-            part_depths.append(np.concatenate(step_depths))
-            part_measured.append(np.zeros(len(gap_ids), dtype=bool))
-            n_rows_filled += n_inner
-
-    table = _morph_table(part_rows, part_ids, part_depths, part_measured)
-    output, depth_output, filled = contact_cells_from_morph(
-        table, len(cells), rows, cells[rows], surface.vertices, precision)
-    if int(filled.sum()) != n_rows_filled:
-        raise RuntimeError(f"{source}: {int(filled.sum())} row(s) flagged interpolated but "
-                           f"{n_rows_filled} row(s) filled")
-
-    counts = GapReasonCounts(interpolated=len(to_fill), rows_interpolated=n_rows_filled,
-                             empty_share_single_vertex=n_empty_share_gaps,
-                             no_nerve_time_rows=span.no_nerve_time_rows,
-                             no_nerve_time_anchors=span.no_nerve_time_anchors, **reasons)
-    logger.info(
-        "%s: %d anchors; %d gaps interpolated (%d rows; %d with an empty cluster share "
-        "given the single nearest vertex); left empty: %s",
-        source, len(rows), counts.interpolated, counts.rows_interpolated,
-        counts.empty_share_single_vertex,
-        ", ".join(f"{reason}={reasons[reason]}" for reason in GAP_REASONS),
+    run = prepare_contact_morph(
+        frame, anchor_rows, anchor_frames, surface, times=times, column=column,
+        precision=precision, contact_mode=contact_mode, cluster_eps=cluster_eps,
+        min_cluster_size=min_cluster_size, max_surface_distance_mm=max_surface_distance_mm,
+        measured_depths=measured_depths, source=source,
     )
-    if span.no_nerve_time_rows:
-        logger.warning(
-            "%s: %d row(s) without a nerve time outside rows %d-%d, left out with their %d "
-            "anchor(s) (Kinect frames %s) and %d depth-field row(s)",
-            source, span.no_nerve_time_rows, span.span_start, span.span_stop - 1,
-            span.no_nerve_time_anchors, _frame_range(span.excluded_frames),
-            n_depth_rows_dropped,
-        )
+    table = morph_table_from_segments(list(run.segments()))
+    output, depth_output, filled = contact_cells_from_morph(
+        table, run.n_rows, run.rows, run.anchor_cells, surface.vertices, precision)
+    if int(filled.sum()) != run.n_rows_filled:
+        raise RuntimeError(f"{source}: {int(filled.sum())} row(s) flagged interpolated but "
+                           f"{run.n_rows_filled} row(s) filled")
+    counts = run.finish()
     columns = pd.DataFrame(
         {f"{column}_interpolated": output, f"{column}_is_interpolated": filled,
          depth_output_column: depth_output},
         index=frame.index,
     )
-    return ContactMorph(columns=columns, table=table, counts=counts, contact_mode=mode_used)
+    return ContactMorph(columns=columns, table=table, counts=counts, contact_mode=run.mode)
 
 
 def interpolate_contact_column(

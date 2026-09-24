@@ -16,6 +16,14 @@ One block of ``blocks_rf_centered/`` in, four files of
    per row against the morph's string cells;
 4. ``<block>_interpolation_report.json``.
 
+Memory (Decision U): a whole-hand block holds over 100 M table rows, which do
+not fit in memory with their per-row strings. The morph therefore runs as a
+stream of anchor segments (``ContactMorphRun``); the stage groups them into
+chunks of about ``chunk_rows`` entries (never splitting a row), builds, checks
+and writes each chunk (``BlockDepthFieldWriter``), and keeps across chunks
+only per-CSV-row arrays. The files are those of a whole-block run; only the
+parquet's row groups may differ.
+
 A pure processor in the sense of the workflow conventions: it receives
 resolved paths and parameters and writes its outputs. Whether to run
 (idempotency), where the files live and which blocks exist is the stage
@@ -33,6 +41,7 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Iterable, Iterator, Tuple
 
 import numpy as np
 import pandas as pd
@@ -42,20 +51,23 @@ from .interpolate_contact_points import (
     DEFAULT_FRAME_COL,
     DEFAULT_TIME_COL,
     DEPTH_AGGREGATE,
-    DEPTH_OUTPUT_COL,
     MORPH_DEPTH_COL,
     MORPH_MEASURED_COL,
     MORPH_ROW_COL,
     MORPH_VERTEX_COL,
     ContactMorph,
     MeasuredDepths,
-    interpolate_contact_morph,
+    MorphSegment,
+    morph_row_cells,
+    morph_table_from_segments,
+    prepare_contact_morph,
 )
 from .interpolate_depth_field import load_depth_field
 from .interpolated_depth_field_io import (
     BLOCK_COLUMN_DTYPES,
+    STREAM_CHUNK_ROWS,
+    BlockDepthFieldWriter,
     build_block_metadata,
-    write_block_depth_field,
 )
 from .interpolation_params import InterpolationParams
 from .interpolation_rules import (
@@ -68,7 +80,6 @@ from .surface_morph import SurfaceModel, parse_contact_point_cells
 logger = logging.getLogger(__name__)
 
 IS_INTERPOLATED_COL = f"{CONTACT_COL}_is_interpolated"
-INTERPOLATED_COL = f"{CONTACT_COL}_interpolated"
 SOURCE_COMMIT = "e4c2649"  # tip of Haonan's origin/dev-haonan-interpolate-contact-point
 
 
@@ -145,35 +156,23 @@ def copy_file_bytes(source: Path, destination: Path) -> None:
 
 # --------------------------------------------------------- depth-field table
 
-def build_interpolated_depth_table(
-    morph: ContactMorph,
+def measured_rows_in_row_order(
     measured_rows: pd.DataFrame,
     anchor_row_of_frame: dict,
-    times: np.ndarray,
-    vertices: np.ndarray,
     source: str,
-) -> pd.DataFrame:
-    """The v2 table of one block from its contact morph.
+) -> Tuple[np.ndarray, pd.DataFrame]:
+    """The sidecar rows of the anchors inside the nerve-recorded span, in row order.
 
     Args:
-        morph: The block's contact morph.
         measured_rows: The input sidecar (``load_depth_field``), file order.
-        anchor_row_of_frame: Kinect frame -> CSV row, for the anchors inside
-            the nerve-recorded span.
-        times: The CSV's ``time_nerve``, one value per row.
-        vertices: The forearm the ids index.
+        anchor_row_of_frame: Kinect frame -> CSV row, for those anchors.
         source: Names the block in error messages.
 
-    Measured rows are the sidecar's rows of the morph's measured frames,
-    verbatim and in file order; their ``vertex_id`` and depth must equal the
-    morph table's measured entries one to one (the morph read them from the
-    same rows). Filled rows are the morph's filled entries with the vertex
-    position. Sorted stably by row.
+    Returns:
+        ``(rows, verbatim)``: the sidecar rows of those frames, grouped by
+        frame (= by row), each frame's rows in file order, and the CSV row of
+        each. ``rows`` is sorted.
     """
-    table = morph.table
-    measured = table[table[MORPH_MEASURED_COL].to_numpy(bool)]
-    filled = table[~table[MORPH_MEASURED_COL].to_numpy(bool)]
-
     measured_frames = np.asarray(sorted(anchor_row_of_frame), dtype=np.int64)
     frame_of = measured_rows["frame_index"].to_numpy(np.int64)
     keep = np.isin(frame_of, measured_frames)
@@ -182,6 +181,40 @@ def build_interpolated_depth_table(
     verbatim = verbatim.iloc[np.argsort(verbatim["frame_index"].to_numpy(np.int64), kind="stable")]
     rows = np.array([anchor_row_of_frame[int(f)] for f in verbatim["frame_index"].tolist()],
                     dtype=np.int64)
+    if len(rows) and (np.diff(rows) < 0).any():
+        raise RuntimeError(f"{source}: anchor rows do not increase with the Kinect frame")
+    return rows, verbatim.reset_index(drop=True)
+
+
+def build_depth_table_chunk(
+    morph_table: pd.DataFrame,
+    verbatim_rows: np.ndarray,
+    verbatim: pd.DataFrame,
+    times: np.ndarray,
+    vertices: np.ndarray,
+    source: str,
+) -> pd.DataFrame:
+    """The v2 table of consecutive whole rows of a block, from its contact morph.
+
+    Args:
+        morph_table: The morph table of those rows (all of them, or a chunk
+            of whole anchor segments, :func:`iter_morph_chunks`).
+        verbatim_rows, verbatim: The part of :func:`measured_rows_in_row_order`
+            on the same anchors.
+        times: The CSV's ``time_nerve``, one value per row.
+        vertices: The forearm the ids index.
+        source: Names the block in error messages.
+
+    Measured rows are the sidecar rows verbatim, in that order; their
+    ``row``, ``vertex_id`` and depth must equal the morph table's measured
+    entries one to one (the morph read them from the same rows). Filled rows
+    are the morph's filled entries with the vertex position. Sorted stably by
+    row.
+    """
+    measured_mask = morph_table[MORPH_MEASURED_COL].to_numpy(bool)
+    measured = morph_table[measured_mask]
+    filled = morph_table[~measured_mask]
+    rows = np.asarray(verbatim_rows, dtype=np.int64)
     if not (np.array_equal(rows, measured[MORPH_ROW_COL].to_numpy(np.int64))
             and np.array_equal(verbatim["vertex_id"].to_numpy(np.int64),
                                measured[MORPH_VERTEX_COL].to_numpy(np.int64))
@@ -215,6 +248,50 @@ def build_interpolated_depth_table(
                        or parts["vertex_id"].max() > np.iinfo(np.int32).max):
         raise ValueError(f"{source}: row or vertex_id exceeds int32")
     return parts.astype({column: dtype for column, dtype in BLOCK_COLUMN_DTYPES.items()})
+
+
+def build_interpolated_depth_table(
+    morph: ContactMorph,
+    measured_rows: pd.DataFrame,
+    anchor_row_of_frame: dict,
+    times: np.ndarray,
+    vertices: np.ndarray,
+    source: str,
+) -> pd.DataFrame:
+    """The whole v2 table of one block (the stage builds it chunk by chunk instead)."""
+    verbatim_rows, verbatim = measured_rows_in_row_order(measured_rows, anchor_row_of_frame, source)
+    return build_depth_table_chunk(morph.table, verbatim_rows, verbatim, times, vertices, source)
+
+
+def iter_morph_chunks(
+    segments: Iterable[MorphSegment],
+    chunk_rows: int,
+) -> Iterator[Tuple[np.ndarray, pd.DataFrame]]:
+    """Group consecutive morph segments into chunks of at least ``chunk_rows`` entries.
+
+    A segment (one anchor and the gap after it) is never split, so a CSV row
+    is never split across chunks and every chunk holds whole anchors; the
+    last chunk may be smaller, and a single segment larger than
+    ``chunk_rows`` is a chunk of its own.
+
+    Yields:
+        ``(anchor_rows, morph_table)``: the chunk's anchor rows and its
+        morph table (:func:`morph_table_from_segments`).
+    """
+    if isinstance(chunk_rows, bool) or not isinstance(chunk_rows, int) or chunk_rows < 1:
+        raise ValueError(f"chunk_rows must be a positive integer, got {chunk_rows!r}")
+    buffer: list = []
+    n = 0
+    for segment in segments:
+        buffer.append(segment)
+        n += len(segment)
+        if n >= chunk_rows:
+            yield (np.array([s.anchor_row for s in buffer], dtype=np.int64),
+                   morph_table_from_segments(buffer))
+            buffer, n = [], 0
+    if buffer:
+        yield (np.array([s.anchor_row for s in buffer], dtype=np.int64),
+               morph_table_from_segments(buffer))
 
 
 def check_table_matches_cells(
@@ -312,6 +389,7 @@ def interpolate_block_on_forearm(
     *,
     session: str,
     block: str,
+    chunk_rows: int = STREAM_CHUNK_ROWS,
 ) -> GapReasonCounts:
     """Interpolate one block's contacts; write the four stage outputs.
 
@@ -324,6 +402,9 @@ def interpolate_block_on_forearm(
         params: The interpolation options.
         outputs: Where to write.
         session, block: Name the block in messages and the report.
+        chunk_rows: Morph-table entries built, checked and written at a time
+            (Decision U; whole anchor segments, so a chunk may exceed it).
+            Bounds the memory; no output value depends on it.
 
     Raises:
         ValueError, KeyError, RuntimeError: on any violated contract; nothing
@@ -347,42 +428,73 @@ def interpolate_block_on_forearm(
         vertex_id=depth_table["vertex_id"].to_numpy(np.int64),
         signed_depth_mm=depth_table["signed_depth_mm"].to_numpy(np.float64),
     )
-    morph = interpolate_contact_morph(
+    precision = int(params.precision_decimals)
+    run = prepare_contact_morph(
         frame, rows, frames, surface,
-        times=times, column=CONTACT_COL, precision=int(params.precision_decimals),
+        times=times, column=CONTACT_COL, precision=precision,
         contact_mode=params.contact_mode, cluster_eps=float(params.cluster_eps_mm),
         min_cluster_size=int(params.min_cluster_size),
         max_surface_distance_mm=float(params.max_surface_distance_mm),
-        measured_depths=measured, depth_output_column=DEPTH_OUTPUT_COL, source=source,
+        measured_depths=measured, source=source,
     )
 
-    # Anchors inside the nerve-recorded span are exactly those whose cell the
-    # morph carried (the others are NaN in its output).
-    carried = morph.columns[INTERPOLATED_COL].to_numpy(dtype=object)
-    span_anchors = rows[~pd.isna(carried[rows])]
-    span_frames = frames[~pd.isna(carried[rows])]
-    anchor_row_of_frame = dict(zip(span_frames.tolist(), span_anchors.tolist()))
-    table = build_interpolated_depth_table(morph, depth_table, anchor_row_of_frame, times,
-                                           surface.vertices, source)
-    is_interpolated = morph.columns[IS_INTERPOLATED_COL].to_numpy(bool)
-    check_table_matches_cells(
-        table, frame[CONTACT_COL].to_numpy(dtype=object), carried, is_interpolated,
-        span_anchors, surface.vertices, surface.tree, int(params.precision_decimals), source)
-
-    counts = morph.counts
-    metadata = build_block_metadata(
-        input_metadata, merged_csv=outputs.csv.name, params=asdict(params),
-        gap_counts=counts.as_dict(),
-        contact_mode=morph.contact_mode if morph.contact_mode is not None else "none",
-        source_commit=SOURCE_COMMIT, source=depth_field_parquet.name)
+    # The anchors inside the nerve-recorded span (the others have no entry).
+    anchor_row_of_frame = dict(zip(run.frames.tolist(), run.rows.tolist()))
+    verbatim_rows, verbatim = measured_rows_in_row_order(depth_table, anchor_row_of_frame, source)
+    contact_cells = frame[CONTACT_COL].to_numpy(dtype=object)
+    n_rows = len(frame)
+    is_anchor = np.zeros(n_rows, dtype=bool)
+    is_anchor[run.rows] = True
+    is_interpolated = np.zeros(n_rows, dtype=bool)
+    n_measured = n_entries = consumed = 0
 
     for path in outputs.as_list():
         path.parent.mkdir(parents=True, exist_ok=True)
-    append_column_to_csv_text(block_csv, outputs.csv, IS_INTERPOLATED_COL, is_interpolated)
-    copy_file_bytes(depth_field_parquet, outputs.depth_field)
-    write_block_depth_field(table, metadata, outputs.interpolated_depth_field)
+    # Decision U: the long-form table is built, checked and written one chunk
+    # of whole anchor segments at a time; every check runs on every chunk.
+    with BlockDepthFieldWriter(outputs.interpolated_depth_field) as writer:
+        for chunk_anchors, morph_chunk in iter_morph_chunks(run.segments(), chunk_rows):
+            lo = int(np.searchsorted(verbatim_rows, chunk_anchors[0], side="left"))
+            hi = int(np.searchsorted(verbatim_rows, chunk_anchors[-1], side="right"))
+            if lo != consumed:
+                raise RuntimeError(f"{source}: sidecar rows {consumed}-{lo - 1} belong to no "
+                                   "anchor of the contact morph")
+            consumed = hi
+            table = build_depth_table_chunk(morph_chunk, verbatim_rows[lo:hi],
+                                            verbatim.iloc[lo:hi], times, surface.vertices, source)
+            cell_rows, point_cells, _, filled = morph_row_cells(
+                morph_chunk, is_anchor, surface.vertices, precision, with_depths=False)
+            chunk_flags = np.zeros(n_rows, dtype=bool)
+            chunk_flags[cell_rows[filled]] = True
+            interpolated_cells = np.full(n_rows, np.nan, dtype=object)
+            interpolated_cells[cell_rows[filled]] = point_cells[filled]
+            check_table_matches_cells(table, contact_cells, interpolated_cells, chunk_flags,
+                                      chunk_anchors, surface.vertices, surface.tree, precision,
+                                      source)
+            if (is_interpolated & chunk_flags).any():
+                raise RuntimeError(f"{source}: a row was filled in two chunks")
+            is_interpolated |= chunk_flags
+            n_measured += int(table["is_measured"].sum())
+            n_entries += len(table)
+            writer.write_chunk(table)
+            del table, morph_chunk, cell_rows, point_cells, interpolated_cells
+        if consumed != len(verbatim_rows):
+            raise RuntimeError(f"{source}: {len(verbatim_rows) - consumed} sidecar row(s) after "
+                               "the last anchor of the contact morph")
+        if int(is_interpolated.sum()) != run.n_rows_filled:
+            raise RuntimeError(f"{source}: {int(is_interpolated.sum())} row(s) flagged "
+                               f"interpolated but {run.n_rows_filled} row(s) filled")
+        counts = run.finish()
+        metadata = build_block_metadata(
+            input_metadata, merged_csv=outputs.csv.name, params=asdict(params),
+            gap_counts=counts.as_dict(),
+            contact_mode=run.mode if run.mode is not None else "none",
+            source_commit=SOURCE_COMMIT, source=depth_field_parquet.name)
 
-    n_measured = int(table["is_measured"].sum())
+        append_column_to_csv_text(block_csv, outputs.csv, IS_INTERPOLATED_COL, is_interpolated)
+        copy_file_bytes(depth_field_parquet, outputs.depth_field)
+        writer.close(metadata)
+
     report = {
         "session": session,
         "block": block,
@@ -394,11 +506,11 @@ def interpolate_block_on_forearm(
         "outputs": {"csv": str(outputs.csv), "depth_field": str(outputs.depth_field),
                     "interpolated_depth_field": str(outputs.interpolated_depth_field)},
         "forearm_vertex_count": int(len(surface.vertices)),
-        "n_rows": int(len(frame)),
+        "n_rows": int(n_rows),
         "n_anchor_rows": int(len(rows)),
         "n_rows_interpolated": int(is_interpolated.sum()),
         "interpolated_depth_field_rows": {"measured": n_measured,
-                                          "filled": int(len(table) - n_measured)},
+                                          "filled": int(n_entries - n_measured)},
         "gap_counts": counts.as_dict(),
         "contact_mode": metadata["contact_mode"],
         "params": asdict(params),
@@ -411,6 +523,6 @@ def interpolate_block_on_forearm(
     temp.write_text(json.dumps(report, indent=2), encoding="utf-8")
     os.replace(temp, outputs.report)
     logger.info("%s: %d rows, %d interpolated; depth field %d measured + %d filled rows (%.0f s)",
-                source, len(frame), int(is_interpolated.sum()), n_measured,
-                len(table) - n_measured, report["runtime_s"])
+                source, n_rows, int(is_interpolated.sum()), n_measured,
+                n_entries - n_measured, report["runtime_s"])
     return counts

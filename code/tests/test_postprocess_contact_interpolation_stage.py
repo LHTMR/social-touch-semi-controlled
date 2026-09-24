@@ -726,3 +726,280 @@ def test_rf_passthrough_outputs_are_not_older_than_inputs(tmp_path, monkeypatch)
     rf.center_on_receptive_field([csv], ply, out_dir, ply_out_dir, origin,
                                  force_processing=False)
     assert [p.stat().st_mtime_ns for p in outputs] == stamps  # up to date: not rewritten
+
+
+# ------------------------------------------------ Decision U: bounded memory
+
+def _morph_options(frame, parquet):
+    from postprocessing.contact_interpolation import MeasuredDepths, load_depth_field
+
+    depth_table, _ = load_depth_field(parquet)
+    return dict(
+        times=frame["time_nerve"].to_numpy(np.float64), column="contact_points",
+        precision=PARAMS.precision_decimals, contact_mode=PARAMS.contact_mode,
+        cluster_eps=PARAMS.cluster_eps_mm, min_cluster_size=PARAMS.min_cluster_size,
+        max_surface_distance_mm=PARAMS.max_surface_distance_mm,
+        measured_depths=MeasuredDepths(depth_table["frame_index"].to_numpy(np.int64),
+                                       depth_table["vertex_id"].to_numpy(np.int64),
+                                       depth_table["signed_depth_mm"].to_numpy(np.float64)),
+        source="S block-order-01")
+
+
+def _run_with_chunks(tmp_path: Path, chunk_rows: int, name: str, **block_kwargs):
+    csv, parquet, ply, vertices = build_block(tmp_path / "blocks_rf_centered", **block_kwargs)
+    outputs = _outputs(csv, parquet, tmp_path / name)
+    interpolate_block_on_forearm(csv, parquet, ply, _surface(vertices), PARAMS, outputs,
+                                 session="S", block="block-order-01", chunk_rows=chunk_rows)
+    return csv, parquet, ply, vertices, outputs
+
+
+@pytest.mark.parametrize("block_kwargs", [{}, {"zero_head": 5, "nan_tail_rows": 40}])
+@pytest.mark.parametrize("chunk_rows", [1, 7, 40])
+def test_chunked_stage_equals_the_whole_block_run(tmp_path, chunk_rows, block_kwargs):
+    """Chunk size changes no output: tables, metadata, CSV and report agree."""
+    *_, whole = _run_with_chunks(tmp_path, 10 ** 9, "whole", **block_kwargs)
+    *_, chunked = _run_with_chunks(tmp_path, chunk_rows, "chunked", **block_kwargs)
+    a = pq.read_table(chunked.interpolated_depth_field)
+    b = pq.read_table(whole.interpolated_depth_field)
+    assert a.num_rows > 0
+    assert a.equals(b, check_metadata=True)
+    assert chunked.csv.read_bytes() == whole.csv.read_bytes()
+    volatile = {"created", "runtime_s", "outputs"}
+    rep_a, rep_b = (json.loads(p.report.read_text()) for p in (chunked, whole))
+    assert {k: v for k, v in rep_a.items() if k not in volatile} == \
+        {k: v for k, v in rep_b.items() if k not in volatile}
+
+
+def test_chunked_stage_equals_the_pre_streaming_whole_table_write(tmp_path):
+    """The stage's streamed parquet equals the whole-table path it replaced."""
+    from postprocessing.contact_interpolation import (
+        interpolate_contact_morph, load_depth_field, write_block_depth_field)
+    from postprocessing.contact_interpolation.interpolation_rules import (
+        anchor_rows_from_frame_index)
+    from postprocessing.contact_interpolation.pipeline_stage import (
+        build_interpolated_depth_table)
+
+    csv, parquet, ply, vertices, chunked = _run_with_chunks(tmp_path, 5, "chunked")
+    frame = pd.read_csv(csv, low_memory=False)
+    rows, frames = anchor_rows_from_frame_index(frame["frame_index"], csv.name)
+    surface = _surface(vertices)
+    morph = interpolate_contact_morph(frame, rows, frames, surface,
+                                      depth_output_column="contact_depths_interpolated",
+                                      **_morph_options(frame, parquet))
+    carried = morph.columns["contact_points_interpolated"].to_numpy(dtype=object)
+    span = ~pd.isna(carried[rows])
+    depth_table, _ = load_depth_field(parquet)
+    table = build_interpolated_depth_table(
+        morph, depth_table, dict(zip(frames[span].tolist(), rows[span].tolist())),
+        frame["time_nerve"].to_numpy(np.float64), surface.vertices, "S")
+    metadata = read_block_depth_field(chunked.interpolated_depth_field)[1]
+    reference = tmp_path / "reference.parquet"
+    write_block_depth_field(table, metadata, reference)
+    assert pq.read_table(chunked.interpolated_depth_field).equals(
+        pq.read_table(reference), check_metadata=True)
+
+
+@pytest.mark.parametrize("chunk_rows", [1, 2, 3, 13, 10 ** 9])
+def test_morph_chunks_split_neither_rows_nor_anchor_segments(tmp_path, chunk_rows):
+    """Chunks concatenate to the whole morph table, no row duplicated or split."""
+    from postprocessing.contact_interpolation import (
+        interpolate_contact_morph, prepare_contact_morph)
+    from postprocessing.contact_interpolation.interpolation_rules import (
+        anchor_rows_from_frame_index)
+    from postprocessing.contact_interpolation.pipeline_stage import iter_morph_chunks
+
+    csv, parquet, _, vertices = build_block(tmp_path)
+    frame = pd.read_csv(csv, low_memory=False)
+    rows, frames = anchor_rows_from_frame_index(frame["frame_index"], csv.name)
+    surface = _surface(vertices)
+    whole = interpolate_contact_morph(frame, rows, frames, surface, depth_output_column="d",
+                                      **_morph_options(frame, parquet)).table
+    run = prepare_contact_morph(frame, rows, frames, surface, **_morph_options(frame, parquet))
+    chunks = list(iter_morph_chunks(run.segments(), chunk_rows))
+    run.finish()
+    tables = [t for _, t in chunks]
+    pd.testing.assert_frame_equal(pd.concat(tables, ignore_index=True), whole)
+    anchors = np.concatenate([a for a, _ in chunks])
+    np.testing.assert_array_equal(anchors, run.rows)  # every anchor once, in order
+    for (anchor_rows, table), (next_anchors, next_table) in zip(chunks, chunks[1:]):
+        assert anchor_rows[-1] < next_anchors[0]
+        if len(table) and len(next_table):
+            assert table["row"].iloc[-1] < next_table["row"].iloc[0]  # no row split
+            assert next_table["row"].iloc[0] >= next_anchors[0]  # a chunk starts on its anchor
+    if chunk_rows > 1:
+        assert all(len(t) >= chunk_rows for t in tables[:-1])
+
+
+def test_morph_run_counts_need_every_segment(tmp_path):
+    from postprocessing.contact_interpolation import prepare_contact_morph
+    from postprocessing.contact_interpolation.interpolation_rules import (
+        anchor_rows_from_frame_index)
+
+    csv, parquet, _, vertices = build_block(tmp_path)
+    frame = pd.read_csv(csv, low_memory=False)
+    rows, frames = anchor_rows_from_frame_index(frame["frame_index"], csv.name)
+    run = prepare_contact_morph(frame, rows, frames, _surface(vertices),
+                                **_morph_options(frame, parquet))
+    segments = run.segments()
+    next(segments)
+    with pytest.raises(RuntimeError, match="consumed"):
+        run.finish()
+    list(segments)
+    run.finish()
+    with pytest.raises(RuntimeError, match="once"):
+        next(run.segments())
+
+
+def _block_table(n: int, seed: int = 0) -> pd.DataFrame:
+    from postprocessing.contact_interpolation.interpolated_depth_field_io import (
+        BLOCK_COLUMN_DTYPES)
+
+    rng = np.random.default_rng(seed)
+    rows = np.sort(rng.integers(0, max(n // 3, 1), n))
+    return pd.DataFrame({
+        "row": rows, "time_nerve": rows / 1000.0 + 0.5,
+        "x": rng.normal(size=n), "y": rng.normal(size=n), "z": rng.normal(size=n),
+        "signed_depth_mm": -rng.random(n), "vertex_id": rng.integers(0, 500, n),
+        "is_measured": rng.random(n) < 0.1,
+    }).astype(BLOCK_COLUMN_DTYPES)
+
+
+def _block_metadata():
+    from postprocessing.contact_interpolation.interpolated_depth_field_io import (
+        build_block_metadata)
+
+    carried = {"coordinate_space": "rf_centered", "reference_ply": "f.ply",
+               "reference_ply_vertex_count": "500", "dedup_epsilon": "0.5", "units": "mm",
+               "sign_convention": "negative_is_penetrating", "pipeline_stage": "postprocessing",
+               "schema_version": "2"}
+    return build_block_metadata(carried, merged_csv="b.csv", params={"k": 1},
+                                gap_counts={"interpolated": 3}, contact_mode="multi",
+                                source_commit="x", source="t")
+
+
+@pytest.mark.parametrize("cuts", [[], [0, 0, 5], [1, 2, 3, 250, 999],
+                                  list(range(0, 1000, 97))])
+def test_block_writer_equals_a_whole_table_write(tmp_path, monkeypatch, cuts):
+    """Any chunking (empty chunks, cuts inside a row) gives the whole table's file."""
+    from postprocessing.contact_interpolation import interpolated_depth_field_io as io
+
+    monkeypatch.setattr(io, "_ROW_GROUP_ROWS", 128)
+    table, metadata = _block_table(1000), _block_metadata()
+    whole = tmp_path / "whole.parquet"
+    arrow = pa.Table.from_pandas(table, schema=io._BLOCK_ARROW_SCHEMA, preserve_index=False)
+    pq.write_table(arrow.replace_schema_metadata(metadata), whole, compression="zstd",
+                   row_group_size=128)
+    streamed = tmp_path / "streamed.parquet"
+    bounds = [0, *cuts, len(table)]
+    with io.BlockDepthFieldWriter(streamed) as writer:
+        for lo, hi in zip(bounds, bounds[1:]):
+            writer.write_chunk(table.iloc[lo:hi].reset_index(drop=True))
+        writer.close(metadata)
+    assert pq.read_table(streamed).equals(pq.read_table(whole), check_metadata=True)
+    assert streamed.read_bytes() == whole.read_bytes()  # same row groups: same bytes
+    got, _ = io.read_block_depth_field(streamed)
+    pd.testing.assert_frame_equal(got, table)
+
+
+def test_block_writer_refuses_unsorted_chunks_and_leaves_nothing(tmp_path):
+    from postprocessing.contact_interpolation import interpolated_depth_field_io as io
+
+    table = _block_table(100)
+    path = tmp_path / "out.parquet"
+    with pytest.raises(ValueError, match="sorted across chunks"):
+        with io.BlockDepthFieldWriter(path) as writer:
+            spill = writer._spill_dir
+            writer.write_chunk(table.iloc[50:].reset_index(drop=True))
+            writer.write_chunk(table.iloc[:50].reset_index(drop=True))
+    assert not path.exists() and not spill.exists()
+    assert list(tmp_path.iterdir()) == []
+
+    with pytest.raises(RuntimeError, match="without close"):
+        with io.BlockDepthFieldWriter(path) as writer:
+            spill = writer._spill_dir
+            writer.write_chunk(table)
+    assert not path.exists() and not spill.exists()
+
+    empty = tmp_path / "empty.parquet"
+    with io.BlockDepthFieldWriter(empty) as writer:
+        writer.close(_block_metadata())
+    got, _ = io.read_block_depth_field(empty)
+    assert len(got) == 0
+
+
+@pytest.mark.parametrize("batch_rows", [1, 7, 333, 10 ** 9])
+def test_session_streaming_equals_the_concatenation(tmp_path, batch_rows):
+    from postprocessing.contact_interpolation import interpolated_depth_field_io as io
+
+    metadata = _block_metadata()
+    blocks = []
+    for i, n in enumerate([400, 0, 1000]):
+        path = tmp_path / f"S_block-order-0{i + 1}_interp.parquet"
+        io.write_block_depth_field(_block_table(n, seed=i), metadata, path)
+        blocks.append(path)
+    ids = ["01", "02", "03"]
+    out = tmp_path / "session.parquet"
+    written = io.write_session_depth_field(blocks, ids, out, batch_rows=batch_rows)
+
+    expected = pd.concat([
+        io.read_block_depth_field(p)[0].assign(source_block_file=p.name, block_order_id=b)
+        for p, b in zip(blocks, ids)], ignore_index=True)
+    got, meta = read_session_depth_field(out)
+    pd.testing.assert_frame_equal(got, expected)
+    assert meta == written
+    reference = tmp_path / "reference.parquet"
+    io.write_session_depth_field(blocks, ids, reference, batch_rows=10 ** 9)
+    assert pq.read_table(out).equals(pq.read_table(reference), check_metadata=True)
+
+
+def test_session_streaming_refuses_a_block_unsorted_across_batches(tmp_path):
+    from postprocessing.contact_interpolation import interpolated_depth_field_io as io
+
+    table = _block_table(100)
+    table = pd.concat([table.iloc[50:], table.iloc[:50]], ignore_index=True)
+    path = tmp_path / "S_block-order-01_interp.parquet"
+    arrow = pa.Table.from_pandas(table, schema=io._BLOCK_ARROW_SCHEMA, preserve_index=False)
+    pq.write_table(arrow.replace_schema_metadata(_block_metadata()), path)
+    with pytest.raises(ValueError, match="sorted"):
+        io.write_session_depth_field([path], ["01"], tmp_path / "s.parquet", batch_rows=50)
+    assert not (tmp_path / "s.parquet").exists()
+
+
+def test_streamed_aggregated_csv_equals_the_concatenated_one(tmp_path):
+    """Mixed dtypes across blocks: the per-block CSV writes follow pd.concat's typing."""
+    import warnings
+
+    aggregate = _aggregate_module()
+    n = 5
+    blocks = [
+        pd.DataFrame({"a": np.arange(n), "b": np.arange(n) * 1.5, "flag": [True] * n,
+                      "s": ["x"] * n, "only_first": np.arange(n), "nan_col": [np.nan] * n}),
+        pd.DataFrame({"a": [1.0, np.nan, 3.0, 4.0, 5.0], "b": np.arange(n),
+                      "flag": [np.nan] * n, "s": np.arange(n), "nan_col": ["q"] * n,
+                      "late": [0.1] * n}),
+        pd.DataFrame({"a": np.arange(2), "b": [np.nan, 2.0], "flag": [False, True],
+                      "s": [np.nan, "y"], "nan_col": [np.nan, np.nan], "late": [1, 2]}),
+        pd.DataFrame({"a": pd.Series([], dtype="int64"), "b": pd.Series([], dtype="float64")}),
+    ]
+    paths, ids = [], []
+    for i, frame in enumerate(blocks):
+        path = tmp_path / f"S_semicontrolled_block-order-0{i + 1}_merged_data_pca-xyz.csv"
+        frame.to_csv(path, index=False)
+        paths.append(path)
+        ids.append(f"0{i + 1}")
+    out = tmp_path / "S_semicontrolled_aggregated_session.csv"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        n_rows = aggregate.write_aggregated_csv(paths, ids, out, "S")
+
+        frames = []
+        for path, block_id in zip(paths, ids):
+            frame = pd.read_csv(path, low_memory=False)
+            frame["source_block_file"] = path.name
+            frame["block_order_id"] = block_id
+            frames.append(frame)
+        merged = pd.concat(frames, ignore_index=True)
+    reference = tmp_path / "reference.csv"
+    merged.to_csv(reference, index=False)
+    assert n_rows == len(merged)
+    assert out.read_bytes() == reference.read_bytes()

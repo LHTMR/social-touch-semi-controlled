@@ -306,6 +306,15 @@ between `center_on_receptive_field` and `aggregate_session`. Driver:
   review CSV's string cells are derived from; per row, the stage asserts that
   the parquet's vertex set equals the interpolated cell's and that the measured
   point count equals the CSV `contact_points` count.
+- Memory is bounded (Decision U): a whole-hand block holds over 100 M parquet
+  rows. The stage runs the morph as a stream of anchor segments
+  (`prepare_contact_morph` -> `ContactMorphRun.segments`), builds, checks and
+  writes the table in chunks of about 2 M entries that never split a row
+  (`STREAM_CHUNK_ROWS`, `BlockDepthFieldWriter`, which spills to an Arrow IPC
+  file in the system temp folder because the metadata's gap counts are known
+  only at the end), and aggregation streams both the session parquet (record
+  batches) and the session CSV (one block at a time, typed as `pd.concat`
+  would). The files are those of a whole-table run.
 - `aggregate_session` concatenates the CSVs into
   `<session>_semicontrolled_aggregated_session.csv` and the interpolated parquets
   into `<session>_semicontrolled_aggregated_contact_depth_field_interpolated.parquet`
