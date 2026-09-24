@@ -35,7 +35,7 @@ Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` 
    - Strip every `Co-Authored-By:` trailer and all data files.
    - Merge with `--no-ff --allow-unrelated-histories`.
 2. **Haonan's branch stays intact.** `origin/dev-haonan-interpolate-contact-point` is never rewritten, force-pushed or deleted, and neither is any other `origin/dev-haonan-*` ref.
-3. **Written authorship exception.** Record in `CLAUDE.md` an exception to the sole-authorship rule that covers exactly the imported commits.
+3. **Written authorship exception.** Record in `CLAUDE.md` an exception to the sole-authorship rule that covers exactly the imported commits. `CLAUDE.md` is gitignored (`.gitignore:147`), so that copy exists only locally; the tracked record is `docs/changelogs/contact-interpolation-import.md` (*The authorship exception*) plus the message of merge commit `2c40be8`.
 4. **Fail-fast adaptation** of `surface_morph.py` and `interpolate_contact_points.py`:
    - package imports,
    - silent fallbacks replaced by raises,
@@ -61,8 +61,8 @@ Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` 
    - fill the contacts with inferno by depth on a fixed per-block range, keep finger identity as patch rings, add a colour bar;
    - draw the forearm in its real colours.
 9. **Pipeline integration** (Basil's decision, 2026-09-23; Phase 5, Decisions L–S). Moved here from Out of Scope. Contact interpolation becomes the canonical postprocessing stage `interpolate_contacts_on_forearm`, between `center_on_receptive_field` and `aggregate_session`:
-   - new stage folder `3_merged/<session>/blocks_contact_interpolated/` (CSV + one flag column, byte copy of the measured sidecar, interpolated depth-field parquet v2, report);
-   - `aggregate_session` reads it and also writes the session's interpolated depth-field parquet;
+   - new stage folder `3_merged/<session>/blocks_contact_interpolated/` (CSV + the columns `contact_points_is_interpolated` and `in_valid_touch`, byte copy of the measured sidecar, interpolated depth-field parquet v3, report); the parquet was v2 at Phase 5 and became v3 (`touch_id`) with Decision 54;
+   - `aggregate_session` reads it and also writes the session's interpolated depth-field parquet (session schema v2 since Decision 54);
    - the workflow no longer marks a skipped stage completed, and a failed session fails the batch after the others ran.
    The postprocessing viewers are not extended in this phase (Decision Q; idea note `viewer-contact-interpolated-stage.md`).
 
@@ -74,24 +74,24 @@ Haonan's work lives on the branch `origin/dev-haonan-interpolate-contact-point` 
 
 ## Success Criteria
 
-- [ ] `git rev-parse origin/dev-haonan-interpolate-contact-point` equals `e4c264950630c0d1b6fff56516273f839bc90b5e` both before and after the work, and `git ls-remote origin 'dev-haonan-*'` gives the same output before and after.
-- [ ] On `feature/contact-interpolation`, `git log --format='%an <%ae>' -- code/src/postprocessing/contact_interpolation/` lists Haonan for the imported commits. `git blame surface_morph.py` credits him for the lines he wrote that were not changed later.
-- [ ] `git log dev..feature/contact-interpolation --format=%B | grep -ci "co-authored-by"` returns `0`.
-- [ ] No file larger than 1 MB, and no `.csv`/`.ply`/`.obj`/`.png`/`.parquet`, is reachable from `feature/contact-interpolation` that was not already reachable from `dev`. Check: `git rev-list --objects dev..feature/contact-interpolation` combined with `git cat-file --batch-check`.
-- [ ] The workflow runs to completion on ST13-01 and ST16-05 and writes one review video and one chapters CSV per block: 4 for ST13-01, 16 for ST16-05.
-- [ ] Each chapters CSV has one row per touch: `single_touch_id`, trial, gesture, contact size, speed (cm/s), force, start and end in the video (`mm:ss.s`) and the number of anchor rows.
-- [ ] A touch with more than one (or no) value of gesture, contact size, speed, force or trial makes the run raise.
-- [ ] `review_index.csv` has one row per block video, with the columns session, block, gesture, contact size, video path, video duration, `skip_reason` (Decision 44), and the empty columns `verdict` and `notes`. The run refuses to overwrite one that holds a verdict or note.
+- [x] `git rev-parse origin/dev-haonan-interpolate-contact-point` equals `e4c264950630c0d1b6fff56516273f839bc90b5e` both before and after the work, and `git ls-remote origin 'dev-haonan-*'` gives the same output before and after. *Verified 2026-09-24 at 1c3f6dc:* `git ls-remote origin 'refs/heads/dev-haonan-*'` gives the three refs of the 2026-09-23 baseline unchanged (`dev-haonan-interpolate-contact-point` at `e4c2649…`), and `git rev-parse` gives the same tip.
+- [x] On `feature/contact-interpolation`, `git log --format='%an <%ae>' -- code/src/postprocessing/contact_interpolation/` lists Haonan for the imported commits. `git blame surface_morph.py` credits him for the lines he wrote that were not changed later. *Verified 2026-09-24 at 1c3f6dc:* the module log lists 12 commits by `qsm9za <qsm9za@virginia.edu>` and 14 by Basil; `2c40be8^2` has 12 commits, all Haonan's; `git blame` of `surface_morph.py` gives 381 lines to Haonan and 384 to Basil.
+- [x] `git log dev..feature/contact-interpolation --format=%B | grep -ci "co-authored-by"` returns `0`. *Verified 2026-09-24 at 1c3f6dc:* `0`.
+- [x] No file larger than 1 MB, and no `.csv`/`.ply`/`.obj`/`.png`/`.parquet`, is reachable from `feature/contact-interpolation` that was not already reachable from `dev`. Check: `git rev-list --objects dev..feature/contact-interpolation` combined with `git cat-file --batch-check`. *Verified 2026-09-24 at 1c3f6dc:* no blob matches (the filter also covered `.mp4`/`.json`/`.npy`/`.npz`/`.tif`/`.pkl`); the largest new blob is this plan, 127 kB.
+- [x] The workflow runs to completion on ST13-01 and ST16-05 and writes one review video and one chapters CSV per block: 4 for ST13-01, 16 for ST16-05. *Verified 2026-09-24 at 1c3f6dc:* `contact_interpolation_review/videos/` holds 4 (ST13-01) and 16 (ST16-05) full-block `_review.mp4` files, each with its `_chapters.csv`; every mp4 opens and reads a frame (OpenCV); `review_index.csv` has 4 and 16 rows.
+- [x] Each chapters CSV has one row per touch: `single_touch_id`, trial, gesture, contact size, speed (cm/s), force, start and end in the video (`mm:ss.s`) and the number of anchor rows. *Verified 2026-09-24 at 1c3f6dc:* the on-disk chapters CSVs of ST13-01 and ST16-05 have exactly `review_touches.CHAPTER_COLUMNS`; `test_chapters_table_places_each_touch_in_the_video` passes.
+- [x] A touch with more than one (or no) value of gesture, contact size, speed, force or trial makes the run raise. *Verified 2026-09-24 at 1c3f6dc:* `touches_from_block` checks every column of `review_touches.LABEL_COLS` (the five named here); tests `test_touch_with_two_speed_values_raises` and `test_touch_with_missing_label_raises` pass.
+- [x] `review_index.csv` has one row per block video, with the columns session, block, gesture, contact size, video path, video duration, `skip_reason` (Decision 44), and the empty columns `verdict` and `notes`. The run refuses to overwrite one that holds a verdict or note. *Verified 2026-09-24 at 1c3f6dc:* `REVIEW_INDEX_COLUMNS` is this list and `test_review_index_columns_and_reviewer_protection` (columns, empty reviewer columns, `Refusing to overwrite`) passes. The full-block `review_index.csv` files on disk (ST13-01: 4 rows, ST16-05: 16 rows, no verdict yet) were written before Decision 44 and have no `skip_reason` column; a re-render writes it.
 - [x] **Max-speed review videos (Decisions 42–46):** with `touch_filter: {speed: session_max}`, each block's video holds only its touches at the session max speed, back to back with separator cards; names carry `max<speed>cms`; the index is `review_index_max_speed.csv`; `speed: all` renders frame-identically to the code before (synthetic tests). ST14-04 block 01 sample rendered from `pipeline_stage`.
-- [ ] Video and chapters file names carry the block's gesture and contact size (Decision I), e.g. `block-order-01_tap_1-finger_review.mp4`; an unmapped value or a block mixing gestures or contact sizes raises.
-- [ ] Every review video shows, on each frame, the time, the Kinect frame index, the current touch (id, trial, speed, force) or "no touch", and a MEASURED/INTERPOLATED/NOT FILLED label. It plays at a slow-motion factor set in the YAML.
+- [x] Video and chapters file names carry the block's gesture and contact size (Decision I), e.g. `block-order-01_tap_1-finger_review.mp4`; an unmapped value or a block mixing gestures or contact sizes raises. *Verified 2026-09-24 at 1c3f6dc:* the ST13-01 and ST16-05 files carry these names on disk; `test_review_file_name_mixed_block_raises` and `test_filename_labels_option_is_validated` pass.
+- [x] Every review video shows, on each frame, the time, the Kinect frame index, the current touch (id, trial, speed, force) or "no touch", and a MEASURED/INTERPOLATED/NOT FILLED label. It plays at a slow-motion factor set in the YAML. *Verified 2026-09-24 at 1c3f6dc:* a frame of ST16-05 block 01 (video frame 11 569) shows `t = 35.384 s`, `Kinect frame 1051`, `touch 14  trial 4 … 9 cm/s / force light`, the NOT FILLED badge and `playback x0.091 of real time (11.0x slower)`; the header is drawn by the same code on every frame; `test_anchor_labels_mark_the_rows_between_touches` covers "no touch".
 - [x] **Depth colouring** (`colour_by: depth`, the shipped value): in both panels the contacts are filled with inferno by penetration (`-signed_depth_mm`) on the block's fixed range `(-max(signed), -min(signed))` from its depth-field parquet, each finger patch keeps a stable ring colour, and a colour bar labelled "penetration depth (mm)" shows the range. `colour_by: patch` still renders. Verified on ST13-01 block 01 (range 0.00–6.51 mm).
 - [x] **Depth through the morph:** the interpolated CSV carries `contact_depths_interpolated`, one signed depth per point of `contact_points_interpolated`, in the same order: the measured depths on anchor rows (joined to the parquet by order; count and `vertex_id` asserted), the blended depths on filled rows, each within its two anchors' measured range (asserted). Positions are unchanged: on ST13-01 block 01 `contact_points_interpolated` is byte-identical to the previous output (106 200 / 106 200 rows, same SHA-256).
 - [x] **Forearm colours:** the forearm is drawn in its per-vertex PLY colours (`red`/`green`/`blue`, loaded from the same file as the vertices; missing colours raise), faded 40 % towards white.
-- [ ] Anchor rows in the interpolated CSV match the input `contact_points` byte for byte.
-- [ ] Every interpolated point is ≤ 15 mm from the nearest forearm vertex. This is asserted in code, and the run fails if any point is further away.
-- [ ] `pytest` passes, including the new tests in `code/tests/test_contact_interpolation.py`.
-- [ ] `grep -rn "from analysis\|import analysis" code/` returns zero hits.
+- [x] Anchor rows in the interpolated CSV match the input `contact_points` byte for byte. *Verified 2026-09-24 at 1c3f6dc:* `test_anchor_rows_verbatim_and_interpolated_flag` (same string object, unusual formatting kept) passes; in the stage, `contact_points` is not rewritten at all (Stage CSV criterion below).
+- [x] Every interpolated point is ≤ 15 mm from the nearest forearm vertex. This is asserted in code, and the run fails if any point is further away. *Verified 2026-09-24 at 1c3f6dc:* `interpolation_rules.require_on_surface` is called on the morph endpoints and on every emitted point (`interpolate_contact_points.py:668,687`), with `max_surface_distance_mm: 15.0` in both shipped YAMLs; `test_endpoint_off_the_surface_raises` and `test_interpolated_point_off_the_surface_raises` pass.
+- [x] `pytest` passes, including the new tests in `code/tests/test_contact_interpolation.py`. *Verified 2026-09-24 at 1c3f6dc:* 1 017 passed, 7 skipped.
+- [x] `grep -rn "from analysis\|import analysis" code/` returns zero hits. *Verified 2026-09-24 at 1c3f6dc:* 0 hits.
 - [x] **Stage order** (Phase 5): the Python stage list of `postprocess_workflow_kinect_auto.py` and the tasks of `configs/postprocess_workflow_kinect_auto_dag.yaml` are the same sequence, with `interpolate_contacts_on_forearm` between `center_on_receptive_field` and `aggregate_session`, each task depending on the one before (test).
 - [x] **Stage CSV:** identical to the `blocks_rf_centered` input, byte for byte, except one appended column `contact_points_is_interpolated` (bool); `contact_points` unchanged. Verified on ST14-04 (3 blocks, scratchpad run).
 - [x] **Sidecar copy:** the measured `_contact_depth_field_pca-xyz.parquet` in `blocks_contact_interpolated/` is byte-identical to the input's.
@@ -295,7 +295,7 @@ code/tests/test_contact_interpolation.py
 
 ### Phase 3: Review harness
 **Started:** 2026-09-23
-**Completed:** — (3.6 paused for Basil's check of the first video)
+**Completed:** 2026-09-24 (3.6 resolved: superseded by the review from the pipeline stage's outputs, Decision 39, and the max-speed review videos, Decisions 42–46; see Phase 6 notes)
 **Goal:** One command renders side-by-side review videos for every block of every listed session.
 
 - [x] 3.1 `review_video.py`:
@@ -316,7 +316,7 @@ code/tests/test_contact_interpolation.py
   - `force_processing`
 - [x] 3.4 Register the workflow in `configs/launcher.yaml` under Postprocess.
 - [x] 3.5 Touches per block (label-consistency raises), chapters CSV per block, `review_index.csv` writer (one row per block). Replaces the stratified selection (Decision D).
-- [ ] 3.6 Run on ST13-01 (blocks 01–04) and ST16-05 (blocks 01–16). Hand Basil the `review_index.csv` paths for visual review. First a one-block sample (ST13-01 block 01) for Basil's check.
+- [x] 3.6 Run on ST13-01 (blocks 01–04) and ST16-05 (blocks 01–16). Hand Basil the `review_index.csv` paths for visual review. First a one-block sample (ST13-01 block 01) for Basil's check. *Resolved, superseded:* the full-block videos of both sessions exist (4 + 16, each with its chapters CSV and a row in `review_index.csv`), but the review now renders from the canonical stage's outputs (`source: pipeline_stage`, Decision 39), and the set handed to Basil is the max-speed videos of all 11 sessions (`review_index_max_speed.csv`, Decisions 42–46; Phase 6 notes).
 
 **Files Modified:** `code/src/postprocessing/contact_interpolation/review_video.py`, `code/scripts/contact_interpolation_review.py`, `configs/contact_interpolation_review_dag.yaml`, `configs/launcher.yaml`; new `contact_interpolation/review_touches.py` and `review_tasks.py` (see Module Contracts); `surface_morph.py`, `interpolate_contact_points.py`, `interpolate_depth_field.py` (Decisions A and C); `code/tests/test_contact_interpolation.py`; `docs/development/plans/ideas/empty-share-leave-unfilled.md`.
 
@@ -383,8 +383,11 @@ code/tests/test_contact_interpolation.py
 **Dependencies:** Phases 3 and 3b.
 
 ### Phase 4: Tests and docs
-- [ ] 4.1 `code/tests/test_contact_interpolation.py` (see Testing Plan).
-- [ ] 4.2 Documentation (see Documentation Plan).
+**Started:** 2026-09-23
+**Completed:** 2026-09-23 (commit d833338)
+
+- [x] 4.1 `code/tests/test_contact_interpolation.py` (see Testing Plan): 19 tests closing the Testing Plan gaps (parser parity with `csv_spatial_transformer`, patch merge/split, single-frame touch, multi-mode detection, single-forearm session path resolution).
+- [x] 4.2 Documentation (see Documentation Plan): README *In-repo usage* section (Haonan's text unchanged), changelog `docs/changelogs/contact-interpolation-import.md`, knowledge-base note `note-importing-collaborator-history.md` and its index entry. The `CLAUDE.md` item is not part of this commit (the file is gitignored).
 
 **Dependencies:** Phases 2–3. Tests for Phase 2 are written alongside it where practical.
 
@@ -519,27 +522,29 @@ code/tests/test_contact_interpolation.py
 ## Testing Plan
 
 ### Unit Tests (`code/tests/test_contact_interpolation.py`, synthetic fixtures, no real data)
-- [ ] **Flat strip:** a regular grid of vertices and a single contact moving from vertex A to vertex B across a 33-row gap. The interpolated points lie on the geodesic, move monotonically, and land exactly on A at t=0 and B at t=1.
-- [ ] **Anchor rows** equal the input strings exactly, and `contact_points_is_interpolated` is False on anchors and True only inside interpolable gaps.
-- [ ] **Touches and chapters:**
+*Ticked 2026-09-24: each item below has passing tests (full suite 1 017 passed, 7 skipped), e.g. `test_flat_strip_morph_follows_the_geodesic`, `test_the_four_gap_reasons_are_left_empty_and_counted`, `test_unreachable_geodesic_raises`, `test_vertex_count_mismatch_and_missing_key_raise`, `test_parser_matches_the_pipeline_parser_on_well_formed_cells` (runs, not skipped), `test_patch_split_keeps_each_finger_on_its_own_side`, `test_review_tasks_end_to_end_on_a_synthetic_session` (mp4 frame count via `cv2.VideoCapture`), `test_single_anchor_touch_is_left_unfilled`, `test_auto_mode_detects_a_whole_hand_block_as_multi`, `test_single_forearm_session_stage_paths_resolve`. Manual Verification stays with Basil.*
+
+- [x] **Flat strip:** a regular grid of vertices and a single contact moving from vertex A to vertex B across a 33-row gap. The interpolated points lie on the geodesic, move monotonically, and land exactly on A at t=0 and B at t=1.
+- [x] **Anchor rows** equal the input strings exactly, and `contact_points_is_interpolated` is False on anchors and True only inside interpolable gaps.
+- [x] **Touches and chapters:**
   - A touch with two different `speed_metadata` values, or a missing label, raises.
   - A block filename without `block-order-NN` raises.
   - Output names: `tap` + `one finger tip` → `block-order-01_tap_1-finger_review.mp4` / `_chapters.csv`; an unmapped value raises; a block mixing gestures or contact sizes raises; a malformed `filename_labels` option (missing map, unknown key, slug with a space) raises; the shipped YAML's mapping loads.
   - Anchor rows between touches are labelled "no touch".
   - The chapters table places each touch at the video frames of its first and last anchor.
   - Patch colours follow a moving patch between frames.
-- [ ] **Gap reasons:** onset (the previous anchor is empty), offset, frame skip (Δframe = 2) and no contact are each left unfilled and counted correctly.
-- [ ] **Fail-fast raises:**
+- [x] **Gap reasons:** onset (the previous anchor is empty), offset, frame skip (Δframe = 2) and no contact are each left unfilled and counted correctly.
+- [x] **Fail-fast raises:**
   - a malformed triplet raises `ValueError`
   - a non-string cell raises
   - disconnected graph components (unreachable geodesic) raise
   - a PLY/parquet vertex-count mismatch raises
   - a point further than 15 mm off the surface raises
-- [ ] **Parser parity:** Haonan's parser and `csv_spatial_transformer.parse_contact_points` agree on shared fixture strings. The test uses `importorskip` if the heavy import is stubbed.
-- [ ] **Patch split:** two contact patches merging into one keep separate matching, so no point jumps across the gap between the patches.
+- [x] **Parser parity:** Haonan's parser and `csv_spatial_transformer.parse_contact_points` agree on shared fixture strings. The test uses `importorskip` if the heavy import is stubbed.
+- [x] **Patch split:** two contact patches merging into one keep separate matching, so no point jumps across the gap between the patches.
 
 ### Integration Tests
-- [ ] A synthetic session folder under `tmp_path` in the `rf_centered` layout. The review script's task functions produce the CSV, the JSON report and one mp4. The mp4 frame count equals the expected number of sampled rows, checked with `cv2.VideoCapture`.
+- [x] A synthetic session folder under `tmp_path` in the `rf_centered` layout. The review script's task functions produce the CSV, the JSON report and one mp4. The mp4 frame count equals the expected number of sampled rows, checked with `cv2.VideoCapture`.
 
 ### Manual Verification (Basil)
 - [ ] For each session, watch the block videos, using the chapters CSVs to jump to the 9 and 24 cm/s touches. Record `verdict` and `notes` in `review_index.csv`. What to judge:
@@ -551,18 +556,18 @@ code/tests/test_contact_interpolation.py
 - [ ] With `include_rgb: true`, the RGB frame matches the touch being shown.
 
 ### Edge Cases
-- [ ] Single-frame touches (one anchor) are left unfilled.
-- [ ] Whole-hand multi-patch blocks, where `contact_mode` is detected as `multi`.
-- [ ] A session with a single forearm, where ICP is skipped: the stage paths still resolve.
+- [x] Single-frame touches (one anchor) are left unfilled.
+- [x] Whole-hand multi-patch blocks, where `contact_mode` is detected as `multi`.
+- [x] A session with a single forearm, where ICP is skipped: the stage paths still resolve.
 
 ---
 
 ## Documentation Plan
 
-- [ ] `CLAUDE.md`: the authorship exception (Phase 1.8); `contact_interpolation` added to the `postprocessing/` description.
-- [ ] `code/src/postprocessing/contact_interpolation/README.md`: keep Haonan's text and append a section, *In-repo usage*, covering the review workflow, the source stages and the adapted rules.
-- [ ] `docs/changelogs/contact-interpolation-import.md`: what was imported, from which commit, what was removed and why, and how to check that Haonan's branch is intact.
-- [ ] A knowledge-base note, `note-importing-collaborator-history.md`: the filter-repo + unrelated-histories recipe and the authorship exception (reusable for the other `dev-haonan-*` branches).
+- [ ] `CLAUDE.md`: the authorship exception (Phase 1.8); `contact_interpolation` added to the `postprocessing/` description. *Not ticked:* `CLAUDE.md` is gitignored, so neither part can be checked from the repository; the tracked record of the exception is the changelog plus the message of merge `2c40be8`.
+- [x] `code/src/postprocessing/contact_interpolation/README.md`: keep Haonan's text and append a section, *In-repo usage*, covering the review workflow, the source stages and the adapted rules.
+- [x] `docs/changelogs/contact-interpolation-import.md`: what was imported, from which commit, what was removed and why, and how to check that Haonan's branch is intact.
+- [x] A knowledge-base note, `note-importing-collaborator-history.md`: the filter-repo + unrelated-histories recipe and the authorship exception (reusable for the other `dev-haonan-*` branches).
 
 ---
 

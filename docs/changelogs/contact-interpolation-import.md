@@ -1,6 +1,6 @@
 # Haonan's contact-point interpolation was imported with its history
 
-**Date:** 2026-09-23
+**Date:** 2026-09-23 (import and review harness); updated 2026-09-24 (pipeline stage, within-touch rule, final recompute)
 **Branch:** `feature/contact-interpolation`
 **Plan:** [`docs/development/plans/active/contact-interpolation-import.md`](../development/plans/active/contact-interpolation-import.md)
 **Knowledge-base note:** [`docs/development/knowledge-base/note-importing-collaborator-history.md`](../development/knowledge-base/note-importing-collaborator-history.md)
@@ -15,9 +15,12 @@ Kinect runs at 30 Hz and the merged CSVs at the 1 kHz neural rate, so about 33
 rows follow each Kinect anchor with no contact data. Haonan's tool fills those
 rows with contacts that move along the forearm surface, on geodesic paths,
 instead of the staircase that forward-filling produces. In this repository it
-runs only as a **review workflow** that writes to its own folder; wiring it
-into the canonical postprocessing chain waits for Basil's visual review and
-gets its own plan.
+is the canonical postprocessing stage **`interpolate_contacts_on_forearm`**,
+between `center_on_receptive_field` and `aggregate_session`, writing
+`3_merged/<session>/blocks_contact_interpolated/`. It fills a gap only inside
+one validated touch (Decision 54). A separate **review workflow** renders
+side-by-side videos from the stage's outputs for Basil to judge by eye. All 11
+checked sessions (99 blocks) were recomputed and verified on 2026-09-24.
 
 ## What was imported
 
@@ -68,7 +71,7 @@ removed trailers; their trees hold only the kept paths.
 
 | removed | why |
 |---|---|
-| `data/` merged-data CSVs; `data/.../forearm_pointclouds` PLY, OBJ and JSON files; `plot/` PNGs (~55 MB) | Data does not belong in the repository. It lives under the project data root, and the review workflow reads it from there |
+| `data/` merged-data CSVs; `data/.../forearm_pointclouds` PLY, OBJ and JSON files; `plot/` PNGs (~55 MB) | Data does not belong in the repository. It lives under the project data root, and the pipeline stage and the review workflow read it from there |
 | `CLAUDE.md`, `environment.yml`, `.gitignore`, `.gitattributes` | This repository has its own. `CLAUDE.md` is gitignored here, and the environment is `requirements.txt` + `pip install -e .` |
 | `code/interpolate_test.py`, `code/inspect_rf_centered.py` | Standalone helpers outside the plan's scope; the review workflow replaces them |
 | `code/plot_contact_depth_field.py` | Received "as is" from a third party; not Haonan's work |
@@ -76,7 +79,9 @@ removed trailers; their trees hold only the kept paths.
 
 Verified after the merge: no blob larger than 1 MB, and no `.csv`, `.ply`,
 `.obj`, `.png` or `.parquet`, is reachable from the branch that was not
-already reachable from `dev`; zero trailers on `dev..HEAD`:
+already reachable from `dev`; zero trailers on `dev..HEAD`. Both checks were
+run again on 2026-09-24 at `1c3f6dc`, with the same result (largest new blob:
+the plan, 127 kB):
 
 ```bash
 git rev-list --objects dev..feature/contact-interpolation \
@@ -113,8 +118,8 @@ before the import and compared after it:
 git ls-remote origin 'refs/heads/dev-haonan-*'
 ```
 
-Expected output (the baseline of 2026-09-23, unchanged after the import and
-again when this changelog was written):
+Expected output (the baseline of 2026-09-23, unchanged after the import, when
+this changelog was first written, and again on 2026-09-24 at `1c3f6dc`):
 
 ```
 523a94cb6987cff823aece2bc59239c90d6261b7	refs/heads/dev-haonan-202603
@@ -140,28 +145,146 @@ happen is a push from this repository to any of them.
   frames that both hold contacts. This replaces the `--max-gap 33` row count,
   which failed on the 33-or-34-row spacing. The other gaps are counted by
   reason: `onset`, `offset`, `frame_skip`, `no_contact`.
+- **Within-touch rule (Decision 54).** A read-only check found that the gap
+  rule never read `single_touch_id`: in ST13-01, ST14-02 and ST16-05, 16–26 %
+  of the interpolated rows lay outside any touch, and some gaps bridged two
+  touches. A required option `touch_scope: within_touch | any` (no default)
+  now decides. `within_touch`, shipped in both the postprocess and the review
+  YAML, fills a gap only when both anchors carry the same `single_touch_id`
+  > 0; every other gap that passes the frame and contact rule is left empty and
+  counted as `touch_boundary`. `any` reproduces the earlier rule exactly. A
+  missing, non-integer or negative label on an anchor row raises.
 - **On-surface check.** Every morph endpoint and filled point must lie within
   15 mm of a forearm vertex (the precedent of
   `bug-rf-explorer-nearest-vertex-distance.md`), and the PLY vertex count must
   match the parquet's `reference_ply_vertex_count`.
+- **Rows without a nerve time (Decisions J, P).** A contiguous head or tail of
+  a block without `time_nerve` (NaN, or a leading run of exact zeros) is
+  neither interpolated nor rendered, and is counted as `no_nerve_time_rows` /
+  `no_nerve_time_anchors`. A hole inside the span raises.
+- **Pipeline stage `interpolate_contacts_on_forearm` (Decisions L–S).** Wired
+  into `postprocess_workflow_kinect_auto.py` and
+  `configs/postprocess_workflow_kinect_auto_dag.yaml` between
+  `center_on_receptive_field` and `aggregate_session`. It reads
+  `blocks_rf_centered/` and `forearm_rf_centered/<session>_forearm.ply` and
+  writes, per block, to `3_merged/<session>/blocks_contact_interpolated/`:
+  - the block CSV under its input name, byte-identical to the input except two
+    appended columns: `contact_points_is_interpolated` (bool, the filled rows)
+    and `in_valid_touch` (int: 0 outside a validated touch, otherwise the touch
+    id, carried forward from each anchor onto the 1 kHz rows).
+    `contact_points` is never rewritten;
+  - the measured depth-field sidecar `_contact_depth_field_pca-xyz.parquet`, as
+    a byte copy;
+  - `<block>_contact_depth_field_interpolated_pca-xyz.parquet`, schema
+    `contact_depth_field_interpolated` **v3**: one entry per (row, vertex),
+    with `row`, `time_nerve`, `x/y/z`, `signed_depth_mm`, `vertex_id`,
+    `is_measured` and `touch_id` (= the row's `in_valid_touch`). Measured
+    entries are the sidecar's rows verbatim; filled entries carry the
+    geodesic positions and the blended, deepest-wins depths;
+  - `<block>_merged_data_pca-xyz_interpolation_report.json` (gap counts with
+    `touch_boundary`, `n_rows_in_valid_touch`, parameters, source commit
+    `e4c2649`).
+
+  The CSV and the parquet are built from one morph table and checked against
+  each other row by row. The stage and the review harness share
+  `InterpolationParams`, with the same option names and values.
+- **`aggregate_session` (Decision N).** It now reads
+  `blocks_contact_interpolated/`, so the aggregated session CSV carries both
+  new columns, and it also writes
+  `<session>_semicontrolled_aggregated_contact_depth_field_interpolated.parquet`,
+  schema `contact_depth_field_interpolated_session` **v2** (blocks
+  concatenated, with `block_order_id` and `row` per block). It keeps the PLY
+  copy (with `shutil.copyfile`, so the copy is never older than its inputs),
+  puts the parquets and the PLY in its up-to-date check, and raises on an
+  empty list, an unreadable block, a name without `block-order-NN` or a
+  missing PLY. The readers accept only block v3 and session v2, and ask for a
+  recompute on anything older.
+- **Workflow guard (Decision O).** An empty input list raises inside the
+  executor, so a skipped stage is never marked completed. A failed session no
+  longer stops the batch: the other sessions run, then the batch raises with a
+  failure summary.
+- **RF passthrough copies (Decision T).** In the 7 sessions where RF centring
+  finds no cluster, `center_on_receptive_field` passes the PCA-calibrated data
+  through. It copied the files with `shutil.copy2`, which keeps the source's
+  modification time, so the stage looked stale on every run. It now uses
+  `shutil.copyfile`, and the stage stays up to date after one re-run.
+- **Memory-bounded streaming (Decision U).** The first recompute was killed
+  for low memory in ST16-05 block 12 (~140–160 M parquet rows at ~380–480 B
+  per row). The stage now streams the morph in chunks of 2 M entries, checks
+  and writes each chunk, and spills to a temporary Arrow file until the
+  metadata is known. `aggregate_session` streams the session parquet in
+  batches and writes the session CSV one block at a time. No output value
+  changes (the re-run parquets are byte-identical), and peak memory no longer
+  grows with the block.
 - **Review workflow.** `code/scripts/contact_interpolation_review.py` +
   `configs/contact_interpolation_review_dag.yaml`, registered in the launcher
-  under Postprocess as *Contact Interpolation [Review]*. Per block it writes an
-  interpolated CSV, a report JSON, a whole-block side-by-side review video and
-  a chapters CSV; per session, a `review_index.csv` for the verdicts. Outputs
-  go to `3_merged/<session>/contact_interpolation_review/` only.
+  under Postprocess as *Contact Interpolation [Review]*. Per block it writes a
+  whole-block side-by-side review video and a chapters CSV; per session, a
+  `review_index.csv` for the verdicts. Outputs go to
+  `3_merged/<session>/contact_interpolation_review/` only.
+  - **Review from the stage's outputs (Decision 39).** A required option
+    `source: review_interpolation | pipeline_stage`. With `pipeline_stage` the
+    harness runs no interpolation: it renders exactly what
+    `interpolate_contacts_on_forearm` wrote, after checking the stage CSV,
+    parquet, sidecar and report against each other, and reads the parquet one
+    row group at a time. With `review_interpolation` it interpolates into its
+    own folder, as before.
+  - **Max-speed videos (Decisions 42–46).** A required option
+    `touch_filter: {speed: all | session_max}`. With `session_max`, a block's
+    video holds only its touches at the session's highest `speed_metadata`
+    (24, 18 or 9 cm/s depending on the session), back to back with separator
+    cards. File names carry a speed tag (`..._max24cms_review.mp4`), the index
+    is `review_index_max_speed.csv`, and a block without such a touch gets an
+    index row with a `skip_reason`. `speed: all` renders as before.
+  - **Per-session camera (Decision K)** from the forearm's principal axes, and
+    a review trail and ring palette kept distinct from the depth colours
+    (Decisions 52–53).
 - **Depth-field tool hardened** (`interpolate_depth_field.py`), as a standalone
   tool, to the contact tool's rules, and the shared rules moved to
-  `interpolation_rules.py`.
+  `interpolation_rules.py`. The pipeline does not use it.
 - **Depth colouring.** Depth is carried through the contact morph
   (`contact_depths_interpolated`) and drawn in inferno by penetration, with
   finger patches as rings and the forearm in its real colours.
-- **Tests.** `code/tests/test_contact_interpolation.py`, synthetic fixtures
-  only.
+- **Tests.** `code/tests/test_contact_interpolation.py` and
+  `code/tests/test_postprocess_contact_interpolation_stage.py`, synthetic
+  fixtures only. Full suite at `1c3f6dc`: 1 017 passed, 7 skipped.
+
+## Final recompute (2026-09-24)
+
+`interpolate_contacts_on_forearm` was rerun with `force_processing: true` on
+the 11 `valid_configs_ST*` sessions of the postprocess DAG YAML, then
+`aggregate_session`, at `23f4382` (3 h 30 min wall, exit 0). Every earlier
+stage logged up to date. A read-only verification script checked all 11
+sessions and 99 blocks with 0 failures: CSV text identity plus the two
+columns, `in_valid_touch` against `single_touch_id`, no interpolated row
+outside a touch, parquet `touch_id` against the CSV, the sidecar byte copy,
+the reports, the session parquets and the aggregated CSVs. Only block v3 and
+session v2 parquets remain.
+
+| | total over the 11 sessions |
+|---|---|
+| blocks | 99 |
+| rows | 6 798 337 |
+| rows interpolated | 2 919 106 (3 661 877 before Decision 54, −20.3 %) |
+| gaps filled | 90 282 (113 254 before Decision 54) |
+| `touch_boundary` | 22 972 (the difference: no gap is filled now that was not filled before) |
+| onset / offset / frame_skip / no_contact | 3 664 / 3 625 / 0 / 82 173 |
+| `empty_share_single_vertex` | 6 929 |
+| no-nerve-time rows / anchors | 38 477 / 1 135 |
+| interpolated parquet entries | 1 047 143 351 |
+| block parquets / session parquets | 9.75 GB / 9.79 GB |
+| stage runtime | 3.32 h (peak RSS 3.47 GB) |
+
+The max-speed review videos of all 11 sessions were then rendered from these
+outputs (`source: pipeline_stage`, `touch_filter.speed: session_max`): 99
+blocks gave 26 videos (73 blocks have no touch at the session max speed),
+2 118 touches, 79.0 min of video, 2.01 GB. The per-session tables are in the
+plan, Phase 6.
 
 ## Decisions taken during implementation
 
-All by Basil, 2026-09-23. Full text in the plan (*Decisions*).
+By Basil, or by the orchestrator under Basil's standing authorisation,
+2026-09-23 and 2026-09-24. Full text in the plan (*Decisions*).
 
 | | decision |
 |---|---|
@@ -170,12 +293,31 @@ All by Basil, 2026-09-23. Full text in the plan (*Decisions*).
 | B | Leaving such gaps unfilled is kept as an idea: `docs/development/plans/ideas/empty-share-leave-unfilled.md` |
 | C | All-pairs geodesics (~4 GB at 17 929 vertices) replaced by on-demand single-source Dijkstra in a bounded LRU cache; the values are identical |
 | D | One review video per block (every touch), with a chapters CSV, instead of a stratified choice of touches |
-| E | The RF-viewer camera could not be used (its settings are an analysis-stage output that does not exist in the data root); the configurable elevation/azimuth view was accepted |
+| E | The RF-viewer camera could not be used (its settings are an analysis-stage output that does not exist in the data root); superseded by K |
 | F | `interpolate_depth_field.py` hardened as a standalone tool; the ~3 % whole-hand vertex-set discrepancy with the contact tool is documented, not fixed |
 | G | Depth carried through the contact morph and drawn with the depth-field viewers' convention (penetration = `-signed_depth_mm`, inferno, fixed per-block range, deepest wins) |
 | H | The forearm drawn in its per-vertex PLY colours, faded 40 % towards white |
 | I | Video and chapters named after the block's gesture and contact size, from the required `filename_labels` option |
 | J | Rows without a nerve time (a head or tail of the block) are left out and counted (`no_nerve_time_rows`, `no_nerve_time_anchors`); a hole inside the span raises |
+| K | Review camera computed once per session from the forearm's principal axes (`auto_pca`), with per-session overrides |
+| L | Canonical stage `interpolate_contacts_on_forearm` between `center_on_receptive_field` and `aggregate_session`; output folder `blocks_contact_interpolated/` |
+| M | Per-block outputs: CSV with the flag column, sidecar byte copy, interpolated parquet built from the morph table, report |
+| N | `aggregate_session` reads the stage, writes the session parquet, and raises on its former silent paths |
+| O | Workflow: an empty list raises; a failed session fails the batch after the others ran |
+| P | A leading run of `time_nerve == 0.0` counts as no nerve time (extends J) |
+| Q | The postprocessing viewers are not extended; idea note `viewer-contact-interpolated-stage.md` |
+| R | The ST13-01 `coordinate_space: pca_calibrated` label is correct by design, not stale (RF-centring passthrough) |
+| S | The checked set is the 11 sessions already listed in the postprocess DAG YAML |
+| T | RF passthrough copies use `shutil.copyfile`, so they stay up to date |
+| U | Stage and aggregation stream in bounded chunks; outputs unchanged |
+| 39 | The review renders from the stage's outputs (`source: pipeline_stage`) or interpolates itself (`review_interpolation`) |
+| 41 | The RGB MP4 of every block is checked before the render; all were present, so no override option was added |
+| 42–46 | Max-speed review videos: session max speed, touches back to back with separator cards, `skip_reason` for blocks without one, speed-tagged names and index, bounded row-group reads |
+| 52–53 | Review trail and ring palette made distinct from the depth colours (recorded in commit `60ad557` and the tests, not in the plan) |
+| 54 | Interpolate only within one validated touch; `in_valid_touch`, `touch_id`, block parquet v3, session parquet v2; full recompute |
+
+Numbers between 39 and 57 that are not listed here have no recorded decision,
+in the plan or in the commit messages.
 
 ## Commits
 
@@ -183,9 +325,21 @@ All by Basil, 2026-09-23. Full text in the plan (*Decisions*).
 git log --oneline dev..HEAD
 ```
 
-At `a5c071d` (before Phase 4, tests and docs):
+At `1c3f6dc`:
 
 ```
+1c3f6dc docs(contact-interpolation): record final recompute and videos
+23f4382 feat(postprocessing): interpolate contacts within valid touches only
+60ad557 fix(contact-interpolation): make review trail distinct from contacts
+c252e5c test(contact-interpolation): pin shipped two-finger label
+609b3b4 fix(contact-interpolation): label two-finger-pad blocks
+4da4ab6 feat(contact-interpolation): add max-speed review videos
+2d233b8 feat(contact-interpolation): render review from stage outputs
+3876e32 perf(postprocessing): bound contact interpolation memory
+010dac6 fix(postprocessing): keep RF passthrough outputs up to date
+a527a75 feat(postprocessing): add contact interpolation stage
+b8e4e0e feat(contact-interpolation): compute review camera per session
+d833338 docs(contact-interpolation): add usage docs, changelog and tests
 a5c071d fix(contact-interpolation): skip rows without nerve time
 b6f6829 feat(contact-interpolation): label review files by touch type
 9a8024a feat(contact-interpolation): colour review contacts by depth
@@ -212,21 +366,22 @@ The last 12 are Haonan's; everything from `2c40be8` up is Basil's.
 
 ## Known limitations and follow-ups
 
-- **Not in the canonical pipeline.** Whether interpolation joins the
-  `blocks_*` chain is decided after Basil's review of the videos, in its own
-  plan.
+- **Visual review pending.** The max-speed videos (`review_index_max_speed.csv`
+  in each session's `contact_interpolation_review/`) await Basil's verdicts.
+- **Viewers.** The postprocessing viewers do not list the new stage yet
+  (Decision Q; `docs/development/plans/ideas/viewer-contact-interpolated-stage.md`).
+- **Output size.** The interpolated parquets are ~20–25× the measured
+  sidecars: 9.75 GB of block parquets and 9.79 GB of session parquets over the
+  11 sessions.
 - **Whole-hand vertex sets differ between the two tools on ~3 % of rows**
   (ST13-01 block 02: 1670 of 56 361 filled rows, median Jaccard 0.944): the
   depth-field tool clusters unique vertex ids after aggregation, the contact
-  tool the raw CSV points. Single-finger blocks agree exactly. See
+  tool the raw CSV points. Single-finger blocks agree exactly. The pipeline
+  uses the contact tool only. See
   `docs/development/plans/ideas/harden-depth-field-interpolation.md`.
-- **Stale `coordinate_space` label.** The ST13-01 `blocks_rf_centered`
-  parquets declare `coordinate_space: pca_calibrated`, yet their points pass
-  the 15 mm check against the `forearm_rf_centered` vertices. The label looks
-  stale upstream; not investigated.
 - **`find_single_touches.py:37-43`** silently fills in `tap` / `normal` when
   metadata columns are missing, against the fail-fast rule. It did not trigger
-  for the two review sessions. Recorded in
+  for the checked sessions. Recorded in
   `docs/development/plans/ideas/fail-fast-single-touch-metadata.md`.
 - **Other `dev-haonan-*` branches** (`dev-haonan-202603`, `dev-haonan-202609`)
   were not imported. The knowledge-base note gives the recipe.
