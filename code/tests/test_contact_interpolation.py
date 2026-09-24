@@ -563,7 +563,12 @@ def test_shipped_review_yaml_filename_labels():
     config = YAML(typ="rt").load(path.read_text(encoding="utf-8"))
     options = config["tasks"]["render_review_videos"]["options"]["filename_labels"]
     labels = FilenameLabels.from_options(options, "filename_labels")
-    assert labels == FilenameLabels(**FILENAME_LABEL_OPTIONS)
+    shipped = {
+        "gesture": FILENAME_LABEL_OPTIONS["gesture"],
+        "contact_size": {**FILENAME_LABEL_OPTIONS["contact_size"],
+                         "two finger pads": "2-finger"},
+    }
+    assert labels == FilenameLabels(**shipped)
 
 
 def test_anchor_labels_mark_the_rows_between_touches():
