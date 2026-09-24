@@ -9,8 +9,9 @@ video covers one block; this module
    label column (a touch with more than one value, or none, raises);
 2. turns the touches into a chapters table (where each touch starts and ends in
    the video) so Basil can jump to a given speed;
-3. writes ``review_index.csv`` (one row per block video) and refuses to
-   overwrite one that already holds a verdict or a note;
+3. writes ``review_index.csv`` (one row per block: its video, or an empty
+   ``video_path`` and a ``skip_reason`` when the block gets none) and refuses
+   to overwrite one that already holds a verdict or a note;
 4. names the block's video and chapters files after its gesture and contact
    size (``<block>_<gesture>_<contact size>_review.mp4``), with the slugs taken
    from a mapping supplied by the caller (the review YAML).
@@ -43,7 +44,7 @@ BLOCK_ID_PATTERN = re.compile(r"block-order-(\d+)")
 
 REVIEW_INDEX_COLUMNS = (
     "session", "block", "gesture", "contact_size", "video_path", "video_duration",
-    "verdict", "notes",
+    "skip_reason", "verdict", "notes",
 )
 REVIEWER_COLUMNS = ("verdict", "notes")
 CHAPTER_COLUMNS = (
@@ -285,13 +286,20 @@ def chapters_name(block: str, label: str) -> str:
 
 # ----------------------------------------------------------------- chapters
 
-def chapters_table(touches: Sequence[Touch], sampled_rows: np.ndarray, fps: float) -> pd.DataFrame:
+def chapters_table(touches: Sequence[Touch], frame_rows: np.ndarray, fps: float) -> pd.DataFrame:
     """Where each touch starts and ends in the video (``mm:ss.s``).
 
-    ``sampled_rows`` are the block rows shown by the video frames, in order;
-    every anchor row must be one of them (see ``review_video.aligned_sample_rows``).
+    ``frame_rows`` is the block row shown by each video frame, in order, with
+    ``-1`` on a frame that shows no row (a separator card); the rows of the
+    other frames must be strictly increasing. The first and last anchor of
+    every touch must be frames of the video (see
+    ``review_video.aligned_sample_rows``).
     """
-    sampled_rows = np.asarray(sampled_rows, dtype=np.int64)
+    frame_rows = np.asarray(frame_rows, dtype=np.int64)
+    positions = np.flatnonzero(frame_rows >= 0)
+    sampled_rows = frame_rows[positions]
+    if (frame_rows[frame_rows < 0] != -1).any() or (np.diff(sampled_rows) <= 0).any():
+        raise ValueError("frame rows must be -1 (no row) or strictly increasing block rows")
     records = []
     for touch in sorted(touches, key=lambda t: int(t.anchor_rows[0])):
         first, last = int(touch.anchor_rows[0]), int(touch.anchor_rows[-1])
@@ -301,6 +309,7 @@ def chapters_table(touches: Sequence[Touch], sampled_rows: np.ndarray, fps: floa
                 or end >= len(sampled_rows) or sampled_rows[end] != last):
             raise ValueError(f"{touch.block} touch {touch.single_touch_id}: its anchor rows "
                              "are not frames of the video")
+        start, end = int(positions[start]), int(positions[end])
         records.append({
             "single_touch_id": touch.single_touch_id,
             "trial": touch.trial_id,
@@ -319,7 +328,7 @@ def chapters_table(touches: Sequence[Touch], sampled_rows: np.ndarray, fps: floa
 
 def review_index_row(session: str, block: str, touches: Sequence[Touch], video_path: Path,
                      duration_s: float) -> dict:
-    """One row of ``review_index.csv``; ``verdict`` and ``notes`` left empty."""
+    """One row of ``review_index.csv``; ``verdict``, ``notes`` and ``skip_reason`` left empty."""
     return {
         "session": session,
         "block": block,
@@ -327,9 +336,20 @@ def review_index_row(session: str, block: str, touches: Sequence[Touch], video_p
         "contact_size": block_labels(touches, "contact_size"),
         "video_path": str(video_path),
         "video_duration": format_video_time(duration_s),
+        "skip_reason": "",
         "verdict": "",
         "notes": "",
     }
+
+
+def skipped_review_index_row(session: str, block: str, touches: Sequence[Touch],
+                             skip_reason: str) -> dict:
+    """The index row of a block that gets no video: no path or duration, a reason."""
+    if not skip_reason:
+        raise ValueError(f"{session} {block}: a skipped block needs a skip reason")
+    row = review_index_row(session, block, touches, Path(), 0.0)
+    row.update(video_path="", video_duration="", skip_reason=skip_reason)
+    return row
 
 
 def require_no_review_entries(index_path: Path) -> None:

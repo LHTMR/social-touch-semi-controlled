@@ -55,6 +55,11 @@ Row sampling ("aligned", from Haonan's renderer): every anchor interval gets
 every anchor lands exactly on a frame. Played at ``playback_fps``, the video
 runs ``playback_fps x sample_every_n_rows / rows_per_second`` times real time.
 
+The video is a sequence of :class:`VideoSegment` s, each a run of those
+sampled rows, optionally led in by a :class:`SeparatorCard` (a few frames of
+text, no data). The whole block is one segment (:func:`whole_span_segments`);
+which rows a caller cuts out, and why, is not this module's business.
+
 Rendered by hand-rolled 3D projection + OpenCV drawing/encoding (mp4v), from
 Haonan's ``interpolate_video.py``. No matplotlib (its rasteriser segfaults in
 this conda env), no OpenGL, and no ``@``/``dot`` (the env's BLAS matmul
@@ -330,6 +335,47 @@ def _require_same_counts(point_offsets, depth_offsets, rows, what: str) -> None:
                          f"but {int(n_depths[i])} depth(s)")
 
 
+@dataclass(frozen=True)
+class SeparatorCard:
+    """``n_frames`` video frames showing ``text`` only (no panel, no data)."""
+
+    text: str
+    n_frames: int
+
+    def __post_init__(self):
+        if not self.text:
+            raise ValueError("a separator card needs a text")
+        if int(self.n_frames) < 1:
+            raise ValueError(f"a separator card needs >= 1 frame, got {self.n_frames!r}")
+
+
+@dataclass(frozen=True, eq=False)
+class VideoSegment:
+    """A run of sampled block rows, shown back to back, led in by an optional card."""
+
+    rows: np.ndarray  # sampled rows (aligned_sample_rows of the block's anchors), increasing
+    lead_in: Optional[SeparatorCard]
+
+
+def whole_span_segments(anchor_rows: np.ndarray, sample_every_n_rows: int) -> List[VideoSegment]:
+    """The whole block, first to last anchor, as one segment without a card."""
+    return [VideoSegment(aligned_sample_rows(anchor_rows, sample_every_n_rows), None)]
+
+
+def segment_rows(segments: Sequence[VideoSegment]) -> np.ndarray:
+    """The data rows of ``segments``, concatenated; raises unless strictly increasing."""
+    if not len(segments):
+        raise ValueError("a review video needs >= 1 segment")
+    parts = [np.asarray(s.rows, dtype=np.int64) for s in segments]
+    if any(not len(p) for p in parts):
+        raise ValueError("a video segment holds no row")
+    rows = np.concatenate(parts)
+    if (np.diff(rows) <= 0).any():
+        raise ValueError("the rows of the video segments must be strictly increasing "
+                         "(segments in time order, not overlapping)")
+    return rows
+
+
 # ------------------------------------------------------------------ layout
 def _title(canvas, text: str):
     cv2.putText(canvas, text, (8, 18), FONT, 0.55, TEXT_COLOR, 1, cv2.LINE_AA)
@@ -349,6 +395,18 @@ def _rgb_panel(rgb: np.ndarray, frame_index: int) -> np.ndarray:
     return panel
 
 
+def _separator_image(shape: Tuple[int, ...], text: str) -> np.ndarray:
+    """A plain frame of ``shape`` with ``text`` centred (a :class:`SeparatorCard`)."""
+    image = np.full(shape, 245, np.uint8)
+    scale, thickness = 1.2, 2
+    (tw, th), _ = cv2.getTextSize(text, FONT, scale, thickness)
+    if tw + 20 > shape[1]:
+        raise ValueError(f"separator text {text!r} is wider than the {shape[1]} px frame")
+    cv2.putText(image, text, ((shape[1] - tw) // 2, (shape[0] + th) // 2), FONT, scale,
+                TEXT_COLOR, thickness, cv2.LINE_AA)
+    return image
+
+
 def _header(width: int, lines: Sequence[str], badge: str) -> np.ndarray:
     strip = np.full((HEADER_H, width, 3), 245, np.uint8)
     y = 24
@@ -366,7 +424,8 @@ def _header(width: int, lines: Sequence[str], badge: str) -> np.ndarray:
 @dataclass(frozen=True)
 class RenderedVideo:
     path: Path
-    sampled_rows: np.ndarray  # block row shown by each video frame
+    sampled_rows: np.ndarray  # block rows shown by the data frames, in video order
+    frame_rows: np.ndarray  # block row of each video frame, -1 on a separator frame
     n_frames: int
     duration_s: float
     slowmo_factor: float  # video plays at this fraction of real time
@@ -400,16 +459,21 @@ def frame_contacts_from_cells(
     depth_cells: Sequence,
     is_interpolated: Sequence[bool],
     anchor_rows: np.ndarray,
-    sample_every_n_rows: int,
+    sampled_rows: np.ndarray,
 ) -> Iterator[FrameContacts]:
     """The frames of :func:`render_block_review`, from the review harness's string cells.
 
-    Review source ``review_interpolation``. The cells are parsed once, up
-    front, as before the frame source was split out; the arguments are those
-    of :func:`render_block_review`.
+    Review source ``review_interpolation``. ``sampled_rows`` are the data rows
+    of the video (:func:`segment_rows`), strictly increasing and at or after
+    the first anchor. The cells are parsed once, up front, as before the frame
+    source was split out; the other arguments are those of
+    :func:`render_block_review`.
     """
     anchor_rows = np.asarray(anchor_rows, dtype=np.int64)
-    rows = aligned_sample_rows(anchor_rows, sample_every_n_rows)
+    rows = np.asarray(sampled_rows, dtype=np.int64)
+    if not len(rows) or (np.diff(rows) <= 0).any() or rows[0] < anchor_rows[0]:
+        raise ValueError("sampled rows must be strictly increasing and start at or after "
+                         "the first anchor")
     flags = np.asarray(is_interpolated, dtype=bool)
 
     # Held original: parsed once per anchor, with the anchor's measured depths.
@@ -479,8 +543,9 @@ def render_block_review(
     block_line: str,
     params: RenderParams,
     rgb_frame: Optional[Callable[[int], np.ndarray]],
+    segments: Sequence[VideoSegment],
 ) -> RenderedVideo:
-    """Write the side-by-side review video of one block, first to last anchor.
+    """Write the side-by-side review video of one block: the rows of ``segments``.
 
     Args:
         out_path: The ``.mp4`` to write (its folder must exist).
@@ -508,6 +573,10 @@ def render_block_review(
         params: Sampling, playback and colour options.
         rgb_frame: Kinect frame index -> RGB image, called with non-decreasing
             indices, for the third panel; ``None`` for two panels.
+        segments: What the video shows, in order: runs of the block's sampled
+            rows (:func:`aligned_sample_rows` of ``anchor_rows``), each led in
+            by an optional separator card. :func:`whole_span_segments` gives
+            the whole block, first to last anchor.
 
     Raises:
         ValueError: on malformed cells, too few anchors, mismatched lengths, an
@@ -524,13 +593,13 @@ def render_block_review(
     frames = frame_contacts_from_cells(
         original_cells=original_cells, interpolated_cells=interpolated_cells,
         depth_cells=depth_cells, is_interpolated=is_interpolated, anchor_rows=anchor_rows,
-        sample_every_n_rows=params.sample_every_n_rows)
+        sampled_rows=segment_rows(segments))
     return render_review_frames(
         out_path, frames=frames, time_s=time_s, anchor_rows=anchor_rows,
         anchor_frames=anchor_frames, anchor_labels=anchor_labels,
         forearm_vertices=forearm_vertices, forearm_colours_rgb=forearm_colours_rgb,
         camera=camera, penetration_clim_mm=penetration_clim_mm, block_line=block_line,
-        params=params, rgb_frame=rgb_frame)
+        params=params, rgb_frame=rgb_frame, segments=segments)
 
 
 def render_review_frames(
@@ -548,12 +617,18 @@ def render_review_frames(
     block_line: str,
     params: RenderParams,
     rgb_frame: Optional[Callable[[int], np.ndarray]],
+    segments: Sequence[VideoSegment],
 ) -> RenderedVideo:
     """Draw and encode the video of one block from its per-frame contacts.
 
-    ``frames`` gives one :class:`FrameContacts` per sampled row
-    (:func:`aligned_sample_rows` of ``anchor_rows``), in that order. It is
-    consumed one frame at a time, so a streamed source keeps memory bounded.
+    ``segments`` say what the video shows, in order; ``frames`` gives one
+    :class:`FrameContacts` per data row of the segments (:func:`segment_rows`),
+    in that order. A segment's card, if any, is written as ``n_frames`` plain
+    frames before its rows; a card cannot open the video (the frame size comes
+    from the first data frame). The header's slow-motion factor is that of the
+    block's sampling (first to last anchor), which every segment keeps.
+    ``frames`` is consumed one frame at a time, so a streamed source keeps
+    memory bounded.
     Where the contacts come from is the caller's business
     (:func:`frame_contacts_from_cells`, or the pipeline stage's outputs,
     ``review_stage_source``). The other arguments are those of
@@ -570,7 +645,14 @@ def render_review_frames(
     if not len(anchor_rows) == len(anchor_frames) == len(anchor_labels):
         raise ValueError(f"{len(anchor_rows)} anchor rows, {len(anchor_frames)} frame indices "
                          f"and {len(anchor_labels)} labels")
-    rows = aligned_sample_rows(anchor_rows, params.sample_every_n_rows)
+    block_rows = aligned_sample_rows(anchor_rows, params.sample_every_n_rows)
+    rows = segment_rows(segments)
+    outside = ~np.isin(rows, block_rows)
+    if outside.any():
+        raise ValueError(f"row {int(rows[outside][0])} of the video segments is not a sampled "
+                         "row of the block")
+    if segments[0].lead_in is not None:
+        raise ValueError("a separator card cannot open the video")
     times = np.asarray(time_s, dtype=np.float64)
     clim = validate_colour_range(penetration_clim_mm)
 
@@ -593,12 +675,14 @@ def render_review_frames(
     colours_right = PatchColours(params.cluster_eps, params.min_cluster_size, palette)
     bar = colour_bar_strip if params.colour_by == "depth" else None
 
-    n_frames = len(rows)
-    real_s = float(times[rows[-1]] - times[rows[0]])
+    n_frames = len(rows) + sum(int(s.lead_in.n_frames) for s in segments
+                               if s.lead_in is not None)
     duration_s = n_frames / float(params.playback_fps)
+    # The block's sampling rate, kept by every segment.
+    real_s = float(times[block_rows[-1]] - times[block_rows[0]])
     if not np.isfinite(real_s) or real_s <= 0:
         raise ValueError(f"time does not increase over the block ({real_s} s)")
-    factor = real_s / duration_s
+    factor = real_s / (len(block_rows) / float(params.playback_fps))
     slowmo = f"playback x{factor:.3f} of real time ({1 / factor:.1f}x slower)"
 
     rgb_panel: Tuple[int, Optional[np.ndarray]] = (-1, None)
@@ -606,11 +690,25 @@ def render_review_frames(
     current_label = None
     writer: Optional[cv2.VideoWriter] = None
     frame_iter = iter(frames)
+    plan: List[object] = []  # per video frame: a sampled row (int) or a SeparatorCard
+    for segment in segments:
+        if segment.lead_in is not None:
+            plan += [segment.lead_in] * int(segment.lead_in.n_frames)
+        plan += np.asarray(segment.rows, dtype=np.int64).tolist()
+    frame_rows: List[int] = []
+    card: Tuple[Optional[SeparatorCard], Optional[np.ndarray]] = (None, None)
     try:
-        for k, r in enumerate(rows.tolist()):
+        for k, r in enumerate(plan):
+            if isinstance(r, SeparatorCard):  # never first: the image size is known
+                if card[0] is not r:
+                    card = (r, _separator_image(image.shape, r.text))
+                writer.write(card[1])
+                frame_rows.append(-1)
+                continue
             contacts = next(frame_iter, None)
             if contacts is None:
-                raise ValueError(f"the frame source ended after {k} of {n_frames} frames")
+                raise ValueError(f"the frame source ended after {len(frame_rows)} of "
+                                 f"{n_frames} frames")
             if contacts.row != r:
                 raise ValueError(f"frame {k}: the frame source gave row {contacts.row}, "
                                  f"the sampled row is {r}")
@@ -667,11 +765,13 @@ def render_review_frames(
                 if not writer.isOpened():
                     raise RuntimeError(f"cannot open {out_path} for writing (mp4v)")
             writer.write(image)
+            frame_rows.append(r)
         if next(frame_iter, None) is not None:
-            raise ValueError(f"the frame source holds more than the {n_frames} sampled rows")
+            raise ValueError(f"the frame source holds more than the {len(rows)} sampled rows")
     finally:
         if writer is not None:
             writer.release()
     logger.info("Wrote %s (%d frames, %.0f s of video, %s)", out_path.name, n_frames,
                 duration_s, slowmo)
-    return RenderedVideo(out_path, rows, n_frames, duration_s, factor, params.colour_by, clim)
+    return RenderedVideo(out_path, rows, np.asarray(frame_rows, dtype=np.int64), n_frames,
+                         duration_s, factor, params.colour_by, clim)

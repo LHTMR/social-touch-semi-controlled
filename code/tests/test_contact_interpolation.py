@@ -681,6 +681,7 @@ def test_review_tasks_end_to_end_on_a_synthetic_session(tmp_path):
         InterpolationParams, block_penetration_clim, interpolate_block_contacts,
         read_review_columns, render_block_video,
     )
+    from postprocessing.contact_interpolation.review_touch_filter import VideoCut
     from postprocessing.contact_interpolation.review_touches import touches_from_block
     from postprocessing.contact_interpolation.review_video import RenderParams
 
@@ -764,7 +765,8 @@ def test_review_tasks_end_to_end_on_a_synthetic_session(tmp_path):
     chapters_path = out_dir / "videos" / chapters_name("block-order-01", label)
     colours = np.tile(np.array([[200, 170, 150]], np.uint8), (len(vertices), 1))
     video = render_block_video("S", "block-order-01", columns, touches, vertices, colours,
-                               _old_camera(), clim, render, video_path, chapters_path, rgb)
+                               _old_camera(), clim, render, video_path, chapters_path, rgb,
+                               VideoCut("all", None, 15))
     assert video.penetration_clim_mm == clim and video.colour_by == "depth"
 
     assert video.n_frames == 4 * 11 + 1  # first to last anchor: the whole block
@@ -1283,7 +1285,9 @@ def _render_one_touch(tmp_path, colour_by):
     """A two-anchor block rendered by render_block_review; returns (video, first frame)."""
     cv2 = pytest.importorskip("cv2")
     from postprocessing.contact_interpolation import serialize_depths
-    from postprocessing.contact_interpolation.review_video import RenderParams, render_block_review
+    from postprocessing.contact_interpolation.review_video import (
+        RenderParams, render_block_review, whole_span_segments,
+    )
 
     vertices = _strip()
     frame = _block([_cell((2.0, 2.0, 0.0), (3.0, 2.0, 0.0)), _cell((6.0, 2.0, 0.0))], [0, 1])
@@ -1304,7 +1308,7 @@ def _render_one_touch(tmp_path, colour_by):
         forearm_vertices=vertices,
         forearm_colours_rgb=np.tile(np.array([[210, 180, 160]], np.uint8), (len(vertices), 1)),
         camera=_old_camera(), penetration_clim_mm=(1.0, 2.0), block_line="S block",
-        params=params, rgb_frame=None,
+        params=params, rgb_frame=None, segments=whole_span_segments(rows, 3),
     )
     capture = cv2.VideoCapture(str(out))
     try:
@@ -1478,6 +1482,7 @@ def test_review_render_covers_the_nerve_span_only(tmp_path):
         CONTACT_COL, DEPTH_COL, FRAME_COL, INTERPOLATED_COL, IS_INTERPOLATED_COL, TIME_COL,
         render_block_video,
     )
+    from postprocessing.contact_interpolation.review_touch_filter import VideoCut
     from postprocessing.contact_interpolation.review_touches import (
         format_video_time, touches_from_block,
     )
@@ -1517,7 +1522,7 @@ def test_review_render_covers_the_nerve_span_only(tmp_path):
     colours = np.tile(np.array([[200, 170, 150]], np.uint8), (len(vertices), 1))
     video = render_block_video("S", "block-order-01", columns, touches, vertices, colours,
                                _old_camera(), (0.5, 3.0), render, tmp_path / "v.mp4", chapters_path,
-                               None)
+                               None, VideoCut("all", None, 15))
 
     expected_rows = aligned_sample_rows(anchors[:4], 3)
     np.testing.assert_array_equal(video.sampled_rows, expected_rows)  # first to last timed anchor

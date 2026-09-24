@@ -79,4 +79,18 @@ tasks:
         contact_size:
           one finger tip: 1-finger
           whole hand: whole-hand
+      # Which touches each block's video shows (plan Decisions 42-45; required):
+      #   all         - the whole block, first to last Kinect frame (files above,
+      #                 review_index.csv);
+      #   session_max - only the touches at the session's highest speed_metadata,
+      #                 back to back in time order, each at the sampling above,
+      #                 into videos/<block>_<gesture>_<contact size>_max<speed>cms_review.mp4
+      #                 (+ _chapters.csv) and review_index_max_speed.csv. A block
+      #                 without such a touch gets no video and an index row with
+      #                 skip_reason "no touch at session max speed".
+      touch_filter:
+        speed: all              # all | session_max
+      # session_max: frames of the card "next: touch <id> (<speed> cm/s, <force>)"
+      # between two touches (15 frames = 0.5 s at 30 fps). Unused by all.
+      separator_frames: 15
     depends_on: [interpolate_contacts]

@@ -78,6 +78,7 @@ from postprocessing.depth_field_stage_io import (  # noqa: E402
     interpolated_depth_field_path_for_csv,
 )
 
+
 # ------------------------------------------------------------ synthetic block
 
 ROWS_PER_GAP = 33
@@ -1077,13 +1078,18 @@ def _both_sources(tmp_path: Path, **block_kwargs):
             vertices)
 
 
-def _render_both(tmp_path: Path, monkeypatch, **block_kwargs):
+def _render_both(tmp_path: Path, monkeypatch, cut=None, touches=None, **block_kwargs):
+    """Both review sources of one block; ``cut`` defaults to the whole block."""
     pytest.importorskip("cv2")
     from postprocessing.contact_interpolation import review_video
     from postprocessing.contact_interpolation.review_camera import camera_from_elev_azim
     from postprocessing.contact_interpolation.review_tasks import (
         block_penetration_clim, render_block_video, render_stage_block_video,
     )
+    from postprocessing.contact_interpolation.review_touch_filter import VideoCut
+
+    cut = VideoCut("all", None, 15) if cut is None else cut
+    touches = _review_touches() if touches is None else touches
 
     columns, files, ply, vertices = _both_sources(tmp_path, **block_kwargs)
     monkeypatch.setattr(review_video.cv2, "VideoWriter", _FrameRecorder)
@@ -1092,12 +1098,12 @@ def _render_both(tmp_path: Path, monkeypatch, **block_kwargs):
     camera = camera_from_elev_azim(22.0, -58.0)
     clim = block_penetration_clim(files.sidecar)
     out = tmp_path / "videos"
-    review = render_block_video("S", "block-order-01", columns, _review_touches(), vertices,
+    review = render_block_video("S", "block-order-01", columns, touches, vertices,
                                 colours, camera, clim, _render_params(), out / "a.mp4",
-                                out / "a_chapters.csv", None)
+                                out / "a_chapters.csv", None, cut)
     stage, report = render_stage_block_video(
-        "S", "block-order-01", files, _review_touches(), ply, vertices, colours, camera, clim,
-        _render_params(), PARAMS, out / "b.mp4", out / "b_chapters.csv", None)
+        "S", "block-order-01", files, touches, ply, vertices, colours, camera, clim,
+        _render_params(), PARAMS, out / "b.mp4", out / "b_chapters.csv", None, cut)
     frames_a, frames_b = (v.frames for v in _FrameRecorder.videos)
     return review, stage, report, frames_a, frames_b, out
 
@@ -1122,7 +1128,9 @@ def test_stage_source_feeds_the_renderer_the_same_arrays(tmp_path):
         anchor_rows_from_frame_index,
     )
     from postprocessing.contact_interpolation.review_stage_source import stage_frame_contacts
-    from postprocessing.contact_interpolation.review_video import frame_contacts_from_cells
+    from postprocessing.contact_interpolation.review_video import (
+        aligned_sample_rows, frame_contacts_from_cells,
+    )
 
     columns, files, _, _ = _both_sources(tmp_path, exact_grid=True)
     rows, _ = anchor_rows_from_frame_index(columns["frame_index"], "block")
@@ -1131,9 +1139,10 @@ def test_stage_source_feeds_the_renderer_the_same_arrays(tmp_path):
         original_cells=columns["contact_points"].to_numpy(object),
         interpolated_cells=columns["contact_points_interpolated"].to_numpy(object),
         depth_cells=columns["contact_depths_interpolated"].to_numpy(object),
-        is_interpolated=flags, anchor_rows=rows, sample_every_n_rows=3))
+        is_interpolated=flags, anchor_rows=rows, sampled_rows=aligned_sample_rows(rows, 3)))
     from_stage = list(stage_frame_contacts(files.interpolated, anchor_rows=rows,
-                                           is_interpolated=flags, sample_every_n_rows=3))
+                                           is_interpolated=flags,
+                                           sampled_rows=aligned_sample_rows(rows, 3)))
     assert len(from_cells) == len(from_stage)
     assert {f.status for f in from_stage} == {"MEASURED", "INTERPOLATED", "NOT FILLED"}
     for a, b in zip(from_cells, from_stage):
@@ -1149,7 +1158,9 @@ def test_stage_source_on_measured_offsets_differs_only_below_the_csv_precision(t
         anchor_rows_from_frame_index,
     )
     from postprocessing.contact_interpolation.review_stage_source import stage_frame_contacts
-    from postprocessing.contact_interpolation.review_video import frame_contacts_from_cells
+    from postprocessing.contact_interpolation.review_video import (
+        aligned_sample_rows, frame_contacts_from_cells,
+    )
 
     columns, files, _, _ = _both_sources(tmp_path)
     rows, _ = anchor_rows_from_frame_index(columns["frame_index"], "block")
@@ -1158,14 +1169,22 @@ def test_stage_source_on_measured_offsets_differs_only_below_the_csv_precision(t
         original_cells=columns["contact_points"].to_numpy(object),
         interpolated_cells=columns["contact_points_interpolated"].to_numpy(object),
         depth_cells=columns["contact_depths_interpolated"].to_numpy(object),
-        is_interpolated=flags, anchor_rows=rows, sample_every_n_rows=3)
+        is_interpolated=flags, anchor_rows=rows, sampled_rows=aligned_sample_rows(rows, 3))
     from_stage = stage_frame_contacts(files.interpolated, anchor_rows=rows,
-                                      is_interpolated=flags, sample_every_n_rows=3)
+                                      is_interpolated=flags,
+                                      sampled_rows=aligned_sample_rows(rows, 3))
     for a, b in zip(from_cells, from_stage):
         assert (a.row, a.status) == (b.row, b.status)
         np.testing.assert_array_equal(a.shown_depths, b.shown_depths)
         np.testing.assert_allclose(a.shown_points, b.shown_points, atol=0.06)
         np.testing.assert_allclose(a.held_points, b.held_points, atol=0.06)
+
+
+def _group_rows(path: Path) -> list:
+    """The set of ``row`` values of each row group (test-side read, not the code's)."""
+    with pq.ParquetFile(path) as file:
+        return [set(file.read_row_group(i, columns=["row"]).column("row").to_pylist())
+                for i in range(file.num_row_groups)]
 
 
 def _split_row_groups(path: Path, rows_per_group: int) -> None:
@@ -1182,6 +1201,7 @@ def test_stage_source_streams_one_row_group_at_a_time(tmp_path, monkeypatch):
     from postprocessing.contact_interpolation.review_stage_source import (
         check_stage_block, read_stage_columns, stage_frame_contacts,
     )
+    from postprocessing.contact_interpolation.review_video import aligned_sample_rows
 
     columns, files, ply, vertices = _both_sources(tmp_path, exact_grid=True)
     stage_columns = read_stage_columns(files.csv)
@@ -1190,11 +1210,13 @@ def test_stage_source_streams_one_row_group_at_a_time(tmp_path, monkeypatch):
 
     def frames():
         return list(stage_frame_contacts(files.interpolated, anchor_rows=rows,
-                                         is_interpolated=flags, sample_every_n_rows=3))
+                                         is_interpolated=flags,
+                                         sampled_rows=aligned_sample_rows(rows, 3)))
 
     whole = frames()  # the stage wrote one row group
     _split_row_groups(files.interpolated, 5)  # most rows now span two or more groups
     n_groups = pq.ParquetFile(files.interpolated).num_row_groups
+    group_rows = _group_rows(files.interpolated)
 
     reads = []
     original = pq.ParquetFile.read_row_group
@@ -1214,7 +1236,13 @@ def test_stage_source_streams_one_row_group_at_a_time(tmp_path, monkeypatch):
 
     split = frames()
     check_stage_block(files, stage_columns, rows, ply, len(vertices), PARAMS, "S block-order-01")
-    assert [i for i, _ in reads] == list(range(n_groups)) * 2  # frames pass, then check pass
+    # Frames pass: only the groups whose rows include a sampled row (Decision 43
+    # skips the others unread); check pass: every group.
+    sampled = aligned_sample_rows(rows, 3)
+    with_sampled = [i for i in range(n_groups)
+                    if ((sampled >= min(group_rows[i])) & (sampled <= max(group_rows[i]))).any()]
+    assert 0 < len(with_sampled) < n_groups  # some groups hold no sampled row
+    assert [i for i, _ in reads] == with_sampled + list(range(n_groups))
     assert max(n for _, n in reads) <= 5
     assert len(split) == len(whole)
     for a, b in zip(whole, split):
@@ -1342,3 +1370,326 @@ def test_shipped_review_yaml_declares_its_source():
 
     config = YAML(typ="rt").load(REVIEW_YAML.read_text(encoding="utf-8"))
     assert config["parameters"]["source"] == "review_interpolation"
+
+
+# ======================================================== Decisions 42-46
+# Review videos of the max-speed touches only (touch_filter speed session_max):
+# the touches at the session's highest speed_metadata, back to back, with
+# separator cards; names carry the speed; `all` keeps the earlier output.
+
+# SHA-256 over every frame (and of the chapters CSV) that the code of commit
+# 2d233b8 (before Decisions 42-46) rendered for build_block(exact_grid=True)
+# with _review_touches(), identical for both review sources. OpenCV draws
+# deterministically; a different OpenCV build could change these bytes.
+PRE_42_FRAMES_SHA256 = {
+    "default": (100, "28e1765e6e4e36f0ab0737b9d5eeb7926757e41dc96d40b43071c745a9445fd0"),
+    "nan_tail_40": (78, "b56ec9031c7ade0c02e2f248b761f8670d90caf3555ad55ef1ec2daa3f4fc952"),
+}
+PRE_42_CHAPTERS_SHA256 = "7f72236481a383b915bca34622c49d4ebbb5123252d2c7a77b70e6153b8ec936"
+# Touches of the max-speed tests: (id, anchor positions, speed). Session max 24.
+SPEED_TOUCHES = [(1, [1, 2], 9.0), (2, [3, 4], 24.0), (3, [5, 6], 3.0), (4, [8, 9], 24.0)]
+
+
+def _frames_sha256(frames) -> str:
+    digest = hashlib.sha256()
+    for frame in frames:
+        digest.update(np.ascontiguousarray(frame).tobytes())
+    return digest.hexdigest()
+
+
+def _speed_touches(specs=SPEED_TOUCHES):
+    from postprocessing.contact_interpolation.review_touches import Touch
+
+    rows = _anchor_rows()
+    return [Touch("S", "block-order-01", tid, 1, "tap", "one finger tip", speed, "light",
+                  rows[positions]) for tid, positions, speed in specs]
+
+
+@pytest.mark.parametrize("block_kwargs, key", [({}, "default"),
+                                               ({"nan_tail_rows": 40}, "nan_tail_40")])
+def test_speed_all_reproduces_the_pre_decision_42_frames(tmp_path, monkeypatch, block_kwargs,
+                                                         key):
+    review, stage, _, frames_a, frames_b, out = _render_both(tmp_path, monkeypatch,
+                                                             exact_grid=True, **block_kwargs)
+    n_frames, digest = PRE_42_FRAMES_SHA256[key]
+    assert len(frames_a) == len(frames_b) == review.n_frames == n_frames
+    assert _frames_sha256(frames_a) == _frames_sha256(frames_b) == digest
+    assert (review.frame_rows >= 0).all()  # no separator in a whole-block video
+    for name in ("a_chapters.csv", "b_chapters.csv"):
+        assert hashlib.sha256((out / name).read_bytes()).hexdigest() == PRE_42_CHAPTERS_SHA256
+
+
+def test_max_speed_video_holds_only_the_max_speed_touches_with_separators(tmp_path,
+                                                                          monkeypatch):
+    from postprocessing.contact_interpolation import review_video
+    from postprocessing.contact_interpolation.review_touch_filter import VideoCut
+
+    touches = _speed_touches()
+    headers = []
+    real_header = review_video._header
+
+    def recording_header(width, lines, badge):
+        headers.append(list(lines))
+        return real_header(width, lines, badge)
+
+    full, _, _, full_frames, _, _ = _render_both(tmp_path / "full", monkeypatch,
+                                                 exact_grid=True, touches=touches)
+    monkeypatch.setattr(review_video, "_header", recording_header)
+    cut = VideoCut("session_max", 24.0, 4)
+    review, stage, _, frames_a, frames_b, out = _render_both(
+        tmp_path / "cut", monkeypatch, cut=cut, exact_grid=True, touches=touches)
+
+    # Both review sources give the same video.
+    assert len(frames_a) == len(frames_b)
+    assert all(np.array_equal(a, b) for a, b in zip(frames_a, frames_b))
+    np.testing.assert_array_equal(review.frame_rows, stage.frame_rows)
+
+    # Touches 2 and 4 only, in time order, each first to last anchor at the
+    # whole block's sampling; one 4-frame card between them.
+    rows = _anchor_rows()
+    block_rows = full.sampled_rows
+    spans = [block_rows[(block_rows >= rows[a]) & (block_rows <= rows[b])]
+             for a, b in ((3, 4), (8, 9))]
+    expected = np.concatenate([spans[0], np.full(4, -1), spans[1]])
+    np.testing.assert_array_equal(review.frame_rows, expected)
+    assert review.n_frames == len(frames_a) == len(spans[0]) + 4 + len(spans[1])
+    assert review.duration_s == review.n_frames / 30.0
+    assert review.slowmo_factor == full.slowmo_factor  # same sampling, same factor
+
+    # Data frames: the full-block video's own frames, below the header.
+    header_h = review_video.HEADER_H
+    full_frame_of = {int(r): k for k, r in enumerate(full.frame_rows)}
+    for k, row in enumerate(review.frame_rows.tolist()):
+        if row >= 0:
+            assert np.array_equal(frames_a[k][header_h:],
+                                  full_frames[full_frame_of[row]][header_h:]), k
+    # Separator: text only, no data.
+    card = review_video._separator_image(frames_a[0].shape,
+                                         "next: touch 4 (24 cm/s, light)")
+    for k in np.flatnonzero(review.frame_rows < 0).tolist():
+        assert np.array_equal(frames_a[k], card)
+
+    # Header block line and chapters.
+    assert all("2 touches" in lines[0] and lines[0].endswith("max-speed touches only (24 cm/s)")
+               for lines in headers)
+    chapters = pd.read_csv(out / "a_chapters.csv")
+    assert chapters["single_touch_id"].tolist() == [2, 4]
+    n1 = len(spans[0])
+    from postprocessing.contact_interpolation.review_touches import format_video_time
+    assert chapters["video_start"].tolist() == [format_video_time(0.0),
+                                                format_video_time((n1 + 4) / 30.0)]
+    assert chapters["video_end"].tolist() == [format_video_time(n1 / 30.0),
+                                              format_video_time(review.n_frames / 30.0)]
+    assert (out / "a_chapters.csv").read_bytes() == (out / "b_chapters.csv").read_bytes()
+
+
+def test_max_speed_frame_source_skips_the_row_groups_outside_the_touches(tmp_path, monkeypatch):
+    from postprocessing.contact_interpolation.interpolation_rules import (
+        anchor_rows_from_frame_index,
+    )
+    from postprocessing.contact_interpolation.review_stage_source import (
+        read_stage_columns, stage_frame_contacts,
+    )
+    from postprocessing.contact_interpolation.review_touch_filter import VideoCut
+    from postprocessing.contact_interpolation.review_video import segment_rows
+
+    _, files, _, _ = _both_sources(tmp_path, exact_grid=True)
+    columns = read_stage_columns(files.csv)
+    rows, _ = anchor_rows_from_frame_index(columns["frame_index"], "block")
+    flags = columns["contact_points_is_interpolated"].to_numpy(bool)
+    segments, shown, _ = VideoCut("session_max", 24.0, 4).plan(rows, _speed_touches(), 3, "S")
+    assert [t.single_touch_id for t in shown] == [2, 4]
+    selected = segment_rows(segments)
+
+    def frames():
+        return list(stage_frame_contacts(files.interpolated, anchor_rows=rows,
+                                         is_interpolated=flags, sampled_rows=selected))
+
+    whole = frames()
+    _split_row_groups(files.interpolated, 5)
+    group_rows = _group_rows(files.interpolated)
+    reads = []
+    original = pq.ParquetFile.read_row_group
+
+    def counted(self, i, *args, **kwargs):
+        reads.append(i)
+        return original(self, i, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", counted)
+    split = frames()
+
+    wanted = [i for i, g in enumerate(group_rows)
+              if ((selected >= min(g)) & (selected <= max(g))).any()]
+    assert reads == wanted  # each wanted group once, in order; nothing else
+    assert len(reads) < len(group_rows) / 2
+    touch_ranges = [(int(s.rows[0]), int(s.rows[-1])) for s in segments]
+    for i in reads:  # every group read overlaps a selected touch
+        assert any(min(group_rows[i]) <= b and max(group_rows[i]) >= a for a, b in touch_ranges)
+    assert [(f.row, f.status) for f in split] == [(f.row, f.status) for f in whole]
+    for a, b in zip(whole, split):
+        for name in ("held_points", "held_depths", "shown_points", "shown_depths"):
+            assert np.array_equal(getattr(a, name), getattr(b, name))
+
+
+def test_skipping_row_groups_needs_their_statistics(tmp_path):
+    from postprocessing.contact_interpolation.interpolated_depth_field_io import (
+        iter_block_row_groups,
+    )
+
+    _, files, _, _ = _both_sources(tmp_path, exact_grid=True)
+    table = pq.read_table(files.interpolated)
+    pq.write_table(table, files.interpolated, row_group_size=5, write_statistics=False)
+    list(iter_block_row_groups(files.interpolated, ["row"]))  # reading every group is fine
+    with pytest.raises(ValueError, match="no min/max statistics"):
+        list(iter_block_row_groups(files.interpolated, ["row"], wanted_rows=np.array([40])))
+
+
+def test_session_max_speed_and_names():
+    from postprocessing.contact_interpolation.review_touch_filter import (
+        session_max_speed, speed_filter_from_options, speed_tag, touches_at_speed,
+    )
+
+    touches = _speed_touches()
+    assert session_max_speed(touches, "S") == 24.0
+    assert [t.single_touch_id for t in touches_at_speed(touches[::-1], 24.0)] == [2, 4]
+    assert speed_tag(24.0) == "max24cms" and speed_tag(1.5) == "max1p5cms"
+    with pytest.raises(ValueError, match="no touch"):
+        session_max_speed([], "S")
+    assert speed_filter_from_options({"speed": "session_max"}, "w") == "session_max"
+    for bad, error in (({}, KeyError), ({"speed": "fast"}, ValueError),
+                       ({"speed": "all", "force": "x"}, KeyError), ("all", TypeError)):
+        with pytest.raises(error):
+            speed_filter_from_options(bad, "w")
+
+
+def _labelled_stage_block(tmp_path: Path, block: str, touch_specs, *, mixed=False):
+    """A stage block whose CSV carries touch labels: ``(id, anchor positions, speed)``."""
+    csv, parquet, ply, vertices = build_block(tmp_path / "blocks_rf_centered", block=block,
+                                              exact_grid=True)
+    frame = pd.read_csv(csv)
+    for column in ("single_touch_id", "speed_metadata", "trial_id"):
+        frame[column] = np.nan
+    for column in ("type_metadata", "contact_area_metadata", "force_metadata"):
+        frame[column] = pd.Series([np.nan] * len(frame), dtype=object)
+    rows = _anchor_rows()
+    frame.loc[rows, "single_touch_id"] = 0
+    for tid, positions, speed in touch_specs:
+        at = rows[positions]
+        frame.loc[at, ["single_touch_id", "speed_metadata", "trial_id"]] = [tid, speed, 1]
+        frame.loc[at, ["type_metadata", "contact_area_metadata", "force_metadata"]] = [
+            "tap", "one finger tip", "light"]
+    if mixed:
+        frame.loc[rows[touch_specs[0][1][0]], "speed_metadata"] = 3.0
+    frame.to_csv(csv, index=False)
+    outputs = _outputs(csv, parquet, tmp_path / "blocks_contact_interpolated")
+    interpolate_block_on_forearm(csv, parquet, ply, _surface(vertices), PARAMS, outputs,
+                                 session="S", block=f"block-order-{block}")
+    return outputs.csv, ply
+
+
+def _max_speed_session(tmp_path: Path, monkeypatch, review, speed_filter: str):
+    from postprocessing.contact_interpolation.review_camera import CameraOptions
+    from postprocessing.contact_interpolation.review_stage_source import StageBlockFiles
+    from postprocessing.contact_interpolation.review_touches import FilenameLabels
+
+    blocks = []
+    for block, specs in (("01", SPEED_TOUCHES), ("02", [(1, [1, 2], 9.0), (2, [4, 5], 3.0)])):
+        csv, ply = _labelled_stage_block(tmp_path, block, specs)
+        files = StageBlockFiles.from_csv(csv)
+        blocks.append(review.BlockInputs(f"block-order-{block}", csv, files.sidecar,
+                                         tmp_path / "unused.mp4", files))
+    inputs = review.SessionInputs("S", ply, blocks, tmp_path / "review")
+    vertices = exact_grid_vertices()
+    monkeypatch.setattr(review, "load_forearm_colours",
+                        lambda _: np.tile(np.array([[200, 170, 150]], np.uint8),
+                                          (len(vertices), 1)))
+    options = review.RenderTaskOptions(
+        include_rgb=False, render=_render_params(),
+        camera=CameraOptions.from_options(
+            {"mode": "auto_pca", "overrides": {"S": {"elev_deg": 22.0, "azim_deg": -58.0}}},
+            "camera"),
+        filename_labels=FilenameLabels.from_options(
+            {"gesture": {"tap": "tap"}, "contact_size": {"one finger tip": "1-finger"}}, "labels"),
+        speed_filter=speed_filter, separator_frames=4, force_processing=False)
+    return inputs, options
+
+
+def test_max_speed_task_names_skips_and_leaves_the_full_block_outputs_alone(tmp_path,
+                                                                            monkeypatch):
+    import dataclasses
+
+    cv2 = pytest.importorskip("cv2")
+    review = _review_script(monkeypatch)
+    inputs, options = _max_speed_session(tmp_path, monkeypatch, review, "session_max")
+    videos = inputs.output_dir / "videos"
+
+    index = review.render_review_videos_task(inputs, options, PARAMS)
+    assert index.name == "review_index_max_speed.csv"
+    assert not (inputs.output_dir / "review_index.csv").exists()
+    table = pd.read_csv(index, dtype=str, keep_default_na=False)
+    assert table["block"].tolist() == ["block-order-01", "block-order-02"]
+    assert table["skip_reason"].tolist() == ["", "no touch at session max speed"]
+    assert table.loc[1, "video_path"] == "" and table.loc[1, "video_duration"] == ""
+    video = videos / "block-order-01_tap_1-finger_max24cms_review.mp4"
+    chapters = videos / "block-order-01_tap_1-finger_max24cms_chapters.csv"
+    assert table.loc[0, "video_path"] == str(video)
+    assert sorted(p.name for p in videos.iterdir()) == sorted([video.name, chapters.name])
+    assert pd.read_csv(chapters)["single_touch_id"].tolist() == [2, 4]
+    capture = cv2.VideoCapture(str(video))
+    try:
+        n_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+    finally:
+        capture.release()
+    assert n_frames == 12 + 4 + 12  # two 2-anchor touches (11 + 1 frames each) + one card
+
+    # The whole-block run writes its own names and index next to them.
+    stamps = {p.name: p.stat().st_mtime_ns for p in videos.iterdir()}
+    review.render_review_videos_task(inputs, dataclasses.replace(options, speed_filter="all"),
+                                     PARAMS)
+    assert {p.name: p.stat().st_mtime_ns for p in videos.iterdir() if p.name in stamps} == stamps
+    assert {"block-order-01_tap_1-finger_review.mp4",
+            "block-order-02_tap_1-finger_review.mp4"} <= {p.name for p in videos.iterdir()}
+    full = pd.read_csv(inputs.output_dir / "review_index.csv", dtype=str, keep_default_na=False)
+    assert full["skip_reason"].tolist() == ["", ""]
+    assert pd.read_csv(index, dtype=str, keep_default_na=False).equals(table)
+
+    # Up to date: a second max-speed run renders nothing (checks the tagged names only).
+    monkeypatch.setattr(review, "render_block", lambda *a, **k: pytest.fail("re-rendered"))
+    review.render_review_videos_task(inputs, options, PARAMS)
+
+
+def test_max_speed_task_raises_on_a_touch_with_two_speeds(tmp_path, monkeypatch):
+    review = _review_script(monkeypatch)
+    csv, _ = _labelled_stage_block(tmp_path, "01", SPEED_TOUCHES, mixed=True)
+    block = review.BlockInputs("block-order-01", csv, csv, csv, None)
+    with pytest.raises(ValueError, match="speed_metadata' takes 2 values"):
+        review.block_touches("S", block)
+
+
+def test_render_options_require_touch_filter_and_separator_frames(monkeypatch):
+    from types import SimpleNamespace
+
+    from ruamel.yaml import YAML
+
+    review = _review_script(monkeypatch)
+    config = YAML(typ="rt").load(REVIEW_YAML.read_text(encoding="utf-8"))
+    shipped = dict(config["tasks"]["render_review_videos"]["options"])
+    assert dict(shipped["touch_filter"]) == {"speed": "all"}
+    assert shipped["separator_frames"] == 15
+
+    def options_with(**changes):
+        options = {**shipped, **changes}
+        options = {k: v for k, v in options.items() if v is not None}
+        dag = SimpleNamespace(get_task_options=lambda task: options)
+        return review.render_options(dag, PARAMS)
+
+    parsed = options_with()
+    assert (parsed.speed_filter, parsed.separator_frames) == ("all", 15)
+    assert options_with(touch_filter={"speed": "session_max"}).speed_filter == "session_max"
+    with pytest.raises(KeyError, match="touch_filter"):
+        options_with(touch_filter=None)
+    with pytest.raises(KeyError, match="separator_frames"):
+        options_with(separator_frames=None)
+    for bad in (0, 2.5, True):
+        with pytest.raises(ValueError, match="separator_frames"):
+            options_with(separator_frames=bad)

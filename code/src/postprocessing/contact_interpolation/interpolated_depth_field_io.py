@@ -60,7 +60,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Dict, Iterator, List, Mapping, Sequence, Tuple
+from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -383,7 +383,38 @@ def read_block_depth_field(path: Path) -> Tuple[pd.DataFrame, Dict[str, str]]:
     return table, metadata
 
 
-def iter_block_row_groups(path: Path, columns: Sequence[str]) -> Iterator[Dict[str, np.ndarray]]:
+def _row_group_row_ranges(file: "pq.ParquetFile", name: str) -> List[Tuple[int, int]]:
+    """``(min row, max row)`` of every row group, from the parquet statistics only.
+
+    Raises if a non-empty group has no min/max statistics on ``row``, or if
+    the ranges are not in order (``min`` of a group below ``max`` of the
+    previous one): the ranges decide which groups are skipped unread, so they
+    must be trustworthy without reading the data.
+    """
+    column = file.schema_arrow.get_field_index(ROW_COL)
+    ranges: List[Tuple[int, int]] = []
+    previous_max = -1
+    for group in range(file.num_row_groups):
+        meta = file.metadata.row_group(group)
+        if meta.num_rows == 0:
+            ranges.append((previous_max, previous_max))
+            continue
+        stats = meta.column(column).statistics
+        if stats is None or not stats.has_min_max:
+            raise ValueError(f"{name}: row group {group} has no min/max statistics on "
+                             f"'{ROW_COL}'; row groups cannot be skipped unread")
+        low, high = int(stats.min), int(stats.max)
+        if low < 0 or low > high or low < previous_max:
+            raise ValueError(f"{name}: row group {group} holds rows {low}-{high} after rows up to "
+                             f"{previous_max}; '{ROW_COL}' must be non-negative and sorted")
+        ranges.append((low, high))
+        previous_max = high
+    return ranges
+
+
+def iter_block_row_groups(path: Path, columns: Sequence[str], *,
+                          wanted_rows: Optional[np.ndarray] = None,
+                          ) -> Iterator[Dict[str, np.ndarray]]:
     """Some columns of a block table, one parquet row group at a time, in file order.
 
     For readers that cannot hold a whole block (a whole-hand block reaches
@@ -398,9 +429,14 @@ def iter_block_row_groups(path: Path, columns: Sequence[str]) -> Iterator[Dict[s
         path: The block table.
         columns: The columns to read, a subset of :data:`BLOCK_COLUMN_DTYPES`
             that includes ``row``.
+        wanted_rows: If given (strictly increasing), a row group whose ``row``
+            range (min to max, from the parquet statistics) holds none of
+            these rows is skipped without being read, and not yielded. The
+            statistics must exist and be in order (else it raises). ``None``
+            reads every group.
 
     Yields:
-        ``{column: numpy array}`` for each row group, at the schema dtypes.
+        ``{column: numpy array}`` for each row group read, at the schema dtypes.
     """
     path = Path(path)
     columns = list(columns)
@@ -408,13 +444,23 @@ def iter_block_row_groups(path: Path, columns: Sequence[str]) -> Iterator[Dict[s
     if unknown or ROW_COL not in columns or len(set(columns)) != len(columns):
         raise ValueError(f"columns {columns} must be distinct block columns including "
                          f"'{ROW_COL}' ({list(BLOCK_COLUMN_DTYPES)})")
+    if wanted_rows is not None:
+        wanted_rows = np.asarray(wanted_rows, dtype=np.int64)
+        if (np.diff(wanted_rows) <= 0).any():
+            raise ValueError("wanted_rows must be strictly increasing")
     read_block_depth_field_metadata(path)
     last_row = -1
     with pq.ParquetFile(path) as file:
         if not file.schema_arrow.remove_metadata().equals(_BLOCK_ARROW_SCHEMA):
             raise ValueError(f"{path.name}: schema {file.schema_arrow.remove_metadata()} is not "
                              f"{_BLOCK_ARROW_SCHEMA}")
+        ranges = (_row_group_row_ranges(file, path.name) if wanted_rows is not None else None)
         for group in range(file.num_row_groups):
+            if ranges is not None:
+                low, high = ranges[group]
+                first = int(np.searchsorted(wanted_rows, low))
+                if first >= len(wanted_rows) or wanted_rows[first] > high:
+                    continue  # no wanted row in this group: not read
             table = file.read_row_group(group, columns=columns)
             arrays = {c: table.column(c).to_numpy() for c in columns}
             del table

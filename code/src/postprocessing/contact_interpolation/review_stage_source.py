@@ -23,8 +23,10 @@ What the frames show:
 
 A block's parquet reaches 115-150 M rows, so it is never loaded whole: it is
 read one row group at a time (``interpolated_depth_field_io.iter_block_row_groups``),
-once for the checks (``row`` and ``is_measured`` only) and once, alongside the
-sampled rows, for the frames.
+once for the checks (``row`` and ``is_measured`` only, every group) and once,
+alongside the sampled rows, for the frames (only the groups whose ``row`` range
+holds a sampled row: a video of selected touches, Decision 43, skips the rest
+unread).
 
 This module knows the stage's file names and schemas. It does not know
 sessions, the DAG, idempotency or how the frames are drawn (``review_video``).
@@ -45,7 +47,7 @@ from .interpolate_depth_field import INPUT_COLUMN_DTYPES, INPUT_SCHEMA_VERSIONS,
 from .interpolated_depth_field_io import iter_block_row_groups, read_block_depth_field_metadata
 from .interpolation_params import InterpolationParams
 from .interpolation_rules import check_reference_vertex_count
-from .review_video import FrameContacts, aligned_sample_rows
+from .review_video import FrameContacts
 from .surface_morph import parse_contact_point_cells
 
 logger = logging.getLogger(__name__)
@@ -247,9 +249,11 @@ def iter_sampled_row_entries(path: Path, sampled_rows: np.ndarray) -> Iterator[R
     """The parquet entries of the sampled rows, one row at a time, in row order.
 
     Reads one row group at a time and keeps only the entries of the sampled
-    rows. A row whose entries run over the end of a row group is held back
-    (only its own entries) until the next group completes it. Rows without an
-    entry are not yielded.
+    rows. A row group whose ``row`` range holds no sampled row (e.g. between
+    the touches of a cut video) is skipped without being read. A row whose
+    entries run over the end of a row group is held back (only its own
+    entries) until the next group completes it; the groups it spans all hold
+    it, so none of them is skipped. Rows without an entry are not yielded.
 
     Yields:
         ``(row, xyz, signed_depth_mm, is_measured)``: ``xyz`` (N, 3) float64
@@ -259,7 +263,7 @@ def iter_sampled_row_entries(path: Path, sampled_rows: np.ndarray) -> Iterator[R
     if len(sampled) and (np.diff(sampled) <= 0).any():
         raise ValueError("sampled rows must be strictly increasing")
     carry = None  # the sampled entries of the last row of the previous group
-    for group in iter_block_row_groups(path, FRAME_COLUMNS):
+    for group in iter_block_row_groups(path, FRAME_COLUMNS, wanted_rows=sampled):
         rows = group["row"].astype(np.int64)
         if not len(rows):
             continue
@@ -286,28 +290,32 @@ def stage_frame_contacts(
     *,
     anchor_rows: np.ndarray,
     is_interpolated: np.ndarray,
-    sample_every_n_rows: int,
+    sampled_rows: np.ndarray,
 ) -> Iterator[FrameContacts]:
     """The frames of one block from its interpolated parquet, streamed.
 
-    One :class:`~.review_video.FrameContacts` per sampled row
-    (``aligned_sample_rows``). On an anchor the parquet's measured entries
-    become the held contacts and are also shown; on a flagged row its filled
-    entries are shown; any other row shows nothing.
+    One :class:`~.review_video.FrameContacts` per row of ``sampled_rows``
+    (the video's data rows, ``review_video.segment_rows``: the whole block's
+    ``aligned_sample_rows``, or runs of them). On an anchor the parquet's
+    measured entries become the held contacts and are also shown; on a
+    flagged row its filled entries are shown; any other row shows nothing.
+    Row groups holding no sampled row are not read.
 
     Raises:
         ValueError: if an anchor is flagged or has a filled entry, a flagged
             row has no entry or a measured one, an unflagged row has an entry,
-            or the parquet holds an entry past the last sampled row.
+            the first sampled row is not an anchor, or the parquet holds an
+            entry past the last sampled row.
     """
     anchor_rows = np.asarray(anchor_rows, dtype=np.int64)
-    rows = aligned_sample_rows(anchor_rows, sample_every_n_rows)
+    rows = np.asarray(sampled_rows, dtype=np.int64)
     flags = np.asarray(is_interpolated, dtype=bool)
     anchor_set = set(anchor_rows.tolist())
     empty = (np.empty((0, 3), np.float64), np.empty(0, np.float64), np.empty(0, bool))
     entries = iter_sampled_row_entries(path, rows)
     pending = next(entries, None)
     held = None
+    held_row = -1
     for r in rows.tolist():
         if pending is not None and pending[0] < r:
             raise ValueError(f"parquet row {pending[0]} is out of step with the sampled rows")
@@ -320,6 +328,7 @@ def stage_frame_contacts(
             if flags[r] or not measured.all():
                 raise ValueError(f"row {r} is an anchor but is flagged or has filled entries")
             held = (points, depths)
+            held_row = r
             status = "MEASURED"
         elif flags[r]:
             if not len(points) or measured.any():
@@ -332,7 +341,10 @@ def stage_frame_contacts(
                                  "parquet entries")
             status = "NOT FILLED"
         if held is None:
-            raise ValueError(f"row {r} comes before the first anchor")
+            raise ValueError(f"row {r} comes before the first sampled anchor")
+        last_anchor = int(anchor_rows[np.searchsorted(anchor_rows, r, side="right") - 1])
+        if held_row != last_anchor:  # a run of rows must start on an anchor
+            raise ValueError(f"row {r}: its last anchor, row {last_anchor}, is not a sampled row")
         yield FrameContacts(row=r, held_points=held[0], held_depths=held[1],
                             shown_points=points, shown_depths=depths, status=status)
     if pending is not None:

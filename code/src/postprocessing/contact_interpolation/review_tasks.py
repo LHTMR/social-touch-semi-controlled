@@ -7,9 +7,10 @@ the workflow's job (``code/scripts/contact_interpolation_review.py``).
 
 * :func:`interpolate_block_contacts` - one block CSV -> the interpolated CSV
   and the per-block ``interpolation_report.json``;
-* :func:`render_block_video` - one whole block -> one side-by-side mp4 and its
-  chapters CSV (one row per touch), from the interpolated CSV above (review
-  source ``review_interpolation``);
+* :func:`render_block_video` - one block -> one side-by-side mp4 and its
+  chapters CSV (one row per touch shown), from the interpolated CSV above
+  (review source ``review_interpolation``); the whole block, or only its
+  touches at the session max speed (``review_touch_filter.VideoCut``);
 * :func:`render_stage_block_video` - the same, from the pipeline stage's
   outputs (review source ``pipeline_stage``, Decision 39): the stage CSV and
   its interpolated parquet, streamed (``review_stage_source``).
@@ -49,11 +50,14 @@ from .review_touches import (
     Touch, anchor_labels, block_labels, chapters_table, clip_touches_to_anchor_rows,
 )
 from .review_camera import ReviewCamera
+from .review_touch_filter import VideoCut
 from .review_stage_source import (
     StageBlockFiles, StageReport, check_stage_block, read_stage_columns,
     stage_frame_contacts,
 )
-from .review_video import RenderParams, RenderedVideo, render_block_review, render_review_frames
+from .review_video import (
+    RenderParams, RenderedVideo, render_block_review, render_review_frames, segment_rows,
+)
 from .surface_morph import SurfaceModel, parse_contact_point_cells
 
 logger = logging.getLogger(__name__)
@@ -239,9 +243,10 @@ def _review_span(session: str, block: str, columns: pd.DataFrame, touches: Seque
     return span, touches
 
 
-def _block_line(session: str, block: str, touches: Sequence[Touch]) -> str:
-    return (f"{session}   {block}   {len(touches)} touches   "
+def _block_line(session: str, block: str, touches: Sequence[Touch], note: Optional[str]) -> str:
+    line = (f"{session}   {block}   {len(touches)} touches   "
             f"{block_labels(touches, 'gesture')} / {block_labels(touches, 'contact_size')}")
+    return line if note is None else f"{line}   {note}"
 
 
 def render_block_video(
@@ -257,8 +262,9 @@ def render_block_video(
     out_video: Path,
     out_chapters: Path,
     rgb_frame: Optional[Callable[[int], np.ndarray]],
+    cut: VideoCut,
 ) -> RenderedVideo:
-    """Render one whole block and write its chapters table (one row per touch).
+    """Render one block and write its chapters table (one row per touch shown).
 
     Review source ``review_interpolation``. ``columns`` comes from
     :func:`read_review_columns`; ``touches`` from
@@ -272,8 +278,15 @@ def render_block_video(
     outside the span is omitted from the header and the chapters, a touch
     partly outside it is truncated to its anchors inside; both are counted
     in the log.
+
+    ``cut`` (``review_touch_filter``) says what the video shows: the whole
+    block (``all``), or only the touches at the session max speed, back to
+    back with separator cards (``session_max``); the chapters list the touches
+    shown.
     """
     span, touches = _review_span(session, block, columns, touches)
+    segments, shown, note = cut.plan(span.rows, touches, params.sample_every_n_rows,
+                                     f"{session} {block}")
     out_video.parent.mkdir(parents=True, exist_ok=True)
     video = render_block_review(
         out_video,
@@ -289,12 +302,13 @@ def render_block_video(
         forearm_colours_rgb=forearm_colours_rgb,
         camera=camera,
         penetration_clim_mm=penetration_clim_mm,
-        block_line=_block_line(session, block, touches),
+        block_line=_block_line(session, block, shown, note),
         params=params,
         rgb_frame=rgb_frame,
+        segments=segments,
     )
-    chapters_table(touches, video.sampled_rows, params.playback_fps).to_csv(out_chapters,
-                                                                            index=False)
+    chapters_table(shown, video.frame_rows, params.playback_fps).to_csv(out_chapters,
+                                                                        index=False)
     return video
 
 
@@ -313,16 +327,18 @@ def render_stage_block_video(
     out_video: Path,
     out_chapters: Path,
     rgb_frame: Optional[Callable[[int], np.ndarray]],
+    cut: VideoCut,
 ) -> Tuple[RenderedVideo, StageReport]:
-    """Render one whole block from the pipeline stage's outputs (review source ``pipeline_stage``).
+    """Render one block from the pipeline stage's outputs (review source ``pipeline_stage``).
 
-    Same video, chapters and span rule as :func:`render_block_video`, but the
+    Same video, chapters, span rule and ``cut`` as :func:`render_block_video`, but the
     contacts are what ``interpolate_contacts_on_forearm`` wrote: the held
     panel shows the parquet's measured entries of the last anchor, the
     interpolated panel the parquet entries of each sampled row
     (``review_stage_source``). The outputs are checked against each other
-    and against the stage report first (``check_stage_block``), then the
-    parquet is streamed one row group at a time; no whole block is loaded.
+    and against the stage report first (``check_stage_block``, every row
+    group), then the parquet is streamed one row group at a time, skipping
+    the groups that hold no row of the video; no whole block is loaded.
 
     Returns:
         The video and the stage report of the block.
@@ -334,9 +350,10 @@ def render_stage_block_video(
     flags = columns[IS_INTERPOLATED_COL].to_numpy(dtype=bool)
     times = columns[TIME_COL].to_numpy(np.float64)
     del columns  # the contact strings are not needed for the frames
+    segments, shown, note = cut.plan(span.rows, touches, params.sample_every_n_rows,
+                                     f"{session} {block}")
     frames = stage_frame_contacts(files.interpolated, anchor_rows=span.rows,
-                                  is_interpolated=flags,
-                                  sample_every_n_rows=params.sample_every_n_rows)
+                                  is_interpolated=flags, sampled_rows=segment_rows(segments))
     out_video.parent.mkdir(parents=True, exist_ok=True)
     video = render_review_frames(
         out_video,
@@ -349,10 +366,11 @@ def render_stage_block_video(
         forearm_colours_rgb=forearm_colours_rgb,
         camera=camera,
         penetration_clim_mm=penetration_clim_mm,
-        block_line=_block_line(session, block, touches),
+        block_line=_block_line(session, block, shown, note),
         params=params,
         rgb_frame=rgb_frame,
+        segments=segments,
     )
-    chapters_table(touches, video.sampled_rows, params.playback_fps).to_csv(out_chapters,
-                                                                            index=False)
+    chapters_table(shown, video.frame_rows, params.playback_fps).to_csv(out_chapters,
+                                                                        index=False)
     return video, report

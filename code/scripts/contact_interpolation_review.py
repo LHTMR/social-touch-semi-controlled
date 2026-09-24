@@ -29,6 +29,16 @@ runs two tasks over the matched artefacts of one postprocessing stage
    required ``filename_labels`` option; a block mixing gestures or contact
    sizes, or holding an unmapped value, raises.
 
+``render_review_videos.options.touch_filter.speed`` (required, no default;
+Decisions 42-45) chooses the touches shown: ``all`` renders the whole block
+as above; ``session_max`` renders, per block, only the touches at the
+session's highest ``speed_metadata`` (logged), back to back with separator
+cards of ``separator_frames`` frames, into
+``videos/<block>_<gesture>_<contact size>_max<speed>cms_review.mp4`` (+
+chapters) and ``review_index_max_speed.csv``; a block without such a touch
+gets no video and an index row with a ``skip_reason``. The full-block files
+are never touched in that mode.
+
 Outputs go to ``3_merged/<session>/contact_interpolation_review/``; no
 canonical stage folder is written. Every option is required in the YAML.
 
@@ -78,8 +88,19 @@ from postprocessing.contact_interpolation.review_touches import (
     require_no_review_entries,
     review_index_row,
     review_video_name,
+    skipped_review_index_row,
     touches_from_block,
     write_review_index,
+)
+from postprocessing.contact_interpolation.review_touch_filter import (
+    SKIP_NO_MAX_SPEED_TOUCH,
+    SPEED_ALL,
+    SPEED_SESSION_MAX,
+    VideoCut,
+    session_max_speed,
+    speed_filter_from_options,
+    speed_tag,
+    touches_at_speed,
 )
 from postprocessing.contact_interpolation.review_tasks import (
     CONTACT_COL,
@@ -112,6 +133,8 @@ SOURCES = (REVIEW_INTERPOLATION, PIPELINE_STAGE)
 PIPELINE_STAGE_INPUT = "rf_centered"  # the stage reads blocks_rf_centered (Decision L)
 OUTPUT_FOLDER = "contact_interpolation_review"
 REVIEW_INDEX_NAME = "review_index.csv"
+# The index of the max-speed videos (Decision 45): the full-block index stays intact.
+REVIEW_INDEX_NAMES = {SPEED_ALL: REVIEW_INDEX_NAME, SPEED_SESSION_MAX: "review_index_max_speed.csv"}
 INTERPOLATE_TASK = "interpolate_contacts"
 RENDER_TASK = "render_review_videos"
 
@@ -130,6 +153,8 @@ class RenderTaskOptions:
     render: RenderParams
     camera: CameraOptions
     filename_labels: FilenameLabels
+    speed_filter: str  # touch_filter.speed: all | session_max (Decision 42)
+    separator_frames: int  # frames of each separator card between touches (Decision 43)
     force_processing: bool
 
 
@@ -159,6 +184,11 @@ def render_options(dag: DagConfigHandler, interpolation: InterpolationParams) ->
     for name, value in (("include_rgb", include_rgb), ("force_processing", force)):
         if not isinstance(value, bool):
             raise TypeError(f"{where}.{name} must be a bool, got {value!r}")
+    separator_frames = _require(options, "separator_frames", where)
+    if (isinstance(separator_frames, bool) or not isinstance(separator_frames, int)
+            or separator_frames < 1):
+        raise ValueError(f"{where}.separator_frames must be an integer >= 1, "
+                         f"got {separator_frames!r}")
     return RenderTaskOptions(
         include_rgb=include_rgb,
         render=RenderParams(
@@ -172,6 +202,9 @@ def render_options(dag: DagConfigHandler, interpolation: InterpolationParams) ->
         camera=CameraOptions.from_options(_require(options, "camera", where), f"{where}.camera"),
         filename_labels=FilenameLabels.from_options(
             _require(options, "filename_labels", where), f"{where}.filename_labels"),
+        speed_filter=speed_filter_from_options(_require(options, "touch_filter", where),
+                                               f"{where}.touch_filter"),
+        separator_frames=int(separator_frames),
         force_processing=force,
     )
 
@@ -318,11 +351,16 @@ class SequentialRGBFrames:
 
 @dataclass(frozen=True)
 class BlockReview:
-    """One block's touches and the paths of its review video and chapters CSV."""
+    """One block's touches and the paths of its review video and chapters CSV.
+
+    ``skip_reason`` is empty for a block that gets a video, and says why for
+    one that does not (Decision 44); its paths are then those it would have.
+    """
     block: BlockInputs
     touches: List[Touch]
     video_path: Path
     chapters_path: Path
+    skip_reason: str
 
 
 def block_review(inputs: SessionInputs, block: BlockInputs,
@@ -336,7 +374,38 @@ def block_review(inputs: SessionInputs, block: BlockInputs,
     label = block_touch_label(touches, labels, f"{inputs.session} {block.block}")
     video_dir = inputs.output_dir / "videos"
     return BlockReview(block, touches, video_dir / review_video_name(block.block, label),
-                       video_dir / chapters_name(block.block, label))
+                       video_dir / chapters_name(block.block, label), "")
+
+
+def max_speed_reviews(session: str, reviews: Sequence[BlockReview],
+                      labels: FilenameLabels) -> tuple:
+    """The session max speed, and each block's review renamed for it (Decisions 42-45).
+
+    The speed is the highest ``speed_metadata`` over every touch of the
+    session's block CSVs (a touch with two speeds, or a session without a
+    touch, raises). Output names gain the speed tag
+    (``<block>_<gesture>_<size>_max<speed>cms_review.mp4``), and a block
+    without a touch at that speed is marked skipped.
+    """
+    speed = session_max_speed([t for r in reviews for t in r.touches], session)
+    tag = speed_tag(speed)
+    renamed = []
+    for review in reviews:
+        n_at_max = len(touches_at_speed(review.touches, speed))
+        logger.info("%s %s: %d of %d touch(es) at the session max speed %g cm/s", session,
+                    review.block.block, n_at_max, len(review.touches), speed)
+        label = block_touch_label(review.touches, labels,
+                                  f"{session} {review.block.block}") + f"_{tag}"
+        renamed.append(BlockReview(review.block, review.touches,
+                                   review.video_path.with_name(
+                                       review_video_name(review.block.block, label)),
+                                   review.chapters_path.with_name(
+                                       chapters_name(review.block.block, label)),
+                                   "" if n_at_max else SKIP_NO_MAX_SPEED_TOUCH))
+    logger.info("%s: session max speed %g cm/s over %d touch(es); %d of %d block(s) have no "
+                "touch at it", session, speed, sum(len(r.touches) for r in reviews),
+                sum(1 for r in renamed if r.skip_reason), len(renamed))
+    return speed, renamed
 
 
 def session_camera(inputs: SessionInputs, options: CameraOptions,
@@ -371,7 +440,7 @@ def session_camera(inputs: SessionInputs, options: CameraOptions,
 
 def render_block(inputs: SessionInputs, review: BlockReview, options: RenderTaskOptions,
                  forearm: np.ndarray, forearm_colours: np.ndarray, camera: ReviewCamera,
-                 interpolation: InterpolationParams):
+                 interpolation: InterpolationParams, cut: VideoCut):
     """Render one block's video and chapters; returns the RenderedVideo."""
     started = time.perf_counter()
     block, touches = review.block, review.touches
@@ -385,30 +454,36 @@ def render_block(inputs: SessionInputs, review: BlockReview, options: RenderTask
                                       inputs.output_dir / interpolated_csv_name(block.csv))
         video = render_block_video(inputs.session, block.block, columns, touches, forearm,
                                    forearm_colours, camera, clim, options.render, video_path,
-                                   chapters_path, rgb)
+                                   chapters_path, rgb, cut)
     else:
         video, report = render_stage_block_video(
             inputs.session, block.block, block.stage, touches, inputs.forearm_ply, forearm,
             forearm_colours, camera, clim, options.render, interpolation, video_path,
-            chapters_path, rgb)
+            chapters_path, rgb, cut)
         logger.info("%s %s: pipeline stage report: %d of %d rows interpolated, %d measured + "
                     "%d filled entries, gap counts %s", inputs.session, block.block,
                     report.n_rows_interpolated, report.n_rows, report.measured_entries,
                     report.filled_entries, report.gap_counts)
-    logger.info("%s %s: %d touches, %d frames, %.1f min of video, rendered in %.0f s",
-                inputs.session, block.block, len(touches), video.n_frames,
+    logger.info("%s %s: %d touches in the block (video: %s), %d frames, %.1f min of video, "
+                "rendered in %.0f s", inputs.session, block.block, len(touches), cut.mode,
+                video.n_frames,
                 video.duration_s / 60, time.perf_counter() - started)
     return video
 
 
 def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions,
                               interpolation: InterpolationParams) -> Path:
-    index_path = inputs.output_dir / REVIEW_INDEX_NAME
+    index_path = inputs.output_dir / REVIEW_INDEX_NAMES[options.speed_filter]
     input_paths = [inputs.forearm_ply]
     output_paths = [index_path]
-    # Output names carry the block's gesture and contact size, so the touches
-    # are read before the up-to-date check.
+    # Output names carry the block's gesture and contact size (and, for
+    # session_max, the speed), so the touches are read before the up-to-date check.
     reviews = [block_review(inputs, block, options.filename_labels) for block in inputs.blocks]
+    if options.speed_filter == SPEED_SESSION_MAX:
+        speed, reviews = max_speed_reviews(inputs.session, reviews, options.filename_labels)
+        cut = VideoCut(SPEED_SESSION_MAX, speed, options.separator_frames)
+    else:
+        cut = VideoCut(SPEED_ALL, None, options.separator_frames)
     for review in reviews:
         block = review.block
         if block.stage is None:
@@ -418,7 +493,8 @@ def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions,
             input_paths += block.stage.as_list()
         if options.include_rgb:
             input_paths.append(block.rgb_mp4)
-        output_paths += [review.video_path, review.chapters_path]
+        if not review.skip_reason:  # a skipped block has no output (Decision 44)
+            output_paths += [review.video_path, review.chapters_path]
     if not should_process_task(input_paths=input_paths, output_paths=output_paths,
                                force=options.force_processing):
         logger.info("%s: review videos up to date", inputs.session)
@@ -431,8 +507,14 @@ def render_review_videos_task(inputs: SessionInputs, options: RenderTaskOptions,
     camera = session_camera(inputs, options.camera, forearm)
     rows = []
     for review in reviews:
+        if review.skip_reason:
+            logger.info("%s %s: no video (%s)", inputs.session, review.block.block,
+                        review.skip_reason)
+            rows.append(skipped_review_index_row(inputs.session, review.block.block,
+                                                 review.touches, review.skip_reason))
+            continue
         video = render_block(inputs, review, options, forearm, forearm_colours, camera,
-                             interpolation)
+                             interpolation, cut)
         rows.append(review_index_row(inputs.session, review.block.block, review.touches,
                                      video.path, video.duration_s))
     write_review_index(rows, index_path)
