@@ -78,6 +78,7 @@ tasks:
           stroke: stroke
         contact_size:
           one finger tip: 1-finger
+          two finger pads: 2-finger
           whole hand: whole-hand
       # Which touches each block's video shows (plan Decisions 42-45; required):
       #   all         - the whole block, first to last Kinect frame (files above,
