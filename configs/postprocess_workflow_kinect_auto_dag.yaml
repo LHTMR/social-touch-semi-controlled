@@ -69,8 +69,12 @@ tasks:
   # Step 6: Interpolate contact points along the forearm surface (Haonan's
   # geodesic morph; plan contact-interpolation-import, Decision L). Reads
   # blocks_rf_centered/ + forearm_rf_centered/, writes blocks_contact_interpolated/:
-  # the CSV plus contact_points_is_interpolated, a byte copy of the measured depth
-  # field, <block>_contact_depth_field_interpolated_pca-xyz.parquet and a report.
+  # the CSV plus contact_points_is_interpolated, in_valid_touch and the 1 kHz
+  # contact features contact_area_1khz, contact_depth_1khz and
+  # contact_location_{x,y,z}_1khz (30 Hz values on the anchors, linear on the
+  # filled rows, NaN elsewhere; plan contact-features-1khz), a byte copy of the
+  # measured depth field, <block>_contact_depth_field_interpolated_pca-xyz.parquet
+  # and a report. An up-to-date block whose CSV lacks the 1 kHz columns raises.
   # Every option is required (no code defaults); same names and values as the
   # review DAG (configs/contact_interpolation_review_dag.yaml). The up-to-date
   # check compares file times only: after changing an option, set

@@ -70,6 +70,8 @@ from postprocessing.contact_interpolation.interpolation_rules import (  # noqa: 
     nerve_recorded_span,
 )
 from postprocessing.contact_interpolation.pipeline_stage import (  # noqa: E402
+    FEATURE_1KHZ_COLUMNS,
+    FEATURE_SOURCE_COLUMNS,
     BlockStageOutputs,
     interpolate_block_on_forearm,
 )
@@ -137,7 +139,7 @@ def exact_grid_vertices() -> np.ndarray:
 
 def build_block(directory: Path, *, session="S", block="01", lead=3, tail=2,
                 zero_head=0, nan_tail_rows=0, time_start=0.5, meta_overrides=None,
-                exact_grid=False, touch_labels=None):
+                exact_grid=False, touch_labels=None, feature_columns=True):
     """A ``blocks_rf_centered``-like block: CSV + measured sidecar + forearm PLY.
 
     The first ``zero_head`` rows get a nerve time of exactly 0.0 (anchors among
@@ -146,7 +148,11 @@ def build_block(directory: Path, *, session="S", block="01", lead=3, tail=2,
     positions are the vertices themselves, so the CSV cells, the sidecar and
     the rounded filled cells hold the same numbers. ``touch_labels`` gives the
     ``single_touch_id`` of each anchor (default: all 1, one touch); the other
-    rows hold NaN, as in the merged CSVs. Returns ``(csv, parquet, ply, vertices)``.
+    rows hold NaN, as in the merged CSVs. With ``feature_columns`` (default),
+    the 30 Hz contact features vary per anchor (:func:`anchor_features`) and
+    ``contact_area`` / ``contact_location_{x,y,z}`` are added; without it the
+    CSV is the one the pinned review SHA-256 was written for. Returns
+    ``(csv, parquet, ply, vertices)``.
     """
     import plyfile
 
@@ -182,6 +188,15 @@ def build_block(directory: Path, *, session="S", block="01", lead=3, tail=2,
         "contact_depth": np.where(pd.isna(frame_index), np.nan, 1.23456789),
         "single_touch_id": single_touch_id,
     })
+    if feature_columns:
+        features = np.full((n_rows, 5), np.nan)
+        for k, points in enumerate(ANCHORS):
+            features[lead + k * (ROWS_PER_GAP + 1)] = anchor_features(
+                k, [vertices[vid(*p)] for p in points])
+        frame["contact_depth"] = features[:, 1]
+        for j, name in ((0, "contact_area"), (2, "contact_location_x"),
+                        (3, "contact_location_y"), (4, "contact_location_z")):
+            frame[name] = features[:, j]
     stem = f"{session}_semicontrolled_block-order-{block}"
     csv = directory / f"{stem}_merged_data_pca-xyz.csv"
     frame.to_csv(csv, index=False)
@@ -203,6 +218,14 @@ def build_block(directory: Path, *, session="S", block="01", lead=3, tail=2,
     arrow = pa.Table.from_pandas(table, preserve_index=False)
     pq.write_table(arrow.replace_schema_metadata(meta), parquet)
     return csv, parquet, ply, vertices
+
+
+def anchor_features(k: int, coords) -> np.ndarray:
+    """30 Hz (area, depth, x, y, z) of anchor ``k``: as on real data, area and depth 0
+    and no location without contact; awkward floats otherwise (bitwise checks)."""
+    if not len(coords):
+        return np.array([0.0, 0.0, np.nan, np.nan, np.nan])
+    return np.r_[1.1 * len(coords) + k / 3.0, 0.5 + k / 7.0, np.mean(coords, axis=0)]
 
 
 def _surface(vertices):
@@ -247,22 +270,171 @@ def test_stage_csv_is_the_input_plus_the_flag_and_touch_columns(tmp_path):
         assert out.startswith(body + ",")  # every input byte kept
         added = out[len(body) + 1:].rstrip("\r\n")
         if src is source_lines[0]:
-            assert added == "contact_points_is_interpolated,in_valid_touch"
+            assert added == ",".join(["contact_points_is_interpolated", "in_valid_touch",
+                                      *FEATURE_1KHZ_COLUMNS])
         else:
-            flag, touch = added.split(",")
-            assert flag in ("True", "False") and touch.isdigit()
+            flag, touch, *features = added.split(",")
+            assert flag in ("True", "False") and touch.isdigit() and len(features) == 5
         assert out.endswith(src[len(body):])  # same terminator
 
     written = pd.read_csv(outputs.csv, dtype={"contact_points": object})
     original = pd.read_csv(csv, dtype={"contact_points": object})
-    assert list(written.columns) == list(original.columns) + ["contact_points_is_interpolated",
-                                                              "in_valid_touch"]
+    assert list(written.columns) == list(original.columns) + [
+        "contact_points_is_interpolated", "in_valid_touch", *FEATURE_1KHZ_COLUMNS]
     assert written["contact_points_is_interpolated"].dtype == bool
     assert written["in_valid_touch"].dtype == np.int64
     pd.testing.assert_series_equal(written["contact_points"], original["contact_points"])
     assert int(written["contact_points_is_interpolated"].sum()) == counts.rows_interpolated == 165
     # Anchors are never flagged.
     assert not written.loc[original["frame_index"].notna(), "contact_points_is_interpolated"].any()
+
+
+# ------------------------------------- 1 kHz contact features (contact-features-1khz)
+
+def _feature_text(csv: Path, columns) -> pd.DataFrame:
+    """The cells of ``columns`` as written (``""`` = empty)."""
+    return pd.read_csv(csv, usecols=list(columns), dtype=str, na_filter=False)[list(columns)]
+
+
+def _expected_1khz(csv: Path, out_csv: Path) -> np.ndarray:
+    """Closed form, from the input CSV and the output flags: anchor values in the
+    nerve span copied, ``(1 - t) * a + t * b`` on flagged rows, NaN elsewhere."""
+    frame = pd.read_csv(csv, float_precision="round_trip")
+    out = pd.read_csv(out_csv)
+    values = frame[list(FEATURE_SOURCE_COLUMNS)].to_numpy(np.float64)
+    anchors = np.flatnonzero(frame["frame_index"].notna().to_numpy()
+                             & frame["time_nerve"].notna().to_numpy())
+    expected = np.full(values.shape, np.nan)
+    expected[anchors] = values[anchors]
+    for row in np.flatnonzero(out["contact_points_is_interpolated"].to_numpy()):
+        r0 = anchors[anchors < row].max()
+        r1 = anchors[anchors > row].min()
+        t = (row - r0) / (r1 - r0)
+        expected[row] = (1.0 - t) * values[r0] + t * values[r1]
+    return expected
+
+
+@pytest.mark.parametrize("block_kwargs", [{}, {"nan_tail_rows": 40}])
+def test_stage_writes_the_1khz_contact_features(tmp_path, block_kwargs):
+    csv, _, _, _, outputs, counts = run_stage(tmp_path, **block_kwargs)
+    written = pd.read_csv(outputs.csv, float_precision="round_trip")
+    got = written[list(FEATURE_1KHZ_COLUMNS)].to_numpy(np.float64)
+    expected = _expected_1khz(csv, outputs.csv)
+    np.testing.assert_array_equal(got, expected)  # exact, NaN in the same places
+    flags = written["contact_points_is_interpolated"].to_numpy()
+    assert flags.sum() == counts.rows_interpolated > 0
+    # Defined off the anchors exactly on the flagged rows, for every column.
+    anchor = written["frame_index"].notna().to_numpy()
+    for j in range(len(FEATURE_1KHZ_COLUMNS)):
+        np.testing.assert_array_equal(np.isfinite(got[:, j]) & ~anchor, flags)
+    # Anchors inside the nerve span: the input text, copied.
+    text_in = _feature_text(csv, FEATURE_SOURCE_COLUMNS).to_numpy()
+    text_out = _feature_text(outputs.csv, FEATURE_1KHZ_COLUMNS).to_numpy()
+    in_span = anchor & written["time_nerve"].notna().to_numpy()
+    np.testing.assert_array_equal(text_out[in_span], text_in[in_span])
+    # Anchors outside the nerve span (nan_tail_rows) and every other row: empty.
+    assert (text_out[~in_span & ~flags] == "").all()
+    if block_kwargs:
+        assert (anchor & ~in_span).sum() == 2
+    # The 30 Hz columns are untouched.
+    np.testing.assert_array_equal(text_in, _feature_text(outputs.csv, FEATURE_SOURCE_COLUMNS))
+
+
+def test_stage_csv_prefix_is_the_input_plus_the_two_stage_columns(tmp_path):
+    """Stripping the 5 feature fields leaves the input line + the two stage fields."""
+    csv, _, _, _, outputs, _ = run_stage(tmp_path)
+    for src, out in zip(csv.read_bytes().decode("utf-8").splitlines(),
+                        outputs.csv.read_bytes().decode("utf-8").splitlines()):
+        stripped = out.rsplit(",", 5)[0]
+        assert stripped.rsplit(",", 2)[0] == src
+
+
+def test_touch_boundary_gaps_get_no_1khz_features(tmp_path):
+    csv, outputs, counts = _scoped_run(tmp_path, "within_touch")
+    written = pd.read_csv(outputs.csv, float_precision="round_trip")
+    np.testing.assert_array_equal(written[list(FEATURE_1KHZ_COLUMNS)].to_numpy(np.float64),
+                                  _expected_1khz(csv, outputs.csv))
+    frame, rows, labels = _anchor_labels(csv)
+    boundary = [k for k in range(len(rows) - 1) if labels[k] != labels[k + 1]]
+    assert boundary and counts.touch_boundary > 0
+    for k in boundary:
+        assert written.loc[rows[k] + 1:rows[k + 1] - 1, list(FEATURE_1KHZ_COLUMNS)].isna().all().all()
+
+
+def test_report_counts_the_1khz_contact_feature_rows(tmp_path):
+    _, _, _, _, outputs, counts = run_stage(tmp_path, nan_tail_rows=40)
+    report = json.loads(outputs.report.read_text())
+    section = report["contact_features_1khz"]
+    assert section["source_columns"] == list(FEATURE_SOURCE_COLUMNS)
+    assert section["columns"] == list(FEATURE_1KHZ_COLUMNS)
+    written = pd.read_csv(outputs.csv)
+    in_span = (written["frame_index"].notna() & written["time_nerve"].notna()).to_numpy()
+    for name in FEATURE_1KHZ_COLUMNS:
+        entry = section["rows"][name]
+        assert entry["filled"] == counts.rows_interpolated
+        assert entry["anchor"] + entry["anchor_nan"] == in_span.sum() == 8
+        assert entry["nan"] == int(written[name].isna().sum())
+        assert entry["anchor"] + entry["filled"] + entry["nan"] == len(written)
+    # Two anchors in the span have no contact, hence no location.
+    assert section["rows"]["contact_location_x_1khz"]["anchor_nan"] == 2
+    assert section["rows"]["contact_area_1khz"]["anchor_nan"] == 0
+
+
+def _rewrite_cell(csv: Path, row: int, column: str, value) -> None:
+    frame = pd.read_csv(csv, dtype={"contact_points": object})
+    frame.loc[row, column] = value
+    frame.to_csv(csv, index=False)
+
+
+@pytest.mark.parametrize("change, error, match", [
+    ("missing_column", KeyError, "contact_area"),
+    ("off_anchor_value", ValueError, "not a Kinect-frame row"),
+    ("already_has_1khz", ValueError, "contact_depth_1khz"),
+    ("nan_anchor_in_gap", ValueError, "1 kHz contact features: gap .* an anchor value is NaN"),
+])
+def test_stage_raises_on_invalid_feature_columns(tmp_path, change, error, match):
+    csv, parquet, ply, vertices = build_block(tmp_path / "in")
+    anchors = np.flatnonzero(pd.read_csv(csv)["frame_index"].notna().to_numpy())
+    if change == "missing_column":
+        pd.read_csv(csv, dtype={"contact_points": object}).drop(
+            columns="contact_area").to_csv(csv, index=False)
+    elif change == "off_anchor_value":
+        _rewrite_cell(csv, int(anchors[3]) + 1, "contact_location_y", 1.5)
+    elif change == "already_has_1khz":
+        frame = pd.read_csv(csv, dtype={"contact_points": object})
+        frame["contact_depth_1khz"] = np.nan
+        frame.to_csv(csv, index=False)
+    else:  # anchor 3 bounds two filled gaps (frames 22-23-24)
+        _rewrite_cell(csv, int(anchors[3]), "contact_location_z", np.nan)
+    outputs = _outputs(csv, parquet, tmp_path / "out")
+    with pytest.raises(error, match=match):
+        interpolate_block_on_forearm(csv, parquet, ply, _surface(vertices), PARAMS, outputs,
+                                     session="S", block="block-order-01")
+    assert not outputs.csv.exists()
+
+
+def test_driver_refuses_up_to_date_outputs_without_the_1khz_columns(tmp_path):
+    driver = _driver()
+    csv, parquet, ply, _ = build_block(tmp_path / "blocks_rf_centered")
+    out_dir = tmp_path / "blocks_contact_interpolated"
+    run = dict(session_id="S", interpolation_options=_options())
+    (out_csv,), _ = driver.interpolate_contacts_on_forearm([csv], ply, out_dir, **run,
+                                                            force_processing=False)
+    # An output of the previous stage version: the same CSV without the 5 columns.
+    lines = out_csv.read_bytes().decode("utf-8").splitlines(keepends=True)
+    old = [line.rstrip("\r\n").rsplit(",", 5)[0] + line[len(line.rstrip("\r\n")):]
+           for line in lines]
+    stamp = out_csv.stat().st_mtime_ns
+    out_csv.write_bytes("".join(old).encode("utf-8"))
+    os.utime(out_csv, ns=(stamp, stamp))
+    with pytest.raises(RuntimeError, match="force_processing"):
+        driver.interpolate_contacts_on_forearm([csv], ply, out_dir, **run,
+                                               force_processing=False)
+    driver.interpolate_contacts_on_forearm([csv], ply, out_dir, **run, force_processing=True)
+    header = out_csv.read_text(encoding="utf-8").splitlines()[0].split(",")
+    assert header[-5:] == list(FEATURE_1KHZ_COLUMNS)
+    driver.interpolate_contacts_on_forearm([csv], ply, out_dir, **run,
+                                           force_processing=False)  # current: skipped quietly
 
 
 def test_stage_copies_the_measured_sidecar_byte_for_byte(tmp_path):
@@ -388,7 +560,8 @@ def test_parquet_and_csv_describe_the_same_contacts(tmp_path):
 
 @pytest.mark.parametrize("kwargs, key", [({}, "default"), ({"nan_tail_rows": 40}, "nan_tail_40")])
 def test_review_outputs_are_byte_identical_after_the_refactor(tmp_path, kwargs, key):
-    csv, parquet, ply, vertices = build_block(tmp_path / "blocks_rf_centered", **kwargs)
+    csv, parquet, ply, vertices = build_block(tmp_path / "blocks_rf_centered",
+                                              feature_columns=False, **kwargs)
     out = review_cells(csv, parquet, ply, vertices, tmp_path)
     assert hashlib.sha256(out.read_bytes()).hexdigest() == REVIEW_CSV_SHA256[key]
 
@@ -567,6 +740,15 @@ def test_aggregate_session_concatenates_csvs_and_depth_fields(tmp_path):
     assert merged["block_order_id"].tolist() == ["01"] * len(blocks[0]) + ["04"] * len(blocks[1])
     assert set(merged["source_block_file"]) == {p.name for p in csvs}
     assert "contact_points_is_interpolated" in merged.columns
+    # The 1 kHz contact features flow through (plan contact-features-1khz): the
+    # aggregated values are the block values (aggregate_session parses the
+    # blocks with pandas' default parser and writes repr, read back exactly).
+    exact = pd.read_csv(out_csv, float_precision="round_trip", usecols=list(FEATURE_1KHZ_COLUMNS))
+    by_default = pd.concat([pd.read_csv(p, usecols=list(FEATURE_1KHZ_COLUMNS)) for p in csvs],
+                           ignore_index=True)
+    assert list(exact.columns) == list(FEATURE_1KHZ_COLUMNS)
+    assert exact.notna().any().all()
+    pd.testing.assert_frame_equal(exact, by_default, check_exact=True)
 
     table, meta = read_session_depth_field(out_parquet)
     per_block = [read_block_depth_field(p)[0] for p in parquets]

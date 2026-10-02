@@ -8,9 +8,12 @@ Haonan's geodesic morph (``postprocessing.contact_interpolation``) and records
 the result without touching what was measured:
 
 * ``blocks_contact_interpolated/<block>_merged_data_pca-xyz.csv`` - the input
-  CSV, byte for byte, plus two columns: ``contact_points_is_interpolated`` and
-  ``in_valid_touch`` (the validated touch of each row, 0 = none; Decision 54).
-  ``contact_points`` is never overwritten;
+  CSV, byte for byte, plus seven columns: ``contact_points_is_interpolated``,
+  ``in_valid_touch`` (the validated touch of each row, 0 = none; Decision 54)
+  and the 1 kHz contact features ``contact_area_1khz``, ``contact_depth_1khz``,
+  ``contact_location_{x,y,z}_1khz`` (the 30 Hz values on the anchors, linear
+  between them on the filled rows, NaN elsewhere; plan contact-features-1khz).
+  ``contact_points`` and the 30 Hz columns are never overwritten;
 * ``<block>_contact_depth_field_pca-xyz.parquet`` - the measured sidecar, a
   byte copy, so ``depth_field_path_for_csv`` pairs it with the CSV as before;
 * ``<block>_contact_depth_field_interpolated_pca-xyz.parquet`` - measured and
@@ -27,7 +30,9 @@ The option ``touch_scope`` (required) decides which gaps may be filled:
 
 Idempotency is per block and by modification time only
 (``should_process_task``): a change of an interpolation option or of the code
-is not seen, so set ``force_processing: true`` on this task to recompute.
+is not seen, so set ``force_processing: true`` on this task to recompute. A
+block reported up to date whose output CSV lacks the 1 kHz feature columns
+(written by an earlier version of the stage) raises instead of being skipped.
 """
 from __future__ import annotations
 
@@ -42,7 +47,9 @@ from postprocessing.contact_interpolation import (
     load_forearm_vertices,
 )
 from postprocessing.contact_interpolation.pipeline_stage import (
+    FEATURE_1KHZ_COLUMNS,
     BlockStageOutputs,
+    csv_header_columns,
     interpolate_block_on_forearm,
 )
 from postprocessing.depth_field_stage_io import (
@@ -70,6 +77,23 @@ def block_stage_outputs(input_csv: Path, input_parquet: Path, output_dir: Path) 
         interpolated_depth_field=interpolated_depth_field_path_for_csv(out_csv),
         report=interpolation_report_path(out_csv),
     )
+
+
+def require_current_stage_csv(output_csv: Path, source: str) -> None:
+    """Raise if an up-to-date output CSV predates the 1 kHz contact feature columns.
+
+    ``should_process_task`` compares modification times only, so outputs of
+    an earlier version of the stage look up to date; skipping them would
+    silently leave the session without the columns.
+    """
+    header = csv_header_columns(output_csv)
+    missing = [name for name in FEATURE_1KHZ_COLUMNS if name not in header]
+    if missing:
+        raise RuntimeError(
+            f"{source}: {output_csv.name} is up to date by file times but was produced before "
+            f"the 1 kHz contact feature columns ({', '.join(missing)} missing); set "
+            f"force_processing: true on {TASK_NAME} to recompute it"
+        )
 
 
 def interpolate_contacts_on_forearm(
@@ -102,6 +126,8 @@ def interpolate_contacts_on_forearm(
         ValueError: on no input, a length mismatch, a file name without
             ``block-order-NN``, or an invalid option.
         FileNotFoundError: if a CSV, a sidecar or the forearm PLY is missing.
+        RuntimeError: if a block is up to date but its output CSV lacks the
+            1 kHz contact feature columns (:func:`require_current_stage_csv`).
     """
     params = InterpolationParams.from_options(interpolation_options, f"tasks.{TASK_NAME}.options")
     if not isinstance(force_processing, bool):
@@ -136,6 +162,7 @@ def interpolate_contacts_on_forearm(
         out_parquets.append(outputs.interpolated_depth_field)
         if not should_process_task(input_paths=[csv, parquet, forearm_ply_path],
                                    output_paths=outputs.as_list(), force=force_processing):
+            require_current_stage_csv(outputs.csv, f"{session_id} {block}")
             logger.info("%s %s: contact interpolation up to date", session_id, block)
             continue
         clean_task_outputs(outputs.as_list())

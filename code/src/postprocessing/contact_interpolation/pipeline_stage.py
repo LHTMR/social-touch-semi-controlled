@@ -4,9 +4,10 @@ One block of ``blocks_rf_centered/`` in, four files of
 ``blocks_contact_interpolated/`` out (Decision M of the plan):
 
 1. the block CSV under its input name, byte-identical to the input except for
-   two appended columns, ``contact_points_is_interpolated`` (bool) and
-   ``in_valid_touch`` (int, Decision 54): every other column, ``contact_points``
-   included, is copied as text, never re-serialised;
+   seven appended columns, ``contact_points_is_interpolated`` (bool),
+   ``in_valid_touch`` (int, Decision 54) and the five 1 kHz contact features
+   :data:`FEATURE_1KHZ_COLUMNS` (float, see below): every other column,
+   ``contact_points`` included, is copied as text, never re-serialised;
 2. the measured depth-field sidecar, as a byte copy under its own name, so
    ``depth_field_path_for_csv``, the shared reader and the viewers keep working
    on the new folder;
@@ -25,6 +26,18 @@ nerve-recorded span keep the carried value (they are neither interpolated nor
 emitted, but the column is defined on every row). The parquet's ``touch_id``
 is ``in_valid_touch`` of each entry's row. With ``touch_scope: within_touch``
 every interpolated row has ``in_valid_touch > 0`` (asserted).
+
+The 1 kHz contact features (plan ``contact-features-1khz``, linear design of
+2026-10-02): ``<name>_1khz`` for each ``<name>`` of
+:data:`FEATURE_SOURCE_COLUMNS`. On an anchor inside the nerve-recorded span it
+is the 30 Hz cell's text, copied; on a row the morph fills (flagged
+``contact_points_is_interpolated``) it is ``(1 - t) * a + t * b``, ``a`` and
+``b`` the two bracketing anchors' values and ``t`` the morph's row fraction
+(``linear_feature_interpolation``); every other row is empty (NaN). The
+morph's gap list drives the fill, and the filled rows are asserted equal to
+the flagged rows. It uses no geometry: the location is a straight chord
+between two anchors and may leave the curved forearm (measured per session in
+the plan's Phase 3).
 
 Memory (Decision U): a whole-hand block holds over 100 M table rows, which do
 not fit in memory with their per-row strings. The morph therefore runs as a
@@ -69,6 +82,7 @@ from .interpolate_contact_points import (
     ContactMorph,
     MeasuredDepths,
     MorphSegment,
+    gap_fractions,
     morph_row_cells,
     morph_table_from_segments,
     prepare_contact_morph,
@@ -81,6 +95,7 @@ from .interpolated_depth_field_io import (
     build_block_metadata,
 )
 from .interpolation_params import InterpolationParams
+from .linear_feature_interpolation import LinearGapFill, fill_gaps_linearly
 from .interpolation_rules import (
     GapReasonCounts,
     anchor_rows_from_frame_index,
@@ -95,6 +110,12 @@ logger = logging.getLogger(__name__)
 IS_INTERPOLATED_COL = f"{CONTACT_COL}_is_interpolated"
 IN_VALID_TOUCH_COL = "in_valid_touch"  # Decision 54
 SOURCE_COMMIT = "e4c2649"  # tip of Haonan's origin/dev-haonan-interpolate-contact-point
+# The 30 Hz contact features carried to the 1 kHz rows (plan contact-features-1khz,
+# decision L1: these five, by name; not an option).
+FEATURE_SOURCE_COLUMNS = ("contact_area", "contact_depth", "contact_location_x",
+                          "contact_location_y", "contact_location_z")
+FEATURE_1KHZ_SUFFIX = "_1khz"
+FEATURE_1KHZ_COLUMNS = tuple(f"{name}{FEATURE_1KHZ_SUFFIX}" for name in FEATURE_SOURCE_COLUMNS)
 
 
 @dataclass(frozen=True)
@@ -130,7 +151,8 @@ def append_columns_to_csv_text(source: Path, destination: Path, columns: dict) -
 
     Every existing byte of every line is kept; only ``,<name>`` per column is
     appended to the header and ``,<cell>`` per column to each data line (cells
-    from :func:`bool_cells` / :func:`int_cells`), in the order of ``columns``,
+    from :func:`bool_cells` / :func:`int_cells` /
+    :func:`contact_feature_1khz_cells`), in the order of ``columns``,
     before the line's own terminator. Written atomically.
 
     Args:
@@ -190,6 +212,143 @@ def copy_file_bytes(source: Path, destination: Path) -> None:
             temp.unlink()
     if not filecmp.cmp(source, destination, shallow=False):
         raise IOError(f"{destination.name}: the copy differs from {source}")
+
+
+# ------------------------------------------------------- 1 kHz contact features
+
+def csv_header_columns(path: Path) -> list:
+    """The column names of a CSV's header line (this pipeline's names hold no comma)."""
+    with Path(path).open("r", encoding="utf-8", newline="") as handle:
+        return handle.readline().rstrip("\r\n").split(",")
+
+
+def read_feature_source_cells(block_csv: Path, n_rows: int, anchor_rows: np.ndarray,
+                              source: str) -> np.ndarray:
+    """The text of the 30 Hz feature cells of a block, ``(n_rows, C)`` object, ``""`` = empty.
+
+    The columns are :data:`FEATURE_SOURCE_COLUMNS`, in that order. The text is
+    kept so an anchor's ``_1khz`` cell can be the very same text.
+
+    Args:
+        block_csv: The block CSV.
+        n_rows: Its row count (as read by the stage).
+        anchor_rows: Every Kinect-frame row of the block.
+        source: Names the block in error messages.
+
+    Raises:
+        KeyError: if a source column is missing.
+        ValueError: if the row count differs, or a non-anchor row holds a
+            value (the 30 Hz features must live on the Kinect frames only, or
+            "the anchor's value" would be ambiguous).
+    """
+    header = csv_header_columns(block_csv)
+    missing = [name for name in FEATURE_SOURCE_COLUMNS if name not in header]
+    if missing:
+        raise KeyError(f"{source}: {Path(block_csv).name} has no {missing} column(s), needed "
+                       "for the 1 kHz contact features")
+    cells = pd.read_csv(block_csv, usecols=list(FEATURE_SOURCE_COLUMNS), dtype=str,
+                        na_filter=False, low_memory=False)
+    cells = cells[list(FEATURE_SOURCE_COLUMNS)].to_numpy(dtype=object)
+    if len(cells) != n_rows:
+        raise ValueError(f"{source}: {len(cells)} feature row(s) for {n_rows} row(s)")
+    off_anchor = np.ones(n_rows, dtype=bool)
+    off_anchor[np.asarray(anchor_rows, dtype=np.int64)] = False
+    stray = (cells != "") & off_anchor[:, None]
+    if stray.any():
+        row, column = (int(v) for v in np.argwhere(stray)[0])
+        raise ValueError(f"{source}: row {row} is not a Kinect-frame row but holds "
+                         f"{FEATURE_SOURCE_COLUMNS[column]} = {cells[row, column]!r}")
+    return cells
+
+
+def parse_feature_cells(cells: np.ndarray, rows: np.ndarray, source: str) -> np.ndarray:
+    """``float(text)`` of each cell (correctly rounded, as ``round_trip``); ``""`` -> NaN.
+
+    Args:
+        cells: ``(R, C)`` text cells.
+        rows: The block row of each, for messages.
+        source: Names the block in error messages.
+
+    Returns:
+        ``(R, C)`` float64.
+
+    Raises:
+        ValueError: on a cell that is not a number, naming its row and column.
+    """
+    values = np.full(cells.shape, np.nan, dtype=np.float64)
+    for (i, j), text in np.ndenumerate(cells):
+        if text == "":
+            continue
+        try:
+            values[i, j] = float(text)
+        except ValueError as exc:
+            raise ValueError(f"{source}: row {int(rows[i])}: {FEATURE_SOURCE_COLUMNS[j]} = "
+                             f"{text!r} is not a number") from exc
+    return values
+
+
+def fill_contact_features_1khz(source_cells: np.ndarray, anchor_rows: np.ndarray,
+                               gaps: np.ndarray, source: str) -> LinearGapFill:
+    """The 1 kHz contact features of a block (:func:`fill_gaps_linearly` on the 30 Hz cells).
+
+    Args:
+        source_cells: :func:`read_feature_source_cells`.
+        anchor_rows: The anchors inside the nerve-recorded span.
+        gaps: ``ContactMorphRun.filled_gaps()``; filled at the morph's
+            fractions (:func:`gap_fractions`).
+        source: Names the block in error messages.
+
+    Raises:
+        ValueError: as :func:`fill_gaps_linearly` (a NaN or infinite anchor
+            value bracketing a filled gap, among others), with the block named.
+    """
+    anchor_rows = np.asarray(anchor_rows, dtype=np.int64)
+    anchor_values = parse_feature_cells(source_cells[anchor_rows], anchor_rows, source)
+    fractions = [np.asarray(gap_fractions(int(r1 - r0 - 1)), dtype=np.float64)
+                 for r0, r1 in np.asarray(gaps, dtype=np.int64).reshape(-1, 2).tolist()]
+    try:
+        return fill_gaps_linearly(len(source_cells), anchor_rows, anchor_values, gaps, fractions)
+    except ValueError as exc:
+        raise ValueError(f"{source}: 1 kHz contact features: {exc}") from exc
+
+
+def contact_feature_1khz_cells(fill: LinearGapFill, source_cells: np.ndarray) -> dict:
+    """``{<name>_1khz: cells}``: anchor text copied, ``repr`` on filled rows, ``""`` elsewhere.
+
+    ``repr`` of a float64 is its shortest round-trip text (what
+    ``DataFrame.to_csv`` writes), so a filled value reads back bitwise with a
+    round-trip parser.
+    """
+    n_rows, n_columns = fill.values.shape
+    if source_cells.shape != (n_rows, n_columns):
+        raise ValueError(f"{source_cells.shape} source cells for values of shape "
+                         f"{fill.values.shape}")
+    cells = np.full((n_rows, n_columns), "", dtype=object)
+    cells[fill.is_anchor] = source_cells[fill.is_anchor]
+    filled = fill.values[fill.is_filled]
+    cells[fill.is_filled] = np.array([repr(v) for v in filled.ravel().tolist()],
+                                     dtype=object).reshape(filled.shape)
+    return {name: cells[:, j].tolist() for j, name in enumerate(FEATURE_1KHZ_COLUMNS)}
+
+
+def contact_feature_1khz_counts(fill: LinearGapFill) -> dict:
+    """Per ``_1khz`` column: rows ``anchor`` (finite copy), ``anchor_nan``, ``filled``, ``nan``.
+
+    ``nan`` counts every NaN row, ``anchor_nan`` included, so ``anchor +
+    filled + nan`` is the row count (asserted).
+    """
+    n_rows = len(fill.values)
+    counts = {}
+    for j, name in enumerate(FEATURE_1KHZ_COLUMNS):
+        nan = np.isnan(fill.values[:, j])
+        entry = {"anchor": int((fill.is_anchor & ~nan).sum()),
+                 "anchor_nan": int((fill.is_anchor & nan).sum()),
+                 "filled": int(fill.is_filled.sum()),
+                 "nan": int(nan.sum())}
+        if entry["anchor"] + entry["filled"] + entry["nan"] != n_rows:
+            raise RuntimeError(f"{name}: row counts {entry} do not add up to {n_rows} rows")
+        counts[name] = entry
+    return counts
 
 
 # --------------------------------------------------------- depth-field table
@@ -465,12 +624,14 @@ def interpolate_block_on_forearm(
     for required in (DEFAULT_FRAME_COL, DEFAULT_TIME_COL, CONTACT_COL, DEFAULT_TOUCH_COL):
         if required not in frame.columns:
             raise KeyError(f"'{required}' not found in {block_csv.name}")
-    for added in (IS_INTERPOLATED_COL, IN_VALID_TOUCH_COL):
+    for added in (IS_INTERPOLATED_COL, IN_VALID_TOUCH_COL, *FEATURE_1KHZ_COLUMNS):
         if added in frame.columns:
             raise ValueError(f"{block_csv.name} already has '{added}'")
     times = frame[DEFAULT_TIME_COL].to_numpy(np.float64)
     touch_ids = frame[DEFAULT_TOUCH_COL].to_numpy(np.float64)
     rows, frames = anchor_rows_from_frame_index(frame[DEFAULT_FRAME_COL], block_csv.name)
+    # Read and checked before the morph, so a bad input fails in seconds.
+    feature_cells = read_feature_source_cells(block_csv, len(frame), rows, source)
     # in_valid_touch (Decision 54), from every anchor, those outside the nerve span included.
     in_valid_touch = touch_id_per_row(len(frame), rows,
                                       touch_ids_at_anchors(touch_ids, rows, source))
@@ -541,6 +702,13 @@ def interpolate_block_on_forearm(
         if params.touch_scope == "within_touch" and outside.any():
             raise RuntimeError(f"{source}: row {int(np.flatnonzero(outside)[0])} was interpolated "
                                "outside a validated touch under touch_scope 'within_touch'")
+        feature_fill = fill_contact_features_1khz(feature_cells, run.rows, run.filled_gaps(),
+                                                  source)
+        if not np.array_equal(feature_fill.is_filled, is_interpolated):
+            raise RuntimeError(f"{source}: the rows filled with 1 kHz contact features differ "
+                               "from the rows flagged interpolated")
+        if not np.isfinite(feature_fill.values[feature_fill.is_filled]).all():
+            raise RuntimeError(f"{source}: a filled 1 kHz contact feature is not finite")
         counts = run.finish()
         metadata = build_block_metadata(
             input_metadata, merged_csv=outputs.csv.name, params=asdict(params),
@@ -551,6 +719,7 @@ def interpolate_block_on_forearm(
         append_columns_to_csv_text(block_csv, outputs.csv, {
             IS_INTERPOLATED_COL: bool_cells(is_interpolated),
             IN_VALID_TOUCH_COL: int_cells(in_valid_touch),
+            **contact_feature_1khz_cells(feature_fill, feature_cells),
         })
         copy_file_bytes(depth_field_parquet, outputs.depth_field)
         writer.close(metadata)
@@ -579,6 +748,16 @@ def interpolate_block_on_forearm(
         "depth": {"units": "mm", "sign": "negative_is_penetrating",
                   "per_vertex_aggregate": DEPTH_AGGREGATE,
                   "along_path": "linear blend of the two endpoint depths"},
+        "contact_features_1khz": {
+            "source_columns": list(FEATURE_SOURCE_COLUMNS),
+            "columns": list(FEATURE_1KHZ_COLUMNS),
+            "anchor_rows": "Kinect-frame rows inside the nerve-recorded span: the 30 Hz "
+                           "cell's text, copied",
+            "filled_rows": "rows flagged contact_points_is_interpolated: (1 - t) * a + t * b, "
+                           "a and b the bracketing anchors' values, t = step / (n_inner + 1)",
+            "other_rows": "empty (NaN)",
+            "rows": contact_feature_1khz_counts(feature_fill),
+        },
     }
     temp = outputs.report.with_name(outputs.report.name + ".partial")
     temp.write_text(json.dumps(report, indent=2), encoding="utf-8")

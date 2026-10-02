@@ -104,8 +104,8 @@ about 3.0 % of the rows (`code/src/postprocessing/contact_interpolation/README.m
 - [ ] **Stale outputs refused.** An up-to-date output CSV without the five
       columns raises and names `force_processing`.
 - [ ] **Aggregation carries the columns,** equal to the block CSVs (test).
-- [ ] **Tests pass:** the existing suite (1017 passed, 7 skipped on
-      2026-10-02) plus the new tests; no change to the review option parity
+- [x] **Tests pass:** the existing suite (1017 passed, 7 skipped on
+      2026-10-02) plus the new tests (1051 passed, 7 skipped after Phase 2); no change to the review option parity
       test and to the pinned review SHA-256s.
 - [ ] **Location check reported (Phase 3).** Per session: median, p99 and max
       distance from the filled-row `contact_location_*_1khz` to the nearest
@@ -194,7 +194,7 @@ between anchors instead. Fixed decisions:
    existing `append_columns_to_csv_text` call.
 6. **Report (stage).** `contact_features_1khz`: the source columns, the method
    and per-column counts `anchor`, `anchor_nan`, `filled`, `nan`
-   (`anchor + filled + nan − anchor_nan == n_rows`).
+   (`anchor + filled + nan == n_rows`, `nan` including `anchor_nan`).
 7. **Stale guard (driver).** When `should_process_task` reports a block up to
    date, the driver reads the output CSV header; if any `_1khz` column is
    missing it raises `RuntimeError("… set force_processing: true …")`.
@@ -322,21 +322,21 @@ the two morph accessors it is fed from.
 **Dependencies:** Phase 0 (superseded; no dependency on its numbers)
 
 ### Phase 2: Stage, driver and DAG integration
-**Started:** —
-**Completed:** —
+**Started:** 2026-10-02 13:43
+**Completed:** 2026-10-02 13:50
 **Goal:** the stage writes the five columns and the report section; stale
 outputs are refused; aggregation carries the columns.
 
-- [ ] 2.1 `pipeline_stage.py`: `FEATURE_SOURCE_COLUMNS`, `FEATURE_1KHZ_COLUMNS`;
+- [x] 2.1 `pipeline_stage.py`: `FEATURE_SOURCE_COLUMNS`, `FEATURE_1KHZ_COLUMNS`;
   read and check the source cells before the morph; after the chunk loop, fill
   with `run.filled_gaps()` and `gap_fractions`, assert the filled mask equals
   `is_interpolated`, build the cells, append them after the two existing
   columns, add the report section; update the module docstring.
-- [ ] 2.2 Driver: stale-output guard; docstring lists the new columns.
-- [ ] 2.3 DAG YAML step 6 comment (ruamel round-trip not needed for a comment
+- [x] 2.2 Driver: stale-output guard; docstring lists the new columns.
+- [x] 2.3 DAG YAML step 6 comment (ruamel round-trip not needed for a comment
   edit; the file is edited as text, keys untouched) and the workflow flow
   docstring.
-- [ ] 2.4 Tests: `build_block` writes the five source columns (opt-out for the
+- [x] 2.4 Tests: `build_block` writes the five source columns (opt-out for the
   pinned review SHA-256 fixture); integration tests (Testing Plan).
 
 **Files Modified:**
@@ -399,25 +399,25 @@ and run with `PYTHONPATH=code/src` from the repository root.
       stay green).
 
 ### Integration Tests (`test_postprocess_contact_interpolation_stage.py`)
-- [ ] **End to end:** the stage writes the five columns after
+- [x] **End to end:** the stage writes the five columns after
       `contact_points_is_interpolated, in_valid_touch`; non-anchor finite rows
       == flagged rows; values equal the closed-form linear values from the
       input CSV; anchors' cells are the input text.
-- [ ] **Byte-identical prefix:** stripping the last 5 fields reproduces the
+- [x] **Byte-identical prefix:** stripping the last 5 fields reproduces the
       input line plus the two earlier stage fields.
-- [ ] **Touch boundary:** with two touches, the boundary gap's rows are NaN.
-- [ ] **Nerve span:** anchors outside the nerve span are NaN.
-- [ ] **Report section** with consistent counts.
-- [ ] **Input errors:** missing source column → `KeyError`; non-empty
+- [x] **Touch boundary:** with two touches, the boundary gap's rows are NaN.
+- [x] **Nerve span:** anchors outside the nerve span are NaN.
+- [x] **Report section** with consistent counts.
+- [x] **Input errors:** missing source column → `KeyError`; non-empty
       off-anchor cell → `ValueError`; a `_1khz` column already present →
       `ValueError`.
-- [ ] **Stale-output guard:** outputs lacking the columns, up to date →
+- [x] **Stale-output guard:** outputs lacking the columns, up to date →
       `RuntimeError` naming `force_processing`; `force_processing=True`
       recomputes.
-- [ ] **Aggregation:** `aggregate_session` carries the five columns with
+- [x] **Aggregation:** `aggregate_session` carries the five columns with
       values equal to the block CSVs.
-- [ ] **Chunking invariance:** existing chunk tests extended to compare the
-      full CSV bytes (the new columns included).
+- [x] **Chunking invariance:** the existing chunk tests already compare the
+      full CSV bytes, so they cover the new columns unchanged.
 
 ### Manual Verification (Phase 3)
 - [ ] **Location to surface:** per session, the distance from each filled

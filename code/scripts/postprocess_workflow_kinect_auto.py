@@ -372,6 +372,9 @@ def interpolate_contacts_on_forearm_flow(
 ) -> Tuple[List[Path], List[Path]]:
     """Fill the contact gaps of every block along the forearm surface.
 
+    Also writes the 1 kHz contact feature columns (``*_1khz``) of each block
+    CSV, see ``interpolate_contacts_on_forearm``.
+
     ``interpolation_options`` is the task's DAG options block without
     ``force_processing``; every interpolation option is required there.
 
