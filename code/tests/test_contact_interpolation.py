@@ -1869,9 +1869,20 @@ def test_single_forearm_session_stage_paths_resolve(tmp_path, monkeypatch, stage
     session = "2099-01-01_ST99-01"
     processed = tmp_path / "2_processed" / session
     merged = tmp_path / "3_merged" / session
-    (processed / "forearm_pointclouds").mkdir(parents=True)
-    # The session's only forearm, under a per-block name (no unified PLY).
-    (processed / "forearm_pointclouds" / f"{session}_block-order-01_forearm.ply").write_bytes(b"ply")
+    forearm_dir = processed / "forearm_pointclouds"
+    forearm_dir.mkdir(parents=True)
+    # The session's only forearm snapshot: one metadata entry and its
+    # _with_normals PLY (no unified PLY), as fetch_forearm_of_reference requires.
+    import json
+    (forearm_dir / f"{session}_arm_roi_metadata.json").write_text(json.dumps([{
+        "video_filename": f"{session}_semicontrolled_block-order01_kinect.mp4",
+        "frame_id": 7,
+        "region_of_interest": {"top_left_corner": {"x": 0, "y": 0},
+                               "bottom_right_corner": {"x": 1, "y": 1}},
+        "frame_width": 2, "frame_height": 2, "fps": 30.0, "nframes": 10,
+        "fourcc_str": "fmp4"}]))
+    (forearm_dir / f"{session}_semicontrolled_block-order01_kinect_frame_0007_with_normals.ply"
+     ).write_bytes(b"ply")
     config = SimpleNamespace(
         session_id=session, block_id="block-order-01",
         session_processed_output_dir=processed, session_merged_output_dir=merged,
