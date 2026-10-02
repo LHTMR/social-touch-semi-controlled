@@ -295,28 +295,29 @@ sensible areas (Risk R1), and choose `max_edge_factor`.
 - `docs/development/plans/active/contact-features-1khz/phase0-findings.md`: findings (new)
 
 ### Phase 1: Pure linear interpolation module
-**Started:** —
-**Completed:** —
+**Started:** 2026-10-02 13:37
+**Completed:** 2026-10-02 13:42
 **Goal:** `linear_feature_interpolation.py`, unit-tested in closed form, plus
 the two morph accessors it is fed from.
 
-- [ ] 1.1 `fill_gaps_linearly` with validation that raises on: `n_rows < 0`;
+- [x] 1.1 `fill_gaps_linearly` with validation that raises on: `n_rows < 0`;
   anchor rows not strictly increasing or outside `[0, n_rows)`; values not
   2-D float with one row per anchor; ±inf anchor values; gaps not `(G, 2)`
   integers, not between consecutive anchors, or not strictly increasing;
   fractions count ≠ G, length ≠ `r1 − r0 − 1`, or outside (0, 1); a gap whose
   start or end value is NaN in any column.
-- [ ] 1.2 `LinearGapFill` frozen dataclass (`values`, `is_anchor`, `is_filled`).
-- [ ] 1.3 `gap_fractions(n_inner)` factored out of `interpolate_between` (same
+- [x] 1.2 `LinearGapFill` frozen dataclass (`values`, `is_anchor`, `is_filled`).
+- [x] 1.3 `gap_fractions(n_inner)` factored out of `interpolate_between` (same
   list, same floats), and `ContactMorphRun.filled_gaps()`.
-- [ ] 1.4 Export from `contact_interpolation/__init__.py`.
-- [ ] 1.5 Unit tests (Testing Plan).
+- [x] 1.4 Export from `contact_interpolation/__init__.py`.
+- [x] 1.5 Unit tests (Testing Plan).
 
 **Files Modified:**
 - `code/src/postprocessing/contact_interpolation/linear_feature_interpolation.py`: new
 - `code/src/postprocessing/contact_interpolation/interpolate_contact_points.py`: `gap_fractions`, `filled_gaps`
 - `code/src/postprocessing/contact_interpolation/__init__.py`: exports
 - `code/tests/test_linear_feature_interpolation.py`: new
+- `code/tests/test_contact_interpolation.py`: `filled_gaps` test
 
 **Dependencies:** Phase 0 (superseded; no dependency on its numbers)
 
@@ -378,22 +379,22 @@ All tests go under `code/tests/`, rely on the existing `conftest.py` stubs,
 and run with `PYTHONPATH=code/src` from the repository root.
 
 ### Unit Tests (`test_linear_feature_interpolation.py`)
-- [ ] **Single gap, known endpoints:** anchors at rows 2 and 6 with values
+- [x] **Single gap, known endpoints:** anchors at rows 2 and 6 with values
       (10, −4) and (30, 0), fractions `gap_fractions(3)` → rows 3–5 equal
       `(1 − t)·a + t·b` exactly at t = 1/4, 1/2, 3/4.
-- [ ] **Anchors copied bitwise:** awkward floats (`0.1 + 0.2`, `np.nextafter`)
+- [x] **Anchors copied bitwise:** awkward floats (`0.1 + 0.2`, `np.nextafter`)
       on anchors come back with equal bit patterns.
-- [ ] **NaN outside filled rows and anchors** (lead, tail, unfilled gaps).
-- [ ] **Multiple gaps / touches:** three anchors pairs, two gaps listed, the
+- [x] **NaN outside filled rows and anchors** (lead, tail, unfilled gaps).
+- [x] **Multiple gaps / touches:** three anchors pairs, two gaps listed, the
       middle unlisted gap (touch boundary) stays NaN.
-- [ ] **Anchor NaN not in a gap stays NaN;** anchor NaN bracketing a listed
+- [x] **Anchor NaN not in a gap stays NaN;** anchor NaN bracketing a listed
       gap raises `ValueError`.
-- [ ] **Empty block** (`n_rows = 0`, no anchors) and **no gaps** (only
+- [x] **Empty block** (`n_rows = 0`, no anchors) and **no gaps** (only
       anchors copied).
-- [ ] **Validation raises:** non-consecutive anchors in a gap, wrong fraction
+- [x] **Validation raises:** non-consecutive anchors in a gap, wrong fraction
       length, fraction outside (0, 1), unsorted anchors, inf value, shape
       mismatch.
-- [ ] **`gap_fractions`** equals `[step/(n+1)]` and is what
+- [x] **`gap_fractions`** equals `[step/(n+1)]` and is what
       `interpolate_between` uses (the morph tests and the pinned review SHAs
       stay green).
 

@@ -201,6 +201,17 @@ def blend_path_depths(d_source: np.ndarray, d_target: np.ndarray,
     return (1.0 - t)[None, :] * d_source[:, None] + t[None, :] * d_target[:, None]
 
 
+def gap_fractions(n_inner: int) -> List[float]:
+    """The fraction of the way from the start anchor to the end anchor of each inner row.
+
+    ``step / (n_inner + 1)`` for ``step = 1 … n_inner``: the fractions at which
+    :func:`interpolate_between` places the morph, and at which the pipeline
+    stage interpolates the 30 Hz contact features linearly
+    (``linear_feature_interpolation``). Empty for ``n_inner <= 0``.
+    """
+    return [step / (n_inner + 1) for step in range(1, n_inner + 1)]
+
+
 def interpolate_between(
     vertices: np.ndarray,
     geodesics: GeodesicCache,
@@ -241,7 +252,7 @@ def interpolate_between(
             "contact(s); both endpoints of an interpolated gap must carry contacts"
         )
 
-    fractions = [step / (n_inner + 1) for step in range(1, n_inner + 1)]
+    fractions = gap_fractions(n_inner)
     # One walk per path across every fraction, so each path's arc length is
     # measured once instead of once per row.
     landed = np.array([walk_fractions(path, vertices, fractions) for path in paths],
@@ -640,6 +651,21 @@ class ContactMorphRun:
         self._n_empty_share_gaps = 0
         self._started = False
         self._done = False
+
+    def filled_gaps(self) -> np.ndarray:
+        """The ``(r0, r1)`` anchor rows of every gap the morph fills, in row order.
+
+        The same gaps :meth:`segments` fills (consecutive anchors inside the
+        nerve-recorded span that pass the gap rule and the touch scope), so
+        their inner rows ``r0 + 1 … r1 - 1`` are exactly the rows flagged
+        interpolated. Shape ``(G, 2)``, int64. Available before, during and
+        after :meth:`segments`.
+        """
+        ks = np.asarray(sorted(self._to_fill), dtype=np.int64)
+        rows = np.asarray(self.rows, dtype=np.int64)
+        if not len(ks):
+            return np.empty((0, 2), dtype=np.int64)
+        return np.column_stack([rows[ks], rows[ks + 1]])
 
     def segments(self) -> Iterator[MorphSegment]:
         """Yield the segments in row order; may be iterated once.

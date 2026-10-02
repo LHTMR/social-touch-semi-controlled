@@ -13,6 +13,7 @@ from .interpolate_contact_points import (
     VertexDepths,
     align_measured_depths,
     contact_cells_from_morph,
+    gap_fractions,
     interpolate_between,
     interpolate_contact_column,
     interpolate_contact_morph,
@@ -38,6 +39,7 @@ from .interpolated_depth_field_io import (
     write_session_depth_field,
 )
 from .interpolation_params import InterpolationParams
+from .linear_feature_interpolation import LinearGapFill, fill_gaps_linearly
 from .interpolation_rules import (
     GAP_REASONS,
     TOUCH_SCOPES,
@@ -75,6 +77,7 @@ __all__ = [
     "GapReasonCounts",
     "GeodesicCache",
     "InterpolationParams",
+    "LinearGapFill",
     "MeasuredDepths",
     "MorphPaths",
     "MorphSegment",
@@ -92,6 +95,8 @@ __all__ = [
     "contact_cells_from_morph",
     "clip_anchors_to_nerve_span",
     "detect_contact_mode",
+    "fill_gaps_linearly",
+    "gap_fractions",
     "interpolate_between",
     "interpolate_contact_column",
     "interpolate_contact_morph",

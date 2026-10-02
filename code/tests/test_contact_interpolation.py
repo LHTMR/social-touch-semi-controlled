@@ -2073,3 +2073,46 @@ def test_read_contact_positions_deduplicates(tmp_path):
                                      _cell((1.0, 2.0, 3.0))]}).to_csv(csv, index=False)
     np.testing.assert_array_equal(read_contact_positions(csv),
                                   [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+
+
+# ------------------------------------------- filled gaps (contact-features-1khz)
+
+def test_filled_gaps_are_exactly_the_gaps_the_morph_fills():
+    """``ContactMorphRun.filled_gaps`` inner rows == the rows flagged interpolated.
+
+    Covers the gap rule (frame skip, an anchor without contact) and the touch
+    scope (a touch boundary), before and after the segments are consumed.
+    """
+    from postprocessing.contact_interpolation import prepare_contact_morph
+
+    vertices = _strip()
+    p = [(float(x), 2.0, 0.0) for x in (0, 3, 6, 9, 12, 15, 18)]
+    cells = [_cell(p[0]), _cell(p[1]), _cell(p[2]), "[]", _cell(p[3]), _cell(p[4]),
+             _cell(p[5]), _cell(p[6])]
+    frames = [10, 11, 12, 13, 14, 16, 17, 18]          # skip between 14 and 16
+    frame = _block(cells, frames, lead=2, tail=3)
+    rows, anchor_frames = anchor_rows_from_frame_index(frame["frame_index"], "synthetic-block")
+    touch_ids = np.full(len(frame), np.nan)
+    touch_ids[rows] = [1, 1, 2, 2, 2, 2, 2, 2]         # boundary between anchors 1 and 2
+    common = {k: v for k, v in PARAMS.items() if k != "touch_scope"}
+    options = {**common, "touch_scope": "within_touch",
+               "measured_depths": _measured_depths(frame, vertices),
+               "times": np.arange(len(frame), dtype=np.float64) / 1000.0,
+               "touch_ids": touch_ids}
+
+    run = prepare_contact_morph(frame, rows, anchor_frames, _model(vertices), **options)
+    gaps = run.filled_gaps()
+    assert gaps.dtype == np.int64 and gaps.shape == (3, 2)
+    # Filled: 10-11 (touch 1), 16-17 and 17-18 (touch 2). Not filled: 11-12
+    # (touch boundary), 12-13 and 13-14 (anchor 13 has no contact), 14-16 (frame skip).
+    np.testing.assert_array_equal(gaps, rows[[[0, 1], [5, 6], [6, 7]]])
+    list(run.segments())
+    np.testing.assert_array_equal(run.filled_gaps(), gaps)
+
+    result, _ = interpolate_contact_column(
+        frame, rows, anchor_frames, _model(vertices),
+        **options, depth_output_column="contact_depths_interpolated")
+    inner = np.zeros(len(frame), dtype=bool)
+    for r0, r1 in gaps:
+        inner[r0 + 1:r1] = True
+    np.testing.assert_array_equal(result["contact_points_is_interpolated"].to_numpy(), inner)
