@@ -282,12 +282,16 @@ between `center_on_receptive_field` and `aggregate_session`. Driver:
 - **Inputs:** `blocks_rf_centered/<block>_merged_data_pca-xyz.csv` + its
   `_contact_depth_field_pca-xyz.parquet`, and `forearm_rf_centered/<session>_forearm.ply`.
 - **Outputs,** in `3_merged/<session>/blocks_contact_interpolated/`, per block:
-  - the CSV under its input name, byte for byte the input plus two columns,
-    `contact_points_is_interpolated` (bool) and `in_valid_touch` (int: the
+  - the CSV under its input name, byte for byte the input plus seven columns,
+    in this order:
+    `contact_points_is_interpolated` (bool), `in_valid_touch` (int: the
     row's validated touch, 0 = none; `single_touch_id` on Kinect-frame rows,
     carried forward over the 1 kHz rows up to the next frame, 0 before the
-    first frame; plan Decision 54). `contact_points` is never overwritten; no
-    string point or depth column is added;
+    first frame; plan Decision 54), and the five 1 kHz contact features
+    `contact_area_1khz`, `contact_depth_1khz`, `contact_location_x_1khz`,
+    `contact_location_y_1khz`, `contact_location_z_1khz` (float; see
+    "Contact features at 1 kHz" below). `contact_points` and the 30 Hz feature
+    columns are never overwritten; no string point or depth column is added;
   - the measured sidecar, a byte copy under its own name (so
     `depth_field_path_for_csv` and the viewers keep working);
   - `<block>_contact_depth_field_interpolated_pca-xyz.parquet`, schema
@@ -303,7 +307,12 @@ between `center_on_receptive_field` and `aggregate_session`. Driver:
     `gap_counts`, `contact_mode`, `param_*`, `source_commit` (`e4c2649`),
     `merged_csv`. Read with `read_block_depth_field` (raises on an unknown
     schema, version, column, dtype or value);
-  - `<block>_merged_data_pca-xyz_interpolation_report.json`.
+  - `<block>_merged_data_pca-xyz_interpolation_report.json`: `session`,
+    `block`, `created`, `runtime_s`, `source_commit`, `inputs`, `outputs`,
+    `forearm_vertex_count`, `n_rows`, `n_anchor_rows`, `n_rows_interpolated`,
+    `n_rows_in_valid_touch`, `interpolated_depth_field_rows`, `gap_counts`,
+    `contact_mode`, `params`, `coordinate_space`, `depth`, and
+    `contact_features_1khz` (below).
 - The parquet is built from the morph's long-form table
   (`interpolate_contact_morph` -> `ContactMorph.table`), the same record the
   review CSV's string cells are derived from; per row, the stage asserts that
@@ -328,6 +337,56 @@ between `center_on_receptive_field` and `aggregate_session`. Driver:
 - The up-to-date check compares file times only: set `force_processing: true`
   on the task after changing an option or the code.
 - `interpolate_depth_field.py` is not used by the stage.
+- An up-to-date block whose output CSV lacks the `*_1khz` columns (written
+  by a version of the stage before them) raises `RuntimeError` naming
+  `force_processing` instead of being skipped.
+
+#### Contact features at 1 kHz
+
+Plan `contact-features-1khz` (linear design of 2026-10-02). The 30 Hz feature
+columns `contact_area`, `contact_depth` and `contact_location_x/y/z` hold a
+value on the Kinect-frame rows only (~3 % of the 1 kHz rows). The stage adds
+one `<name>_1khz` column per feature:
+
+| row | `<name>_1khz` |
+|---|---|
+| anchor (Kinect-frame row inside the nerve-recorded span) | the 30 Hz cell's **text**, copied (so any CSV parser reads the same value; NaN stays NaN) |
+| filled row (`contact_points_is_interpolated == True`) | `(1 − t)·a + t·b`, `a`, `b` the two bracketing anchors' 30 Hz values, `t = step/(n_inner + 1)` the morph's own row fraction (`gap_fractions`), written as `repr(float)` |
+| every other row (gaps not filled, outside touches, anchors outside the nerve span) | empty (NaN) |
+
+- **The filled rows are exactly the morph's.** The gap list comes from
+  `ContactMorphRun.filled_gaps()`, and the stage asserts that the filled mask
+  equals `contact_points_is_interpolated`. The pure fill is
+  `linear_feature_interpolation.fill_gaps_linearly` (no file, no column name).
+- **Checks before the morph** (a bad input fails in seconds): a missing source
+  column raises `KeyError`; a `_1khz` column already present, a value on a
+  non-anchor row of a source column, or an unparsable anchor value raises
+  `ValueError`. A ±inf anchor value, or a NaN anchor value bracketing a filled
+  gap, raises `ValueError`.
+- **Zero vs absent:** an anchor without contact keeps its 30 Hz values
+  (`contact_area = 0`, `contact_location_* = NaN`); no gap is filled next to it
+  (gap rule), so no value is interpolated from a NaN.
+- **No geometry is used.** Area and depth between anchors are linear, not what
+  the interpolated point sets imply (the parquet holds those). The location
+  is a straight chord between two anchor locations and can leave the curved
+  forearm. Measured on the 11 sessions (plan Phase 3,
+  `docs/development/plans/active/contact-features-1khz/phase3-results.md`):
+  distance of filled-row locations to the nearest forearm vertex, median
+  ≤ 1.13 mm, p99 ≤ 10.58 mm, max 14.38 mm (ST14-02); no row above 15 mm.
+- **Report:** `contact_features_1khz` holds `source_columns`, `columns`, the
+  three row rules as text, and `rows`: per column the counts `anchor` (anchor
+  with a value), `anchor_nan`, `filled` and `nan` (every NaN row, `anchor_nan`
+  included), with `anchor + filled + nan == n_rows`.
+- **Aggregation** carries the five columns unchanged in meaning;
+  `aggregate_session` re-parses the block CSVs with pandas' default float
+  parser and re-writes them, so aggregated values can differ from the block
+  text by a few ulp (pre-existing, true of every float column; flagged in the
+  Phase 3 results). Read the block CSVs with `float_precision="round_trip"`
+  for bitwise values.
+- Why linear and not recomputed from the point cloud: the area recomputed
+  from the interpolated point sets was ~0.39× the 30 Hz area on anchors
+  (Phase 0, `contact-features-1khz/phase0-findings.md`); cubic interpolation
+  overshoots (29 mm on locations in the analysis repository).
 
 ### Review workflow
 

@@ -350,12 +350,16 @@ def stats(d: np.ndarray) -> dict:
 
 
 def main() -> int:
+    global BACKUP_SUFFIX
     parser = argparse.ArgumentParser()
     parser.add_argument("--session", required=True)
     parser.add_argument("--blocks", nargs="*", default=None)
     parser.add_argument("--aggregate", action="store_true")
     parser.add_argument("--json", type=Path, default=None)
+    parser.add_argument("--backup-suffix", default=BACKUP_SUFFIX,
+                        help="sibling backup folder suffix (default %(default)s)")
     args = parser.parse_args()
+    BACKUP_SUFFIX = args.backup_suffix
     session = args.session
     sdir = DATA_ROOT / "3_merged" / session
     csv_names = sorted(p.name for p in (sdir / "blocks_rf_centered").glob(

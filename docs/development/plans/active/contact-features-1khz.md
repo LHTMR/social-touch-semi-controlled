@@ -85,33 +85,33 @@ about 3.0 % of the rows (`code/src/postprocessing/contact_interpolation/README.m
 
 - [x] **Phase 0 recorded.** Gate failed (G1); Basil decided the linear design
       on 2026-10-02.
-- [x] **Byte-identical prefix.** (Phase 3: 10 sessions verified, `contact-features-1khz/phase3-results.md`; ST18-01 pending) For every block, each line of the stage CSV,
+- [x] **Byte-identical prefix.** (Phase 3: 11 sessions verified, `contact-features-1khz/phase3-results.md`) For every block, each line of the stage CSV,
       with the last 5 appended fields removed, equals the same line of the
       input CSV with the 2 earlier stage columns appended, byte for byte,
       header included.
-- [x] **Anchors copied.** (Phase 3: 10 sessions verified, `contact-features-1khz/phase3-results.md`; ST18-01 pending) On every anchor row inside the nerve-recorded span,
+- [x] **Anchors copied.** (Phase 3: 11 sessions verified, `contact-features-1khz/phase3-results.md`) On every anchor row inside the nerve-recorded span,
       each `<name>_1khz` cell is the text of the `<name>` cell, so the parsed
       values are bitwise equal under any parser (NaN stays NaN).
-- [x] **Filled rows exactly.** (Phase 3: 10 sessions verified, `contact-features-1khz/phase3-results.md`; ST18-01 pending) The rows with a finite `<name>_1khz` that are
+- [x] **Filled rows exactly.** (Phase 3: 11 sessions verified, `contact-features-1khz/phase3-results.md`) The rows with a finite `<name>_1khz` that are
       not anchors are exactly the rows with `contact_points_is_interpolated ==
       True`, for all five columns (in-stage assertion and test).
-- [ ] **Linear values.** On a filled row of gap `(r0, r1)` with
+- [x] **Linear values.** (unit tests; Phase 3: independent recompute bitwise equal on 11 sessions) On a filled row of gap `(r0, r1)` with
       `t = (r − r0)/(r1 − r0)`, `<name>_1khz == (1 − t)·<name>[r0] + t·<name>[r1]`
       exactly as the module computes it (unit tests on closed-form values).
-- [x] **Every other row NaN** (Phase 3: 10 sessions verified, `contact-features-1khz/phase3-results.md`; ST18-01 pending) (anchors outside the nerve span included).
-- [x] **Report section** (Phase 3: 10 sessions verified, `contact-features-1khz/phase3-results.md`; ST18-01 pending) with per-column counts of anchor, anchor-NaN, filled
+- [x] **Every other row NaN** (Phase 3: 11 sessions verified, `contact-features-1khz/phase3-results.md`) (anchors outside the nerve span included).
+- [x] **Report section** (Phase 3: 11 sessions verified, `contact-features-1khz/phase3-results.md`) with per-column counts of anchor, anchor-NaN, filled
       and NaN rows, summing to the row count.
-- [ ] **Stale outputs refused.** An up-to-date output CSV without the five
+- [x] **Stale outputs refused.** (integration test `Stale-output guard`) An up-to-date output CSV without the five
       columns raises and names `force_processing`.
-- [x] **Aggregation carries the columns,** (Phase 3: 10 sessions verified, `contact-features-1khz/phase3-results.md`; ST18-01 pending) equal to the block CSVs (test).
+- [x] **Aggregation carries the columns,** (Phase 3: 11 sessions verified, `contact-features-1khz/phase3-results.md`) equal to the block CSVs (test).
 - [x] **Tests pass:** the existing suite (1017 passed, 7 skipped on
       2026-10-02) plus the new tests (1051 passed, 7 skipped after Phase 2); no change to the review option parity
       test and to the pinned review SHA-256s.
-- [x] **Location check reported (Phase 3).** (Phase 3: 10 sessions verified, `contact-features-1khz/phase3-results.md`; ST18-01 pending); max over filled rows 14.38 mm (ST14-02), no finding. Per session: median, p99 and max
+- [x] **Location check reported (Phase 3).** (Phase 3: 11 sessions verified, `contact-features-1khz/phase3-results.md`); max over filled rows 14.38 mm (ST14-02), no finding. Per session: median, p99 and max
       distance from the filled-row `contact_location_*_1khz` to the nearest
       vertex of the RF-centred forearm. A max > 15 mm is reported as a
       finding (not a gate).
-- [ ] **Run cost.** (10 sessions: new-code overhead < 1 % measured in isolation; the 9 sessions run before a 15:41 machine-load event took −17 % vs the old reports; ST16-05's wall time is load-affected; ST18-01 pending, see `phase3-results.md`.) Stage runtime over the 11 sessions within +5 % of the
+- [x] **Run cost.** (new-code overhead ≈ 0.65 s per ~100 s block, < 1 %, timed in isolation; the 10 sessions run without the 2026-10-02 15:41 machine-load event took 7 431 s vs 8 688 s (−14 %); ST16-05's wall time is load-affected, see `phase3-results.md`.) Stage runtime over the 11 sessions within +5 % of the
       3.32 h baseline (the morph dominates; the fill is O(rows)).
 
 ## Definitions
@@ -350,7 +350,7 @@ outputs are refused; aggregation carries the columns.
 
 ### Phase 3: Recompute, verify, document (run by the orchestrator later)
 **Started:** 2026-10-02 13:54
-**Completed:** —
+**Completed:** 2026-10-03 (except the local `CLAUDE.md` note)
 **Goal:** the 11 sessions carry the columns; the checks are recorded; the docs
 are current.
 
@@ -363,12 +363,14 @@ are current.
   upstream task at `false`. Run the postprocess workflow over the 11 sessions;
   reset both flags to `false` (ruamel round-trip). Record runtime per session
   against the existing reports (total 3.32 h).
-- [ ] 3.1b ST18-01: recompute and verify after `fix/stale-forearm-reference`
-  is merged (commands in `phase3-results.md`, "Left for ST18-01").
-- [x] 3.2 (10 sessions; recorded in `contact-features-1khz/phase3-results.md`,
-  still to be summarised in the changelog under 3.3) Manual verification (Testing Plan), recorded in the changelog,
+- [x] 3.1b ST18-01: recompute and verify after `fix/stale-forearm-reference`
+  is merged (done 2026-10-03 on the merge e90ff12, corrected frame-90 forearm;
+  all checks pass, `phase3-results.md`).
+- [x] 3.2 (11 sessions; recorded in `contact-features-1khz/phase3-results.md`,
+  summarised in `docs/changelogs/contact-features-1khz.md`) Manual verification (Testing Plan), recorded in the changelog,
   including the location-to-surface metric.
-- [ ] 3.3 Documentation (Documentation Plan).
+- [x] 3.3 Documentation (Documentation Plan). (2026-10-03; the git-ignored
+  `CLAUDE.md` item is left for the main checkout, see the Documentation Plan.)
 
 **Files Modified:**
 - `docs/changelogs/contact-features-1khz.md`: new
@@ -426,43 +428,45 @@ and run with `PYTHONPATH=code/src` from the repository root.
       full CSV bytes, so they cover the new columns unchanged.
 
 ### Manual Verification (Phase 3)
-- [x] **Location to surface:** (10 sessions, `phase3-results.md`; no filled row > 15 mm) per session, the distance from each filled
+- [x] **Location to surface:** (11 sessions, `phase3-results.md`; no filled row > 15 mm) per session, the distance from each filled
       row's `(contact_location_x/y/z_1khz)` to the nearest vertex of
       `forearm_rf_centered/<session>_forearm.ply` (`cKDTree`); report median,
       p99 and max, and the same for anchors as a baseline. Max > 15 mm →
       recorded as a finding with the rows and touches concerned (not a gate).
-- [x] **Anchor copy:** (10 sessions) on the aggregated CSVs, `<name>_1khz == <name>` on
+- [x] **Anchor copy:** (11 sessions) on the aggregated CSVs, `<name>_1khz == <name>` on
       every anchor in the nerve span (read with `float_precision="round_trip"`,
       `equal_nan`).
-- [x] **Coverage:** (10 sessions) per session, rows with finite `contact_area_1khz` ==
+- [x] **Coverage:** (11 sessions) per session, rows with finite `contact_area_1khz` ==
       anchors-in-span with a value + `contact_points_is_interpolated` rows.
 - [x] **One touch plotted:** (`phase3_touch_*.png`, ST13-01 blocks 01 and 02) one single-finger and one whole-hand touch,
       `_1khz` series at 1 kHz with the 30 Hz values as markers (`savefig`).
 
 ### Edge Cases
-- [ ] Anchor without contact: area/depth copied (0 at 30 Hz), location NaN;
+- [x] Anchor without contact (Phase 3 data: location NaN on 85 893 anchors in span, copied as empty; no filled gap next to a NaN anchor, check D): area/depth copied (0 at 30 Hz), location NaN;
       no gap is filled next to it (gap rule).
-- [ ] Measured duplicate points on an anchor: irrelevant (values come from the
+- [x] Measured duplicate points on an anchor: irrelevant (values come from the
       30 Hz cells).
 - [ ] `touch_scope: any`: filled rows follow the morph, no special case.
-- [ ] Block with no filled gap: only anchors copied.
+- [x] Block with no filled gap (unit test "no gaps"): only anchors copied.
 
 ---
 
 ## Documentation Plan
 
-- [ ] `code/src/postprocessing/contact_interpolation/README.md`: section
+- [x] `code/src/postprocessing/contact_interpolation/README.md`: section
       "Contact features at 1 kHz" (definition, anchors, NaN rules, the
       location caveat, the report keys) and the outputs table.
-- [ ] `docs/changelogs/contact-features-1khz.md`: the columns, Phase 0 and the
+- [x] `docs/changelogs/contact-features-1khz.md`: the columns, Phase 0 and the
       design change, recompute statistics, the location metric, the
       reprocessing note for the analysis repository.
-- [ ] `docs/development/knowledge-base/note-spatial-alignment-pipeline.md`:
+- [x] `docs/development/knowledge-base/note-spatial-alignment-pipeline.md`:
       correct the stale C4 section (the PCA forearm comes from
       `forearm_deduped/`, stage `calibrate_pca_xyz`).
 - [ ] `CLAUDE.md` (git-ignored, local only): mention that step 6 writes the
-      `*_1khz` contact features; record the edit in the changelog.
-- [ ] Inline docstrings of the module and the stage.
+      `*_1khz` contact features; record the edit in the changelog. (Open: the
+      worktree has no copy; recorded in the changelog as left for the main
+      checkout.)
+- [x] Inline docstrings of the module and the stage (Phase 1–2).
 
 ---
 

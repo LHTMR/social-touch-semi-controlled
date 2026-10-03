@@ -1,13 +1,17 @@
 # Phase 3 results: contact features at 1 kHz (data runs and verification)
 
-**Run:** 2026-10-02 13:54 – 19:31 (ST16-05 verified at 19:35). Worktree
-`social-touch-1khz-wt`, branch `feature/contact-features-1khz` @ `0ae9337`
-(the code of 9553af6, 301e2cc, 0ae9337; **no code fix was needed**).
-**Sessions:** the 10 sessions with blocks other than ST18-01, 83 blocks.
-ST15-01 has no block (`blocks_filtered/` and `blocks_rf_centered/` empty, and
-it is excluded from the DAG): skipped. **ST18-01 skipped on purpose** (stale
-reference forearm, re-run on `fix/stale-forearm-reference`; see "Left for
-ST18-01").
+**Run:** 2026-10-02 13:54 – 19:31 (ST16-05 verified at 19:35), and ST18-01
+on 2026-10-03 01:14 – 02:04. Worktree `social-touch-1khz-wt`, branch
+`feature/contact-features-1khz`: the code of 9553af6, 301e2cc, 0ae9337 for the
+first 10 sessions, and for ST18-01 the merge e90ff12 of
+`fix/stale-forearm-reference` (test suite 1066 passed, 7 skipped). **No code
+fix was needed.**
+**Sessions:** all 11 sessions with blocks, 99 blocks. ST15-01 has no block
+(`blocks_filtered/` and `blocks_rf_centered/` empty, and it is excluded from
+the DAG): skipped. **ST18-01 runs on the corrected frame-90 reference
+forearm.** The stale-forearm fix had already re-run it through
+`aggregate_session` on 2026-10-02 (~14:30). Its backup was taken after that
+re-run, so check H compares against the corrected outputs.
 
 ## How it was run
 
@@ -34,12 +38,14 @@ ST18-01").
   `3_merged/<session>_backup_pre_1khz_20261002/`. Each copy was checked by
   sha256 / `cmp` against its source. Sizes: ST13-01 532 MB, ST13-02 886 MB,
   ST13-03 1.4 GB, ST14-01 1.4 GB, ST14-02 1.6 GB, ST14-04 280 MB, ST16-02
-  4.7 GB, ST16-03 745 MB, ST16-05 7.5 GB, ST18-04 1.1 GB (≈ 20 GB in total;
-  523 GB still free on F:). The backups are left in place.
+  4.7 GB, ST16-03 745 MB, ST16-05 7.5 GB, ST18-04 1.1 GB, and ST18-01 6.1 GB in
+  `2022-06-22_ST18-01_backup_pre_1khz_20261003/` (≈ 26 GB in total; 523 GB
+  still free on F:). The backups are left in place. ST18-01 was verified with
+  `verify_1khz.py --backup-suffix _backup_pre_1khz_20261003`.
 
 ## Checks (`scratch/verify_1khz.py`)
 
-| | Check | Result (10 sessions, 83 blocks) |
+| | Check | Result (11 sessions, 99 blocks) |
 |---|---|---|
 | A | Byte prefix: each new CSV line without its last 5 fields equals the backup line, header and line terminator included. Without its last 7 fields it equals the stage input line | 0 differing lines |
 | B | Anchor copy: on the anchors inside the nerve span, the `<f>_1khz` text equals the `<f>` text | 0 differing anchors |
@@ -77,6 +83,7 @@ How to read the columns:
 | 2022-06-17_ST16-02 | 15 | 950,896 | 28,313 (214) | 13,030 | 421,299 | 28,313, 14,855 (13,458) | 501,284, 514,742 | 1940 / 2114 | 107 | 0.87 / 5.92 / 7.22 | 0.83 / 5.91 / 7.17 | 0 | pass |
 | 2022-06-17_ST16-03 | 5 | 276,498 | 8,252 (43) | 3,923 | 126,844 | 8,252, 4,097 (4,155) | 141,402, 145,557 | 225 / 238 | 19 | 0.67 / 3.70 / 4.62 | 0.66 / 3.69 / 4.61 | 0 | pass |
 | 2022-06-17_ST16-05 | 16 | 1,296,462 | 38,877 (16) | 17,082 | 552,321 | 38,877, 23,724 (15,153) | 705,264, 720,417 | 14146 / 4626 † | 171 | 0.98 / 6.62 / 9.18 | 1.07 / 7.63 / 10.94 | 0 | pass |
+| 2022-06-22_ST18-01 ‡ | 16 | 1,267,962 | 37,981 (58) | 17,116 | 553,406 | 37,981, 24,989 (12,992) | 676,575, 689,567 | 2632 / 2898 | 165 | 0.99 / 10.58 / 13.88 | 1.16 / 11.09 / 21.21 | 0 | pass |
 | 2022-06-22_ST18-04 | 7 | 404,698 | 12,073 (68) | 4,713 | 152,393 | 12,073, 5,455 (6,618) | 240,232, 246,850 | 317 / 352 | 26 | 0.75 / 2.51 / 3.56 | 0.75 / 2.77 / 23.79 | 0 | pass |
 
 † **The ST16-05 runtime cannot be compared with the old run.** A CPU-heavy
@@ -87,15 +94,19 @@ blocks were 4.1–6.1× slower than before (block 04: 4412 s vs 1085 s; block 08
 finished at 15:31. All sessions also shared the machine with the ST18-01
 re-run in the main checkout.
 
-**Totals (10 sessions):** 5,530,375 rows; 164,834 anchors in span (1,077
-outside the span, empty by design); 73,166 gaps; **2,365,700 filled rows** per
-column; 91,933 anchors with a location value.
+‡ **ST18-01 runs on the corrected frame-90 reference forearm.** The "old"
+runtime is the post-fix run of 2026-10-02. The CPU load had ended by then
+(no `bf6` process).
+
+**Totals (11 sessions):** 6,798,337 rows; 202,815 anchors in span (1,135
+outside the span, empty by design); 90,282 gaps; **2,919,106 filled rows** per
+column; 116,922 anchors with a location value.
 
 **Run cost.** Success criterion: within +5 % of the baseline.
 
-- The 9 sessions that finished before 15:41 took 4,799 s, against 5,790 s for
-  the same sessions in the old run (−17 %). The old runs had their own load
-  noise.
+- The 10 sessions run without the 15:41 load (the 9 that finished before it,
+  plus ST18-01) took 7,431 s, against 8,688 s for the same sessions in the old
+  runs (−14 %). The old runs had their own load noise.
 - The new code alone, timed on ST13-01 block 02 (104,866 rows): feature read
   0.25 s + fill 0.05 s + cells 0.34 s ≈ 0.65 s, against a block of about
   100 s. That is under 1 %.
@@ -106,13 +117,13 @@ from the machine load, not from the code.
 ## Findings
 
 - **F1: no interpolated location is more than 15 mm off the surface.**
-  - Filled rows: max 14.38 mm (ST14-02); every other session ≤ 9.18 mm. Medians
-    are 0.67–1.13 mm and p99 2.51–6.62 mm, close to the anchors' own 30 Hz
-    locations.
-  - The measured 30 Hz anchor locations exceed 15 mm in two sessions (20.18 mm
-    in ST14-02, 23.79 mm in ST18-04). That comes from the measured location
-    upstream, not from the interpolation: in both sessions the filled rows stay
-    below the anchors' own maximum.
+  - Filled rows: max 14.38 mm (ST14-02) and 13.88 mm (ST18-01); every other
+    session ≤ 9.18 mm. Medians are 0.67–1.13 mm and p99 2.51–10.58 mm, close
+    to the anchors' own 30 Hz locations.
+  - The measured 30 Hz anchor locations exceed 15 mm in three sessions
+    (20.18 mm in ST14-02, 21.21 mm in ST18-01, 23.79 mm in ST18-04). That comes
+    from the measured location upstream, not from the interpolation: in all
+    three the filled rows stay below the anchors' own maximum.
   - Recorded only; no action.
 - **F2: `aggregate_session` parses floats with pandas' default parser.** This
   predates this plan.
@@ -160,21 +171,14 @@ outside the touch keep their copied value.
   off-surface rows and touches when there are any.
 - `scratch/runtimes.json`: wall times of the driver and aggregate calls.
 
-## Left for ST18-01
+## ST18-01
 
-1. Merge `fix/stale-forearm-reference` and re-run ST18-01 through step 5.
-2. Back up its `blocks_contact_interpolated/` and its aggregate to
-   `2022-06-22_ST18-01_backup_pre_1khz_<date>`.
-3. Run and verify:
+Done on 2026-10-03, after the merge of `fix/stale-forearm-reference` (e90ff12):
 
-```
-PYTHONIOENCODING=utf-8 PYTHONPATH="<wt>/code/src;<wt>/code/scripts" python scratch/run_phase3.py --session 2022-06-22_ST18-01 --aggregate
-PYTHONIOENCODING=utf-8 PYTHONPATH="<wt>/code/src" python scratch/verify_1khz.py --session 2022-06-22_ST18-01 --aggregate --json scratch/verify_2022-06-22_ST18-01.json
-```
-
-**Caution on the backup timing:** check H compares against the backup. If the
-forearm fix changes ST18-01's step-5 inputs, take the backup **after** the
-fix's own re-run of `interpolate_contacts_on_forearm`. Otherwise the gap counts
-and parquets differ for a legitimate reason and H fails.
-
-Old ST18-01 stage time: 1,854 s.
+1. Backup to `2022-06-22_ST18-01_backup_pre_1khz_20261003/` (6.1 GB, sha256
+   checked).
+2. `run_phase3.py --session 2022-06-22_ST18-01 --aggregate`: stage 2632 s,
+   aggregate 165 s.
+3. `verify_1khz.py --session 2022-06-22_ST18-01 --aggregate --backup-suffix
+   _backup_pre_1khz_20261003`: all checks pass. Every parquet (16 blocks plus
+   the session parquet) is byte-identical to the post-fix backup.
