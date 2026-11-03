@@ -1,3 +1,4 @@
 
 from .compute_somatosensory_characteristics import compute_somatosensory_characteristics
+from .label_contact_groups import label_contact_groups
 from .view_somatosensory_3d_scene import view_somatosensory_3d_scene, build_somatosensory_scene_factory

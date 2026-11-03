@@ -132,6 +132,18 @@ tasks:
     # Requires forearm validation and 3D hand data
     depends_on: [validate_forearm_extraction, generate_3d_hand_in_motion]
 
+  # Stores one contact group ID per contact point of the CSV above, in a new
+  # file. Nothing depends on it, so it never makes a later stage stale. Both
+  # options are required and must equal interpolate_contacts_on_forearm's in
+  # postprocess_workflow_kinect_auto_dag.yaml (a test checks).
+  label_contact_groups:
+    enabled: true
+    options:
+      force_processing: false
+      cluster_eps_mm: 4.0       # contact points closer than this join one patch
+      min_cluster_size: 3       # smaller patches are absorbed into their nearest neighbour
+    depends_on: [compute_somatosensory_characteristics]
+
   find_single_touches:
     enabled: true
     options:
