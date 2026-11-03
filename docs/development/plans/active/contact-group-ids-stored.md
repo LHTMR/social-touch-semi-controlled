@@ -2,7 +2,7 @@
 
 **Created:** 2026-11-03
 **Author:** Basil Duvernoy
-**Status:** Draft: awaiting Basil's review of the agent's understanding page (Phase 0)
+**Status:** Phases 1 and 2 implemented without the Phase 0 page, by Basil's instruction of 2026-11-03; the working proposals were used and remain his to change. Phase 3 run and Phase 4 check pending
 **Base Branch:** `feature/contact-features-1khz` at `f479fe6` (verify first, see "Which code made the data")
 **Branch:** `feature/contact-group-ids`, merged into `feature/contact-depth-fixed-direction` before the shared rerun (working proposal, tab 7)
 **Depends on:** `docs/development/plans/pending/contact-depth-along-fixed-direction.md`. Read it first. Its rerun is the one this plan shares.
