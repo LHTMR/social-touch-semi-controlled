@@ -406,9 +406,8 @@ def label_contact_groups_flow(
     min_cluster_size: int,
     force_processing: bool = False
 ) -> Path:
-    # Same path arithmetic as compute_somatosensory_characteristics_flow, so
-    # this task can run while that one is disabled. A disabled parent leaves
-    # the CSV in place; a missing CSV raises in the task.
+    # Same path arithmetic as compute_somatosensory_characteristics_flow. A
+    # missing CSV raises in the task.
     print(f"[{output_dir.name}] Labelling contact groups...")
     name_baseline = Path(current_video_filename).stem
     return label_contact_groups(
