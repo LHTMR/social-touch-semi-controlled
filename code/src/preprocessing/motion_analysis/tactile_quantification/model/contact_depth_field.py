@@ -102,6 +102,11 @@ class ContactDepthFrame:
             triangles, in square millimetres.
         mean_location: ``(3,)`` float64 mean of the contacting triangle
             centroids, in millimetres.
+        depth_along_normal_mm: ``(N,)`` float64 depth of each contact-patch vertex
+            along the scan's mean normal (``directional_contact_depth``),
+            index-aligned with :attr:`points`, ``NaN`` = no value.  ``None`` when
+            the producer did not compute it; :func:`signed_contact_depth_mm` never
+            does, as it only defines the patch.
     """
 
     frame_index: Optional[int]
@@ -111,6 +116,7 @@ class ContactDepthFrame:
     normals: np.ndarray
     total_area_mm2: float
     mean_location: np.ndarray
+    depth_along_normal_mm: Optional[np.ndarray] = None
 
     @property
     def max_penetration_depth_mm(self) -> float:

@@ -16,9 +16,11 @@ Two families:
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
+
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -850,7 +852,85 @@ def _write_v1_file(path: Path, *, metadata_overrides=None) -> Path:
 
 def test_schema_version_is_two_and_one_is_still_supported():
     assert SCHEMA_VERSION == "2"
-    assert SUPPORTED_SCHEMA_VERSIONS == frozenset({"1", "2"})
+    assert SUPPORTED_SCHEMA_VERSIONS == frozenset({"1", "2", "3"})
+
+
+def _along_normal_series():
+    return [
+        replace(frame, depth_along_normal_mm=np.full(len(frame.points), 2.5 + i))
+        for i, frame in enumerate(_sample_series())
+    ]
+
+
+def test_depth_along_normal_round_trips_only_on_request(tmp_path):
+    out = tmp_path / "field.parquet"
+    series = _along_normal_series()
+    series[0].depth_along_normal_mm[0] = np.nan
+    write_contact_depth_field(series, out, source_recording="rec")
+
+    wide, metadata = read_contact_depth_field(out, include_depth_along_normal=True)
+    assert metadata["schema_version"] == "3"
+    assert list(wide.columns) == [*COLUMN_DTYPES, "depth_along_normal_mm"]
+    np.testing.assert_array_equal(
+        wide["depth_along_normal_mm"], np.concatenate([f.depth_along_normal_mm for f in series])
+    )
+    assert np.isnan(wide["depth_along_normal_mm"].iloc[0])
+
+    narrow, metadata = read_contact_depth_field(out)
+    assert list(narrow.columns) == list(COLUMN_DTYPES)
+    assert metadata["schema_version"] == SCHEMA_VERSION
+    # What a later stage writes from it is an ordinary version 2 file.
+    again = tmp_path / "again.parquet"
+    write_contact_depth_field_table(narrow, again, metadata=metadata)
+    assert read_contact_depth_field(again)[1]["schema_version"] == SCHEMA_VERSION
+
+
+def test_existing_columns_do_not_change_with_depth_along_normal(tmp_path):
+    plain, wide = tmp_path / "plain.parquet", tmp_path / "wide.parquet"
+    write_contact_depth_field(_sample_series(), plain, source_recording="rec")
+    write_contact_depth_field(_along_normal_series(), wide, source_recording="rec")
+    pd.testing.assert_frame_equal(read_contact_depth_field(plain)[0], read_contact_depth_field(wide)[0])
+
+
+def test_depth_along_normal_on_some_frames_only_is_refused(tmp_path):
+    series = _along_normal_series()
+    series[0] = replace(series[0], depth_along_normal_mm=None)
+    with pytest.raises(ValueError, match="carry"):
+        write_contact_depth_field(series, tmp_path / "f.parquet", source_recording="rec")
+
+
+def test_misaligned_depth_along_normal_is_refused(tmp_path):
+    series = _along_normal_series()
+    series[0] = replace(series[0], depth_along_normal_mm=np.zeros(len(series[0].points) + 1))
+    with pytest.raises(ValueError, match="depth_along_normal_mm"):
+        write_contact_depth_field(series, tmp_path / "f.parquet", source_recording="rec")
+
+
+def test_asking_for_depth_along_normal_on_a_file_without_it_raises(tmp_path):
+    out = tmp_path / "field.parquet"
+    write_contact_depth_field(_sample_series(), out, source_recording="rec")
+    with pytest.raises(ValueError, match="depth_along_normal_mm"):
+        read_contact_depth_field(out, include_depth_along_normal=True)
+
+
+def test_table_writer_refuses_version_three(tmp_path):
+    out = tmp_path / "field.parquet"
+    write_contact_depth_field(_sample_series(), out, source_recording="rec")
+    table, metadata = read_contact_depth_field(out)
+    metadata["schema_version"] = "3"
+    with pytest.raises(ValueError, match="only the frame"):
+        write_contact_depth_field_table(table, tmp_path / "again.parquet", metadata=metadata)
+
+
+def test_a_file_declaring_version_three_without_the_column_is_refused(tmp_path):
+    out = tmp_path / "field.parquet"
+    write_contact_depth_field(_sample_series(), out, source_recording="rec")
+    table = pq.read_table(out)
+    bumped = table.replace_schema_metadata({**table.schema.metadata, b"schema_version": b"3"})
+    lying = tmp_path / "lying.parquet"
+    pq.write_table(bumped, lying)
+    with pytest.raises(ValueError, match="only version"):
+        read_contact_depth_field(lying)
 
 
 def test_a_v1_file_still_reads(tmp_path):

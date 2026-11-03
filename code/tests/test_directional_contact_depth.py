@@ -22,6 +22,7 @@ from preprocessing.motion_analysis.tactile_quantification.model.directional_cont
     depth_along_direction_mm,
     forearm_mean_normal,
     implausible_geometry_reasons,
+    forearm_vertices_in_line_with_hand,
     max_vertex_step_mm,
 )
 
@@ -281,6 +282,16 @@ def test_fully_sunk_finger_has_no_patch_but_its_line_reports_under_skin(c):
         vertex_step_mm=None,
     )
     assert REASON_FINGER_UNDER_SKIN in reasons
+
+
+def test_vertices_in_line_with_a_hand_wholly_behind_the_skin():
+    # No skin vertex lies inside this hand's axis-aligned box, and some still lie over it.
+    finger = _box((-5, 5), (-5, 5), (SKIN_Z - 30, SKIN_Z - 20))
+    skin = np.asarray(_skin_mesh().vertices)
+    in_line = forearm_vertices_in_line_with_hand(skin, np.asarray(finger.vertices), UP)
+    assert 0 < len(in_line) < len(skin)
+    np.testing.assert_array_less(np.abs(in_line[:, :2]).max(axis=0), 7.1 + 1e-9)
+    assert (np.sqrt((in_line[:, :2] ** 2).sum(axis=1)) <= np.sqrt(50.0) + 1e-9).all()
 
 
 def test_shallow_finger_and_thumb_far_behind_ignores_the_thumb():

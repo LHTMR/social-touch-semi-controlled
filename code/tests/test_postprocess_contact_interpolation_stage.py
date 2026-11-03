@@ -189,13 +189,14 @@ def build_block(directory: Path, *, session="S", block="01", lead=3, tail=2,
         "single_touch_id": single_touch_id,
     })
     if feature_columns:
-        features = np.full((n_rows, 5), np.nan)
+        features = np.full((n_rows, 6), np.nan)
         for k, points in enumerate(ANCHORS):
             features[lead + k * (ROWS_PER_GAP + 1)] = anchor_features(
                 k, [vertices[vid(*p)] for p in points])
         frame["contact_depth"] = features[:, 1]
         for j, name in ((0, "contact_area"), (2, "contact_location_x"),
-                        (3, "contact_location_y"), (4, "contact_location_z")):
+                        (3, "contact_location_y"), (4, "contact_location_z"),
+                        (5, "contact_depth_along_normal")):
             frame[name] = features[:, j]
     stem = f"{session}_semicontrolled_block-order-{block}"
     csv = directory / f"{stem}_merged_data_pca-xyz.csv"
@@ -221,11 +222,11 @@ def build_block(directory: Path, *, session="S", block="01", lead=3, tail=2,
 
 
 def anchor_features(k: int, coords) -> np.ndarray:
-    """30 Hz (area, depth, x, y, z) of anchor ``k``: as on real data, area and depth 0
+    """30 Hz (area, depth, x, y, z, depth along normal) of anchor ``k``: as on real data, area and depth 0
     and no location without contact; awkward floats otherwise (bitwise checks)."""
     if not len(coords):
-        return np.array([0.0, 0.0, np.nan, np.nan, np.nan])
-    return np.r_[1.1 * len(coords) + k / 3.0, 0.5 + k / 7.0, np.mean(coords, axis=0)]
+        return np.array([0.0, 0.0, np.nan, np.nan, np.nan, 0.0])
+    return np.r_[1.1 * len(coords) + k / 3.0, 0.5 + k / 7.0, np.mean(coords, axis=0), 0.7 + k / 9.0]
 
 
 def _surface(vertices):
@@ -274,7 +275,7 @@ def test_stage_csv_is_the_input_plus_the_flag_and_touch_columns(tmp_path):
                                       *FEATURE_1KHZ_COLUMNS])
         else:
             flag, touch, *features = added.split(",")
-            assert flag in ("True", "False") and touch.isdigit() and len(features) == 5
+            assert flag in ("True", "False") and touch.isdigit() and len(features) == len(FEATURE_1KHZ_COLUMNS)
         assert out.endswith(src[len(body):])  # same terminator
 
     written = pd.read_csv(outputs.csv, dtype={"contact_points": object})
@@ -341,11 +342,11 @@ def test_stage_writes_the_1khz_contact_features(tmp_path, block_kwargs):
 
 
 def test_stage_csv_prefix_is_the_input_plus_the_two_stage_columns(tmp_path):
-    """Stripping the 5 feature fields leaves the input line + the two stage fields."""
+    """Stripping the feature fields leaves the input line + the two stage fields."""
     csv, _, _, _, outputs, _ = run_stage(tmp_path)
     for src, out in zip(csv.read_bytes().decode("utf-8").splitlines(),
                         outputs.csv.read_bytes().decode("utf-8").splitlines()):
-        stripped = out.rsplit(",", 5)[0]
+        stripped = out.rsplit(",", len(FEATURE_1KHZ_COLUMNS))[0]
         assert stripped.rsplit(",", 2)[0] == src
 
 
@@ -359,6 +360,31 @@ def test_touch_boundary_gaps_get_no_1khz_features(tmp_path):
     assert boundary and counts.touch_boundary > 0
     for k in boundary:
         assert written.loc[rows[k] + 1:rows[k + 1] - 1, list(FEATURE_1KHZ_COLUMNS)].isna().all().all()
+
+
+def test_empty_depth_along_normal_stays_empty_across_its_gaps(tmp_path):
+    # A contact frame whose lines all have no value: never filled, and it must not stop
+    # the block. Anchor 3 bounds two filled gaps (frames 22-23-24).
+    csv, parquet, ply, vertices = build_block(tmp_path / "in")
+    anchors = np.flatnonzero(pd.read_csv(csv)["frame_index"].notna().to_numpy())
+    anchor = int(anchors[3])
+    _rewrite_cell(csv, anchor, "contact_depth_along_normal", np.nan)
+    outputs = _outputs(csv, parquet, tmp_path / "out")
+    interpolate_block_on_forearm(csv, parquet, ply, _surface(vertices), PARAMS, outputs,
+                                 session="S", block="block-order-01")
+    written = pd.read_csv(outputs.csv, usecols=["contact_points_is_interpolated",
+                                                "contact_depth_along_normal_1khz", "contact_depth_1khz"])
+    new_depth = written["contact_depth_along_normal_1khz"]
+    flagged = written["contact_points_is_interpolated"].to_numpy().astype(bool)
+    assert flagged[anchor - 1] and flagged[anchor + 1]
+    assert np.isnan(new_depth.iloc[anchor - 1]) and np.isnan(new_depth.iloc[anchor])
+    assert np.isnan(new_depth.iloc[anchor + 1])
+    assert np.isfinite(written["contact_depth_1khz"].to_numpy()[flagged]).all()
+    assert new_depth.to_numpy()[flagged].size > int(np.isnan(new_depth.to_numpy()[flagged]).sum()) > 0
+    rows = json.loads(outputs.report.read_text())["contact_features_1khz"]["rows"]
+    entry = rows["contact_depth_along_normal_1khz"]
+    assert entry["anchor_nan"] >= 1
+    assert entry["filled"] == int(np.isfinite(new_depth.to_numpy()[flagged]).sum())
 
 
 def test_report_counts_the_1khz_contact_feature_rows(tmp_path):
@@ -432,7 +458,7 @@ def test_driver_refuses_up_to_date_outputs_without_the_1khz_columns(tmp_path):
                                                force_processing=False)
     driver.interpolate_contacts_on_forearm([csv], ply, out_dir, **run, force_processing=True)
     header = out_csv.read_text(encoding="utf-8").splitlines()[0].split(",")
-    assert header[-5:] == list(FEATURE_1KHZ_COLUMNS)
+    assert header[-len(FEATURE_1KHZ_COLUMNS):] == list(FEATURE_1KHZ_COLUMNS)
     driver.interpolate_contacts_on_forearm([csv], ply, out_dir, **run,
                                            force_processing=False)  # current: skipped quietly
 

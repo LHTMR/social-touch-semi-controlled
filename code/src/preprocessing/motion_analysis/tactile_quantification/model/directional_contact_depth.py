@@ -64,6 +64,7 @@ __all__ = [
     "DirectionalDepth",
     "depth_along_direction_mm",
     "forearm_mean_normal",
+    "forearm_vertices_in_line_with_hand",
     "implausible_geometry_reasons",
     "max_vertex_step_mm",
 ]
@@ -256,7 +257,7 @@ def depth_along_direction_mm(
     )
     ray = -direction
     rays = np.hstack([points, np.tile(ray, (len(points), 1))]).astype(np.float32)
-    hits = scene.list_intersections(o3d.core.Tensor.from_numpy(rays))
+    hits = scene.list_intersections(o3d.core.Tensor.from_numpy(rays), nthreads=1)
     ray_ids = hits["ray_ids"].numpy().astype(np.int64)
     t_hit = hits["t_hit"].numpy().astype(np.float64)
     primitive_ids = hits["primitive_ids"].numpy().astype(np.int64)
@@ -294,6 +295,26 @@ def depth_along_direction_mm(
         n_incomplete=int(n_incomplete),
         hand_top_behind_skin_mm=float(first_entry[deepest]),
     )
+
+
+def forearm_vertices_in_line_with_hand(
+    forearm_vertices: np.ndarray, hand_vertices: np.ndarray, direction: np.ndarray
+) -> np.ndarray:
+    """Return the forearm vertices whose line along ``direction`` can meet the hand.
+
+    Those within the hand's largest sideways reach from its centre, seen along
+    ``direction``.  An axis-aligned box of the hand would not do: a hand wholly
+    behind the skin has no forearm vertex inside its box.
+    """
+    centre = hand_vertices.mean(axis=0)
+
+    def sideways_squared(points: np.ndarray) -> np.ndarray:
+        relative = points - centre
+        along = (relative * direction).sum(axis=1, keepdims=True)
+        sideways = relative - along * direction
+        return (sideways * sideways).sum(axis=1)
+
+    return forearm_vertices[sideways_squared(forearm_vertices) <= sideways_squared(hand_vertices).max()]
 
 
 def max_vertex_step_mm(previous_vertices: np.ndarray, vertices: np.ndarray) -> float:

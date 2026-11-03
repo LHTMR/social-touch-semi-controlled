@@ -111,9 +111,11 @@ IS_INTERPOLATED_COL = f"{CONTACT_COL}_is_interpolated"
 IN_VALID_TOUCH_COL = "in_valid_touch"  # Decision 54
 SOURCE_COMMIT = "e4c2649"  # tip of Haonan's origin/dev-haonan-interpolate-contact-point
 # The 30 Hz contact features carried to the 1 kHz rows (plan contact-features-1khz,
-# decision L1: these five, by name; not an option).
+# decision L1: these, by name; not an option). The sixth, contact_depth_along_normal,
+# was added under plan contact-depth-along-fixed-direction, as Basil approved.
+DEPTH_ALONG_NORMAL_COLUMN = "contact_depth_along_normal"
 FEATURE_SOURCE_COLUMNS = ("contact_area", "contact_depth", "contact_location_x",
-                          "contact_location_y", "contact_location_z")
+                          "contact_location_y", "contact_location_z", DEPTH_ALONG_NORMAL_COLUMN)
 FEATURE_1KHZ_SUFFIX = "_1khz"
 FEATURE_1KHZ_COLUMNS = tuple(f"{name}{FEATURE_1KHZ_SUFFIX}" for name in FEATURE_SOURCE_COLUMNS)
 
@@ -307,7 +309,11 @@ def fill_contact_features_1khz(source_cells: np.ndarray, anchor_rows: np.ndarray
     fractions = [np.asarray(gap_fractions(int(r1 - r0 - 1)), dtype=np.float64)
                  for r0, r1 in np.asarray(gaps, dtype=np.int64).reshape(-1, 2).tolist()]
     try:
-        return fill_gaps_linearly(len(source_cells), anchor_rows, anchor_values, gaps, fractions)
+        # A contact frame whose lines all have no value holds an empty new depth. Its
+        # gaps stay empty in that one column; every other column still needs both ends.
+        return fill_gaps_linearly(
+            len(source_cells), anchor_rows, anchor_values, gaps, fractions,
+            nan_columns=(FEATURE_SOURCE_COLUMNS.index(DEPTH_ALONG_NORMAL_COLUMN),))
     except ValueError as exc:
         raise ValueError(f"{source}: 1 kHz contact features: {exc}") from exc
 
@@ -326,7 +332,7 @@ def contact_feature_1khz_cells(fill: LinearGapFill, source_cells: np.ndarray) ->
     cells = np.full((n_rows, n_columns), "", dtype=object)
     cells[fill.is_anchor] = source_cells[fill.is_anchor]
     filled = fill.values[fill.is_filled]
-    cells[fill.is_filled] = np.array([repr(v) for v in filled.ravel().tolist()],
+    cells[fill.is_filled] = np.array([repr(v) if v == v else "" for v in filled.ravel().tolist()],
                                      dtype=object).reshape(filled.shape)
     return {name: cells[:, j].tolist() for j, name in enumerate(FEATURE_1KHZ_COLUMNS)}
 
@@ -343,7 +349,7 @@ def contact_feature_1khz_counts(fill: LinearGapFill) -> dict:
         nan = np.isnan(fill.values[:, j])
         entry = {"anchor": int((fill.is_anchor & ~nan).sum()),
                  "anchor_nan": int((fill.is_anchor & nan).sum()),
-                 "filled": int(fill.is_filled.sum()),
+                 "filled": int((fill.is_filled & ~nan).sum()),
                  "nan": int(nan.sum())}
         if entry["anchor"] + entry["filled"] + entry["nan"] != n_rows:
             raise RuntimeError(f"{name}: row counts {entry} do not add up to {n_rows} rows")
@@ -707,7 +713,9 @@ def interpolate_block_on_forearm(
         if not np.array_equal(feature_fill.is_filled, is_interpolated):
             raise RuntimeError(f"{source}: the rows filled with 1 kHz contact features differ "
                                "from the rows flagged interpolated")
-        if not np.isfinite(feature_fill.values[feature_fill.is_filled]).all():
+        required_columns = [j for j, name in enumerate(FEATURE_SOURCE_COLUMNS)
+                            if name != DEPTH_ALONG_NORMAL_COLUMN]
+        if not np.isfinite(feature_fill.values[feature_fill.is_filled][:, required_columns]).all():
             raise RuntimeError(f"{source}: a filled 1 kHz contact feature is not finite")
         counts = run.finish()
         metadata = build_block_metadata(

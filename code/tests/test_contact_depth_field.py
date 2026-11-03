@@ -637,11 +637,22 @@ def _pose_sweep(n_frames: int = 40, seed: int = 20260812):
 
 
 @_needs_processor
+def _facing_camera(mesh):
+    """The plate wound towards the camera at the origin, as a real scan is.
+
+    The processor refuses a scan whose mean normal faces away (it reads depth along
+    it).  Flipping changes no signed distance, as the scene is built from the hand.
+    """
+    mesh.triangles = o3d.utility.Vector3iVector(np.asarray(mesh.triangles)[:, ::-1])
+    mesh.compute_vertex_normals()
+    return mesh
+
+
 def test_refactored_processor_reproduces_the_legacy_algorithm_bit_identically():
     """Every CSV field, every frame — not a spot check on depth alone."""
     from preprocessing.forearm_extraction import serialize_contact_points
 
-    forearm = _planar_grid_mesh(half_extent_mm=60.0, divisions=24, z_mm=90.0)
+    forearm = _facing_camera(_planar_grid_mesh(half_extent_mm=60.0, divisions=24, z_mm=90.0))
     processor = _PROCESSOR_CLS(reference_geometry=forearm)
 
     contacting_frames = 0
@@ -655,7 +666,14 @@ def test_refactored_processor_reproduces_the_legacy_algorithm_bit_identically():
             current_mesh=hand, frame_index=index, time_s=index / 30.0
         )
 
-        assert set(actual_quantities) == set(expected_quantities)
+        # The new columns come on top; every historical one stays bit-identical below.
+        assert set(actual_quantities) - {
+            "contact_depth_along_normal",
+            "contact_depth_along_normal_no_value_count",
+            "contact_depth_along_normal_incomplete_count",
+            "implausible_geometry",
+            "implausible_geometry_reasons",
+        } == set(expected_quantities)
         for key, expected in expected_quantities.items():
             actual = actual_quantities[key]
             if isinstance(expected, float) and np.isnan(expected):
@@ -685,7 +703,7 @@ def test_refactored_processor_reproduces_the_legacy_algorithm_bit_identically():
 @_needs_processor
 def test_max_abs_field_equals_the_processor_scalar_bit_identically():
     """The critical invariant, stated directly on the two quantities."""
-    forearm = _planar_grid_mesh(half_extent_mm=60.0, divisions=24, z_mm=90.0)
+    forearm = _facing_camera(_planar_grid_mesh(half_extent_mm=60.0, divisions=24, z_mm=90.0))
     processor = _PROCESSOR_CLS(reference_geometry=forearm)
 
     checked = 0
@@ -720,8 +738,67 @@ def test_max_abs_field_equals_the_processor_scalar_bit_identically():
 
 
 @_needs_processor
+@_needs_processor
+def test_processor_refuses_a_scan_facing_away_from_the_camera():
+    with pytest.raises(ValueError, match="does not face the camera"):
+        _PROCESSOR_CLS(reference_geometry=_planar_grid_mesh(half_extent_mm=20.0, divisions=4, z_mm=90.0))
+
+
+@_needs_processor
+def test_processor_adds_depth_along_normal_and_leaves_the_rest_alone():
+    # Skin at z = 90, facing the camera, so lines run towards +z, behind the skin.
+    forearm = _facing_camera(_planar_grid_mesh(half_extent_mm=40.0, divisions=20, z_mm=90.0))
+    processor = _PROCESSOR_CLS(reference_geometry=forearm)
+    # A sphere from z = 86 to z = 106: 16 mm past the skin on its axis, while the
+    # nearest surface is never further than 10 - 2 = 8 mm from a skin vertex... on axis.
+    hand = _sphere_mesh(10.0, (0.0, 0.0, 96.0))
+    row, _, frame = processor.process_single_frame(hand, 7, 0.25)
+
+    assert row["contact_depth"] == frame.max_penetration_depth_mm
+    assert row["contact_depth"] < 8.01
+    assert row["contact_depth_along_normal"] == pytest.approx(16.0, abs=0.05)
+    assert frame.depth_along_normal_mm.shape == frame.signed_depth_mm.shape
+    centre = np.flatnonzero((np.abs(frame.points[:, :2]) < 1e-9).all(axis=1))
+    assert frame.depth_along_normal_mm[centre[0]] == pytest.approx(16.0, abs=0.05)
+    assert row["contact_depth_along_normal_no_value_count"] == 0
+    assert row["contact_depth_along_normal_incomplete_count"] == 0
+    assert (row["implausible_geometry"], row["implausible_geometry_reasons"]) == (0, "")
+
+
+@_needs_processor
+def test_flagged_frames_keep_their_values():
+    forearm = _facing_camera(_planar_grid_mesh(half_extent_mm=60.0, divisions=20, z_mm=90.0))
+    processor = _PROCESSOR_CLS(reference_geometry=forearm)
+    hand = _sphere_mesh(50.0, (0.0, 0.0, 130.0))  # z from 80 to 180: 90 mm past the skin
+    previous = np.asarray(hand.vertices) - np.array([30.0, 0.0, 0.0])
+    row, _, frame = processor.process_single_frame(hand, 1, 0.0, previous_hand_vertices=previous)
+    assert row["contact_depth_along_normal"] == pytest.approx(90.0, abs=0.1)
+    assert row["implausible_geometry"] == 1
+    assert row["implausible_geometry_reasons"] == "pose_jump;depth_past_limit"
+
+
+@_needs_processor
+def test_fully_sunk_finger_is_unmeasured_and_flagged():
+    forearm = _facing_camera(_planar_grid_mesh(half_extent_mm=40.0, divisions=20, z_mm=90.0))
+    processor = _PROCESSOR_CLS(reference_geometry=forearm)
+    hand = _sphere_mesh(5.0, (0.0, 0.0, 110.0))  # z from 105 to 115: 15 mm behind the skin
+    row, _, frame = processor.process_single_frame(hand, 1, 0.0)
+    assert frame is None
+    assert (row["contact_detected"], row["contact_depth"], row["contact_depth_along_normal"]) == (0, 0.0, 0.0)
+    assert row["implausible_geometry_reasons"] == "finger_under_skin"
+
+
+@_needs_processor
+def test_no_contact_structure_holds_the_new_columns():
+    forearm = _facing_camera(_planar_grid_mesh(half_extent_mm=20.0, divisions=4, z_mm=90.0))
+    row, _ = _PROCESSOR_CLS(reference_geometry=forearm).empty_structure()
+    assert row["contact_depth_along_normal"] == 0.0
+    assert row["implausible_geometry"] == 0
+    assert row["implausible_geometry_reasons"] == ""
+
+
 def test_processor_refuses_an_absent_hand_pose():
-    forearm = _planar_grid_mesh(half_extent_mm=20.0, divisions=4, z_mm=90.0)
+    forearm = _facing_camera(_planar_grid_mesh(half_extent_mm=20.0, divisions=4, z_mm=90.0))
     processor = _PROCESSOR_CLS(reference_geometry=forearm)
 
     with pytest.raises(ValueError, match="absent"):
@@ -735,7 +812,7 @@ def test_processor_refuses_an_absent_hand_pose():
 
 def _controller_over_the_sweep():
     """Run the real controller over the deterministic pose sweep."""
-    forearm = _planar_grid_mesh(half_extent_mm=60.0, divisions=24, z_mm=90.0)
+    forearm = _facing_camera(_planar_grid_mesh(half_extent_mm=60.0, divisions=24, z_mm=90.0))
     hands = list(_pose_sweep())
     timestamps = [index / 30.0 for index in range(len(hands))]
     controller = _CONTROLLER_CLS(

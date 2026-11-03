@@ -16,6 +16,17 @@ column                dtype      meaning
 ``vertex_id``         int32      *optional*; row index into the reference PLY
 ====================  =========  ===============================================
 
+Depth along the mean normal (schema version 3)
+----------------------------------------------
+A file written by the producing path from frames carrying
+``depth_along_normal_mm`` has one more column after the six,
+``depth_along_normal_mm`` (float64, ``NaN`` = no value, positive magnitude,
+see ``model/directional_contact_depth.py``), and declares schema version ``"3"``.
+Only the preprocessing sidecar holds it.  :func:`read_contact_depth_field`
+returns it only when asked; by default it returns the file as the version 2 table
+every later stage expects, so those stages, their strict layouts and their output
+files are unchanged and the column stops at the first stage after preprocessing.
+
 Exactly **two** column layouts are legal: the six required columns in the order
 above, and those six followed by ``vertex_id``.  Nothing else — not an extra
 column, not a permutation.  The exactness is the feature: a table that grew a
@@ -161,6 +172,8 @@ __all__ = [
     "COORDINATE_SPACE_KINECT_1",
     "COORDINATE_SPACE_PCA_CALIBRATED",
     "COORDINATE_SPACE_RF_CENTERED",
+    "DEPTH_ALONG_NORMAL_COLUMN",
+    "DEPTH_ALONG_NORMAL_SCHEMA_VERSION",
     "OPTIONAL_COLUMN_DTYPES",
     "PRODUCED_BY",
     "REFERENCE_PLY_METADATA_KEYS",
@@ -190,7 +203,15 @@ SCHEMA_VERSION: str = "2"
 #: being decoded on a guess.  ``"1"`` stays in the set indefinitely: the
 #: Space-1 artifacts already on disk are v1 files, and this reader is the only
 #: way anything in the pipeline opens them.
-SUPPORTED_SCHEMA_VERSIONS: frozenset = frozenset({"1", "2"})
+SUPPORTED_SCHEMA_VERSIONS: frozenset = frozenset({"1", "2", "3"})
+
+#: Declared only by a file holding :data:`DEPTH_ALONG_NORMAL_COLUMN`, which only the
+#: frame writer produces.  The table writer refuses it: its layouts have no such
+#: column, and the reader hands later stages this file's version 2 view.
+DEPTH_ALONG_NORMAL_SCHEMA_VERSION: str = "3"
+
+#: Depth per contact vertex along the scan's mean normal.
+DEPTH_ALONG_NORMAL_COLUMN: str = "depth_along_normal_mm"
 
 #: Versions whose column set includes :data:`VERTEX_ID_COLUMN`.  Writing the
 #: column under any other version would stamp a file whose declared schema
@@ -478,6 +499,12 @@ def _validate_supplied_metadata(
         )
 
     version = metadata["schema_version"]
+    if version == DEPTH_ALONG_NORMAL_SCHEMA_VERSION:
+        raise ValueError(
+            f"metadata declares schema_version={version!r}, which only the frame "
+            f"writer may write: it promises a {DEPTH_ALONG_NORMAL_COLUMN!r} column "
+            "this writer's layouts do not have."
+        )
     if version not in SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError(
             f"metadata declares schema_version={version!r}, which this module "
@@ -552,7 +579,8 @@ def write_contact_depth_field(
     Raises:
         ValueError: If ``frames`` is empty or ``None``, if any frame lacks
             frame identity, or if any frame violates the index-alignment
-            contract between ``points`` and ``signed_depth_mm``.
+            contract between ``points`` and ``signed_depth_mm``, or if only some
+            frames carry ``depth_along_normal_mm``, or carry it misaligned.
     """
     if frames is None:
         raise ValueError(
@@ -572,6 +600,7 @@ def write_contact_depth_field(
     time_chunks = []
     point_chunks = []
     depth_chunks = []
+    along_normal_chunks = []
 
     for frame in frames:
         if frame.frame_index is None or frame.time_s is None:
@@ -600,6 +629,22 @@ def write_contact_depth_field(
         time_chunks.append(np.full(n_vertices, frame.time_s, dtype=np.float64))
         point_chunks.append(np.asarray(frame.points, dtype=np.float32))
         depth_chunks.append(np.asarray(frame.signed_depth_mm, dtype=np.float64))
+        if frame.depth_along_normal_mm is not None:
+            if len(frame.depth_along_normal_mm) != n_vertices:
+                raise ValueError(
+                    f"Frame {frame.frame_index}: {n_vertices} points vs "
+                    f"{len(frame.depth_along_normal_mm)} depth_along_normal_mm values."
+                )
+            along_normal_chunks.append(
+                np.asarray(frame.depth_along_normal_mm, dtype=np.float64)
+            )
+
+    if along_normal_chunks and len(along_normal_chunks) != len(frames):
+        raise ValueError(
+            f"{len(along_normal_chunks)} of {len(frames)} frames carry "
+            "depth_along_normal_mm. A column present on only some frames has no "
+            "honest value for the others."
+        )
 
     frame_indices = np.concatenate(frame_index_chunks)
     times = np.concatenate(time_chunks)
@@ -608,9 +653,15 @@ def write_contact_depth_field(
 
     # The producing path runs before projection, so it never has a vertex_id to
     # write: the narrow layout is not a simplification here, it is the truth.
-    schema = pa.schema(_schema_fields_for(has_vertex_id=False)).with_metadata(
+    has_along_normal = bool(along_normal_chunks)
+    fields = _schema_fields_for(has_vertex_id=False)
+    if has_along_normal:
+        fields.append(pa.field(DEPTH_ALONG_NORMAL_COLUMN, pa.float64()))
+    schema = pa.schema(fields).with_metadata(
         {
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": (
+                DEPTH_ALONG_NORMAL_SCHEMA_VERSION if has_along_normal else SCHEMA_VERSION
+            ),
             "coordinate_space": COORDINATE_SPACE,
             "units": UNITS,
             "sign_convention": SIGN_CONVENTION,
@@ -627,6 +678,11 @@ def write_contact_depth_field(
             pa.array(points[:, 1], type=pa.float32()),
             pa.array(points[:, 2], type=pa.float32()),
             pa.array(depths, type=pa.float64()),
+            *(
+                [pa.array(np.concatenate(along_normal_chunks), type=pa.float64())]
+                if has_along_normal
+                else []
+            ),
         ],
         schema=schema,
     )
@@ -697,11 +753,17 @@ def write_contact_depth_field_table(
     _write_arrow_table_atomically(arrow_table, output_path)
 
 
-def read_contact_depth_field(path: Path) -> Tuple[pd.DataFrame, Dict[str, str]]:
+def read_contact_depth_field(
+    path: Path, *, include_depth_along_normal: bool = False
+) -> Tuple[pd.DataFrame, Dict[str, str]]:
     """Return ``(long-form rows, file metadata)``.
 
     Args:
         path: The ``.parquet`` sidecar to read.
+        include_depth_along_normal: Also return :data:`DEPTH_ALONG_NORMAL_COLUMN`,
+            last, and raise if the file has none.  By default a version 3 file is
+            returned as its version 2 view, ``schema_version`` included, so a stage
+            that carries the metadata on describes the table it writes.
 
     Returns:
         A ``(DataFrame, metadata)`` pair.  The DataFrame carries the required
@@ -764,7 +826,25 @@ def read_contact_depth_field(path: Path) -> Tuple[pd.DataFrame, Dict[str, str]]:
             "half to believe."
         )
 
+    has_along_normal = DEPTH_ALONG_NORMAL_COLUMN in file_columns
+    if has_along_normal != (version == DEPTH_ALONG_NORMAL_SCHEMA_VERSION):
+        raise ValueError(
+            f"{path} declares schema_version={version!r} and "
+            f"{'has' if has_along_normal else 'has no'} "
+            f"{DEPTH_ALONG_NORMAL_COLUMN!r} column; only version "
+            f"{DEPTH_ALONG_NORMAL_SCHEMA_VERSION} has it, always."
+        )
+
     columns = list(COLUMN_DTYPES) + ([VERTEX_ID_COLUMN] if has_vertex_id else [])
+    if include_depth_along_normal:
+        if not has_along_normal:
+            raise ValueError(
+                f"{path} has no {DEPTH_ALONG_NORMAL_COLUMN!r} column; it was written "
+                "before the column existed, or by a stage after preprocessing."
+            )
+        columns.append(DEPTH_ALONG_NORMAL_COLUMN)
+    elif has_along_normal:
+        metadata["schema_version"] = SCHEMA_VERSION
     frame = table.to_pandas()
     return frame[columns], metadata
 

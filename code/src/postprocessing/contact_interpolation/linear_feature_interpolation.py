@@ -42,6 +42,8 @@ def fill_gaps_linearly(
     anchor_values: np.ndarray,
     gaps: np.ndarray,
     fractions: Sequence[np.ndarray],
+    *,
+    nan_columns: Sequence[int] = (),
 ) -> LinearGapFill:
     """Copy the anchor values and fill the given gaps linearly; NaN elsewhere.
 
@@ -62,14 +64,16 @@ def fill_gaps_linearly(
             anchors, strictly increasing by ``r0``.
         fractions: One array per gap, of length ``r1 - r0 - 1``, each value
             finite and strictly inside (0, 1).
+        nan_columns: Columns whose anchors may legitimately hold NaN at a gap's
+            ends: the gap's rows then hold NaN in that column, unfilled.
 
     Returns:
         :class:`LinearGapFill`.
 
     Raises:
         ValueError: on any violated contract above, or when a gap's start or
-            end anchor holds NaN in any column (a filled row needs both
-            endpoints).
+            end anchor holds NaN in any column outside ``nan_columns`` (a filled
+            row needs both endpoints).
     """
     if isinstance(n_rows, bool) or not isinstance(n_rows, (int, np.integer)) or n_rows < 0:
         raise ValueError(f"n_rows must be an integer >= 0, got {n_rows!r}")
@@ -118,7 +122,9 @@ def fill_gaps_linearly(
         r0, r1 = (int(v) for v in gaps[int(np.flatnonzero(bad)[0])])
         raise ValueError(f"gap ({r0}, {r1}) does not join two consecutive anchors")
     start, end = anchor_values[k0], anchor_values[k0 + 1]
-    missing = np.isnan(start).any(axis=1) | np.isnan(end).any(axis=1)
+    required = np.ones(n_columns, dtype=bool)
+    required[list(nan_columns)] = False
+    missing = (np.isnan(start) | np.isnan(end))[:, required].any(axis=1)
     if missing.any():
         r0, r1 = (int(v) for v in gaps[int(np.flatnonzero(missing)[0])])
         raise ValueError(f"gap ({r0}, {r1}): an anchor value is NaN, so its filled rows "
