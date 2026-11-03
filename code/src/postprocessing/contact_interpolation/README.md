@@ -602,3 +602,10 @@ commit.
   depths survive bit for bit, which roughly doubles the interpolated CSV
   (ST13-01 block 01: 50 MB → 96 MB). A whole-block video lasts ~19 min and
   takes ~660 MB (mp4v).
+
+## Stored contact group IDs are not this stage's labels
+
+`label_contact_groups` stores `cluster_points` labels of the *preprocessing* cells
+(`docs/development/knowledge-base/note-somatosensory-units-and-calculations.md`).
+This stage clusters other points, after deduplication and snapping, and keeps its
+labels in memory only, so the two can differ.
