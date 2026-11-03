@@ -2,7 +2,7 @@
 
 **Created:** 2026-11-03
 **Author:** Basil Duvernoy
-**Status:** Approved by Basil 2026-11-03 for automatic implementation and rerun, with no review stops
+**Status:** Approved by Basil 2026-11-03 for automatic implementation and rerun, with no review stops. Phases 1 to 3 done on this branch; Phase 4 (the shared rerun) waits for `contact-group-ids-stored.md`. Results: `F:\GitHub	ouch_projectsigure_review_2026-10-05\depth_force_investigation_2026-11-03\contact_depth_comparison\README.md`
 **Base Branch:** `feature/contact-features-1khz` (verify first, see "Which code made the data")
 **Branch:** `feature/contact-depth-fixed-direction`
 **Refines:** `docs/development/plans/pending/hand-side-contact-detection.md` (2026-03-11, never built). Read it; it holds the earlier reasoning and code sketch. Its ray from each hand vertex does not apply here: this plan uses one value per forearm vertex.

@@ -289,7 +289,8 @@ between `center_on_receptive_field` and `aggregate_session`. Driver:
     carried forward over the 1 kHz rows up to the next frame, 0 before the
     first frame; plan Decision 54), and the five 1 kHz contact features
     `contact_area_1khz`, `contact_depth_1khz`, `contact_location_x_1khz`,
-    `contact_location_y_1khz`, `contact_location_z_1khz` (float; see
+    `contact_location_y_1khz`, `contact_location_z_1khz`,
+    `contact_depth_along_normal_1khz` (float; see
     "Contact features at 1 kHz" below). `contact_points` and the 30 Hz feature
     columns are never overwritten; no string point or depth column is added;
   - the measured sidecar, a byte copy under its own name (so
@@ -363,6 +364,9 @@ one `<name>_1khz` column per feature:
   non-anchor row of a source column, or an unparsable anchor value raises
   `ValueError`. A ±inf anchor value, or a NaN anchor value bracketing a filled
   gap, raises `ValueError`.
+  The one exception is `contact_depth_along_normal`: an empty anchor there (a
+  contact frame whose lines all have no value) leaves its gaps empty in that
+  column, never filled.
 - **Zero vs absent:** an anchor without contact keeps its 30 Hz values
   (`contact_area = 0`, `contact_location_* = NaN`); no gap is filled next to it
   (gap rule), so no value is interpolated from a NaN.
