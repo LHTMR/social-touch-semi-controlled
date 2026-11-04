@@ -28,6 +28,7 @@ import pyvista as pv
 from ..model.contact_depth_comparison import (
     ComparisonBlock,
     ComparisonFrame,
+    instruction_lines,
     lines_to_draw,
     no_value_dashes,
     reason_text,
@@ -391,6 +392,7 @@ class ContactDepthComparisonScene:
                     _SIDE_TITLES[0],
                     f"contact_depth = {frame.old_depth_mm:.2f} mm",
                     drawn.format(shown_old + (frame.old_emphasis is not None), total),
+                    *instruction_lines(frame.instruction),
                 ]
             ),
         )

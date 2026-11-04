@@ -43,12 +43,16 @@ from .directional_contact_depth import (
 __all__ = [
     "FIELD_COLUMNS",
     "FRAME_COLUMNS",
+    "INSTRUCTION_COLUMNS",
     "ComparisonBlock",
     "ComparisonFrame",
     "StoredDepthMismatch",
+    "check_instruction_table",
     "check_stored_block",
     "first_contact_frame",
     "frame_readout_lines",
+    "instruction_at",
+    "instruction_lines",
     "lines_to_draw",
     "match_points_to_scan",
     "nearest_hand_surface_points",
@@ -80,6 +84,17 @@ FIELD_COLUMNS: Tuple[str, ...] = (
     "signed_depth_mm",
     "depth_along_normal_mm",
 )
+
+#: What the toucher was instructed, one row per frame, as stored by
+#: ``generate_stimuli_metadata`` (the ``*_metadata`` columns, values as text, no units in
+#: the source) beside ``calculate_trial_id``'s two columns.
+INSTRUCTION_COLUMNS: Tuple[str, ...] = (
+    "type_metadata",
+    "speed_metadata",
+    "contact_area_metadata",
+    "force_metadata",
+)
+_TRIAL_COLUMNS: Tuple[str, ...] = ("trial_on", "trial_id")
 
 #: Largest difference between a CSV cell and the same value in the sidecar.  Both are
 #: written from one float, so anything above text round-off means two different runs.
@@ -345,6 +360,68 @@ def check_stored_block(rows: pd.DataFrame, field: pd.DataFrame, *, label: str) -
             reason_text(reason)
 
 
+def check_instruction_table(instructions: pd.DataFrame, n_frames: int, *, label: str) -> None:
+    """Raise unless a block's instruction table can answer for each of its frames.
+
+    A blank row must mean "outside any trial".  A frame inside a trial with a blank or
+    partial instruction would otherwise read as "no trial", so it raises.
+
+    Args:
+        instructions: :data:`_TRIAL_COLUMNS` and :data:`INSTRUCTION_COLUMNS`, one row per
+            frame, in frame order.
+        n_frames: The block's frame count.
+        label: Names the block in the message.
+
+    Raises:
+        StoredDepthMismatch: If a column is missing, the row count differs, or a row's
+            instruction disagrees with its trial flag.
+    """
+    wanted = (*_TRIAL_COLUMNS, *INSTRUCTION_COLUMNS)
+    missing = [c for c in wanted if c not in instructions.columns]
+    if missing:
+        raise StoredDepthMismatch(f"{label}: the instruction table has no column(s) {missing}.")
+    if len(instructions) != n_frames:
+        raise StoredDepthMismatch(
+            f"{label}: the instruction table has {len(instructions)} rows for {n_frames} frames."
+        )
+    blank = instructions[list(INSTRUCTION_COLUMNS)].isna().to_numpy()
+    in_trial = instructions["trial_on"].astype(float).to_numpy() == 1
+    wrong = (blank.any(axis=1) & ~blank.all(axis=1)) | (in_trial == blank.all(axis=1))
+    if wrong.any():
+        frames = np.flatnonzero(wrong)
+        raise StoredDepthMismatch(
+            f"{label}: the instruction is blank or partial inside a trial, or present outside "
+            f"one. {len(frames)} frame(s), first: {frames[:5].tolist()}."
+        )
+
+
+def instruction_at(instructions: pd.DataFrame, frame_index: int) -> Optional[Dict[str, str]]:
+    """Return a frame's stored instruction, by the source's column names; ``None`` = no trial.
+
+    Raises:
+        IndexError: If the frame is outside the table.
+    """
+    if not 0 <= frame_index < len(instructions):
+        raise IndexError(f"Frame {frame_index} is not in the instruction table of {len(instructions)} rows.")
+    row = instructions.iloc[frame_index]
+    if float(row["trial_on"]) != 1:
+        return None
+    return {name: str(row[name]) for name in ("trial_id", *INSTRUCTION_COLUMNS)}
+
+
+def instruction_lines(instruction: Optional[Dict[str, str]]) -> List[str]:
+    """Return a frame's instruction as printed; values as stored, with no units added."""
+    if instruction is None:
+        return ["Instruction: no trial"]
+    return [
+        f"Instruction, trial_id {instruction['trial_id']}: "
+        f"type_metadata = {instruction['type_metadata']}, "
+        f"speed_metadata = {instruction['speed_metadata']},",
+        f"contact_area_metadata = {instruction['contact_area_metadata']}, "
+        f"force_metadata = {instruction['force_metadata']}",
+    ]
+
+
 # =============================================================================
 # One frame
 # =============================================================================
@@ -365,6 +442,7 @@ class ComparisonFrame:
         n_incomplete: Stored incomplete count.
         implausible: Stored flag.
         reasons: Stored reasons.
+        instruction: Stored instruction by the source's names; ``None`` outside any trial.
         forearm_key: Key of the scan in effect, the frame from which it applies.
         mean_normal: ``(3,)`` the scan's unit mean normal.
         hand_vertices: ``(H, 3)`` the hand after vertex removal, as it was measured.
@@ -390,6 +468,7 @@ class ComparisonFrame:
     n_incomplete: int
     implausible: bool
     reasons: Tuple[str, ...]
+    instruction: Optional[Dict[str, str]]
     forearm_key: int
     mean_normal: np.ndarray
     hand_vertices: np.ndarray
@@ -415,6 +494,7 @@ def frame_readout_lines(frame: ComparisonFrame) -> List[str]:
     lines = [
         f"Frame {frame.frame_index}, t = {frame.time_s:.3f} s, "
         + ("contact" if frame.contact else "no contact"),
+        *instruction_lines(frame.instruction),
         f"Old depth (contact_depth): {frame.old_depth_mm:.2f} mm",
         f"New depth (contact_depth_along_normal): {new}",
         f"Contact area: {frame.contact_area_mm2:.1f} mm², touched vertices: {len(frame.points)}",
@@ -440,6 +520,7 @@ class ComparisonBlock:
         forearm_meshes: Scans keyed by the frame from which each applies; key ``0`` is
             required, as the pipeline stage guarantees.
         hand_mesh_provider: ``frame -> hand after vertex removal``, as it was measured.
+        instructions: The block's instruction table, see :func:`check_instruction_table`.
         label: Names the block in messages and on screen.
 
     Raises:
@@ -454,13 +535,16 @@ class ComparisonBlock:
         forearm_meshes: Dict[int, o3d.geometry.TriangleMesh],
         hand_mesh_provider: Callable[[int], o3d.geometry.TriangleMesh],
         *,
+        instructions: pd.DataFrame,
         label: str,
     ) -> None:
         check_stored_block(rows, field, label=label)
+        check_instruction_table(instructions, len(rows), label=label)
         if 0 not in forearm_meshes:
             raise ValueError(f"{label}: no forearm scan applies from frame 0: {sorted(forearm_meshes)}.")
         self.label = label
         self._rows = rows.reset_index(drop=True)
+        self._instructions = instructions.reset_index(drop=True)
         self._forearm_meshes = forearm_meshes
         self._forearm_keys: List[int] = sorted(forearm_meshes)
         self._hand_mesh_provider = hand_mesh_provider
@@ -570,6 +654,7 @@ class ComparisonBlock:
             n_incomplete=int(row["contact_depth_along_normal_incomplete_count"]),
             implausible=int(row["implausible_geometry"]) == 1,
             reasons=parse_reasons(row["implausible_geometry_reasons"]),
+            instruction=instruction_at(self._instructions, frame_index),
             forearm_key=key,
             mean_normal=normal,
             hand_vertices=hand_vertices,

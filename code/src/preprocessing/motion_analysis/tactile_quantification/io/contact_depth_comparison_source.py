@@ -33,6 +33,7 @@ from preprocessing.motion_analysis.hand_tracking.models.hand_motion_manager impo
 from ..model.contact_depth_comparison import (
     FIELD_COLUMNS,
     FRAME_COLUMNS,
+    INSTRUCTION_COLUMNS,
     ComparisonBlock,
 )
 from .contact_depth_field_io import DEPTH_ALONG_NORMAL_COLUMN, read_contact_depth_field
@@ -57,6 +58,8 @@ class BlockFiles:
     forearm_metadata: Path
     forearm_dir: Path
     video_filename: str
+    trial_ids: Path
+    instructions: Path
 
 
 def _one(directory: Path, suffix: str) -> Path:
@@ -127,6 +130,9 @@ def block_files(session_dir: Path, block: int) -> BlockFiles:
     if not directory.is_dir():
         raise FileNotFoundError(f"Block folder not found: {directory}")
     csv = _one(directory, _CSV_SUFFIX)
+    segmentation = directory.parent / "temporal_segmentation"
+    if not segmentation.is_dir():
+        raise FileNotFoundError(f"This block has no instruction data, as {segmentation} does not exist.")
     forearm_dir = session_dir / "forearm_pointclouds"
     forearm_metadata = forearm_dir / f"{session_dir.name}_arm_roi_metadata.json"
     if not forearm_metadata.is_file():
@@ -141,6 +147,8 @@ def block_files(session_dir: Path, block: int) -> BlockFiles:
         forearm_metadata=forearm_metadata,
         forearm_dir=forearm_dir,
         video_filename=csv.name[: -len(_CSV_SUFFIX)] + ".mp4",
+        trial_ids=_one(segmentation, "_trial-ids.csv"),
+        instructions=_one(segmentation, "_trial-ids_with-stimuli-data_frame-aligned.csv"),
     )
 
 
@@ -154,6 +162,15 @@ def load_block(files: BlockFiles) -> ComparisonBlock:
     rows = pd.read_csv(files.kinematic_csv, usecols=list(FRAME_COLUMNS), keep_default_na=True)
     field, _ = read_contact_depth_field(files.field_parquet, include_depth_along_normal=True)
     field = field[list(FIELD_COLUMNS)]
+    # As text, so that values print as stored.  Row order is frame order in both files.
+    trials = pd.read_csv(files.trial_ids, dtype=str)
+    stimuli = pd.read_csv(files.instructions, dtype=str)
+    if len(trials) != len(stimuli):
+        raise ValueError(f"{files.trial_ids.name} has {len(trials)} rows, {files.instructions.name} {len(stimuli)}.")
+    missing = [c for c in INSTRUCTION_COLUMNS if c not in stimuli.columns]
+    if missing:
+        raise ValueError(f"{files.instructions.name} has no column(s) {missing}.")
+    instructions = pd.concat([trials, stimuli[list(INSTRUCTION_COLUMNS)]], axis=1)
 
     motion = HandMotionManager(fps=30.0)
     motion.load(str(files.hand_motion))
@@ -183,4 +200,4 @@ def load_block(files: BlockFiles) -> ComparisonBlock:
         raise FileNotFoundError(f"No forearm scan applies to {files.video_filename}.")
 
     label = f"{files.session_dir.name}, block {files.block}"
-    return ComparisonBlock(rows, field, forearms, hand_mesh, label=label)
+    return ComparisonBlock(rows, field, forearms, hand_mesh, instructions=instructions, label=label)

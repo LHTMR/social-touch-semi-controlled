@@ -17,11 +17,15 @@ from scipy.spatial import cKDTree  # noqa: E402
 from preprocessing.motion_analysis.tactile_quantification.model.contact_depth_comparison import (  # noqa: E402
     FIELD_COLUMNS,
     FRAME_COLUMNS,
+    INSTRUCTION_COLUMNS,
     ComparisonBlock,
     StoredDepthMismatch,
+    check_instruction_table,
     check_stored_block,
     first_contact_frame,
     frame_readout_lines,
+    instruction_at,
+    instruction_lines,
     lines_to_draw,
     match_points_to_scan,
     nearest_hand_surface_points,
@@ -132,9 +136,28 @@ def tables():
     return stored_tables([far_hand(), box_hand(), box_hand()], plate())
 
 
+STROKE = {
+    "type_metadata": "stroke",
+    "speed_metadata": "24.0",
+    "contact_area_metadata": "one finger tip",
+    "force_metadata": "light",
+}
+
+
+def instruction_table(trial_of_frame) -> pd.DataFrame:
+    """One row per frame; a frame's trial number, 0 = outside any trial, as stored."""
+    rows = []
+    for trial in trial_of_frame:
+        values = STROKE if trial else dict.fromkeys(INSTRUCTION_COLUMNS, np.nan)
+        rows.append({"trial_on": str(int(bool(trial))), "trial_id": str(trial), **values})
+    return pd.DataFrame(rows)
+
+
 def make_block(rows, field, hands, skin=None):
     skin = plate() if skin is None else skin
-    return ComparisonBlock(rows, field, {0: skin}, lambda i: hands[i], label="test block")
+    return ComparisonBlock(
+        rows, field, {0: skin}, lambda i: hands[i], instructions=instruction_table([0] * len(rows)), label="test block"
+    )
 
 
 # --- Lines -------------------------------------------------------------------
@@ -305,7 +328,9 @@ def test_block_refuses_stored_tables_that_disagree(tables):
 def test_block_refuses_a_scan_set_without_frame_zero(tables):
     rows, field = tables
     with pytest.raises(ValueError, match="frame 0"):
-        ComparisonBlock(rows, field, {5: plate()}, lambda i: box_hand(), label="x")
+        ComparisonBlock(
+            rows, field, {5: plate()}, lambda i: box_hand(), instructions=instruction_table([0] * len(rows)), label="x"
+        )
 
 
 def test_frame_prints_stored_values_and_draws_measured_lines(tables):
@@ -388,7 +413,7 @@ def test_frame_raises_when_no_value_lines_differ(tables):
 def test_scan_in_effect_follows_the_stage_rule(tables):
     rows, field = tables
     block = ComparisonBlock(
-        rows, field, {0: plate(), 2: plate()}, lambda i: box_hand(), label="x"
+        rows, field, {0: plate(), 2: plate()}, lambda i: box_hand(), instructions=instruction_table([0] * 3), label="x"
     )
     assert [block.forearm_key_at(i) for i in range(3)] == [0, 0, 2]
 
@@ -405,7 +430,9 @@ def test_block_traces_and_first_contact(tables):
 
 def test_first_contact_raises_with_no_contact_in_the_block():
     rows, field = stored_tables([far_hand(), box_hand()], plate())
-    block = ComparisonBlock(rows, field, {0: plate()}, lambda i: box_hand(), label="x")
+    block = ComparisonBlock(
+        rows, field, {0: plate()}, lambda i: box_hand(), instructions=instruction_table([0, 0]), label="x"
+    )
     block._rows = block._rows.assign(contact_detected=0)
     with pytest.raises(ValueError, match="no contact frame"):
         first_contact_frame(block)
@@ -437,3 +464,69 @@ def test_readout_of_a_plain_frame():
     frame = make_block(rows, field, [far_hand(), box_hand()]).frame(0)
     text = "\n".join(frame_readout_lines(frame))
     assert "no contact" in text and "implausible_geometry: no" in text
+
+
+# --- The instruction ---------------------------------------------------------
+
+
+def test_instruction_at_returns_stored_values_in_a_trial_and_none_outside():
+    table = instruction_table([0, 7, 0])
+    assert instruction_at(table, 0) is None
+    assert instruction_at(table, 1) == {"trial_id": "7", **STROKE}
+    assert instruction_at(table, 2) is None
+
+
+def test_instruction_at_refuses_a_frame_outside_the_table():
+    with pytest.raises(IndexError):
+        instruction_at(instruction_table([0]), 1)
+
+
+def test_instruction_lines_print_as_stored_or_say_no_trial():
+    assert instruction_lines(None) == ["Instruction: no trial"]
+    text = " ".join(instruction_lines({"trial_id": "7", **STROKE}))
+    for piece in ("trial_id 7", "speed_metadata = 24.0", "one finger tip", "force_metadata = light"):
+        assert piece in text
+
+
+def test_instruction_table_check_passes_and_refuses_a_wrong_length():
+    check_instruction_table(instruction_table([0, 7]), 2, label="x")
+    with pytest.raises(StoredDepthMismatch, match="rows for 3 frames"):
+        check_instruction_table(instruction_table([0, 7]), 3, label="x")
+
+
+def test_instruction_table_check_refuses_a_missing_column():
+    with pytest.raises(StoredDepthMismatch, match="force_metadata"):
+        check_instruction_table(instruction_table([0]).drop(columns="force_metadata"), 1, label="x")
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("force_metadata", np.nan),  # Partial, inside a trial.
+        ("trial_on", "0"),  # An instruction outside a trial.
+    ],
+)
+def test_instruction_table_check_refuses_inconsistent_rows(column, value):
+    table = instruction_table([0, 7])
+    table.loc[1, column] = value
+    with pytest.raises(StoredDepthMismatch, match="first: \\[1\\]"):
+        check_instruction_table(table, 2, label="x")
+
+
+def test_instruction_table_check_refuses_a_blank_trial_that_would_read_as_no_trial():
+    table = instruction_table([0, 7])
+    table.loc[1, list(INSTRUCTION_COLUMNS)] = np.nan
+    with pytest.raises(StoredDepthMismatch, match="first: \\[1\\]"):
+        check_instruction_table(table, 2, label="x")
+
+
+def test_frame_carries_and_prints_its_instruction():
+    rows, field = stored_tables([far_hand(), box_hand()], plate())
+    hands = [far_hand(), box_hand()]
+    block = ComparisonBlock(
+        rows, field, {0: plate()}, lambda i: hands[i], instructions=instruction_table([0, 7]), label="x"
+    )
+    assert block.frame(0).instruction is None
+    assert "Instruction: no trial" in frame_readout_lines(block.frame(0))
+    assert block.frame(1).instruction["force_metadata"] == "light"
+    assert any("force_metadata = light" in line for line in frame_readout_lines(block.frame(1)))
