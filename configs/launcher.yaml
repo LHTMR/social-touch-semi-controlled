@@ -43,6 +43,9 @@ categories:
         script: code/scripts/preprocess_workflow_kinect_visualisation.py
         dag_config: configs/preprocess_workflow_kinect_visualisation_dag.yaml
 
+      - name: Contact Depth Old vs New [Review]
+        script: code/scripts/contact_depth_comparison_viewer.py
+
       - name: Nerve [Auto]
         script: code/scripts/preprocess_pipeline_nerve_auto.py
         dag_config: configs/preprocess_pipeline_nerve_auto_dag.yaml
