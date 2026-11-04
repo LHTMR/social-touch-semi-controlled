@@ -532,9 +532,19 @@ def test_frame_carries_and_prints_its_instruction():
     assert any("force_metadata = light" in line for line in frame_readout_lines(block.frame(1)))
 
 
-def test_list_blocks_skips_folders_without_later_stages(tmp_path):
+def test_list_blocks_skips_folders_without_later_stages(tmp_path, monkeypatch):
     """A block folder holding only earlier stages is not a viewable block, and must not crash the listing."""
-    from preprocessing.motion_analysis.tactile_quantification.io import contact_depth_comparison_source as source
+    import importlib
+    import sys
+    from unittest.mock import MagicMock
+
+    # The module's heavy imports are stubbed in this environment (see conftest.py); list_blocks needs none of them.
+    for name in ['preprocessing.forearm_extraction', 'preprocessing.motion_analysis.hand_tracking.data_access.hand_metadata_filehandler', 'preprocessing.motion_analysis.hand_tracking.models.hand_motion_manager']:
+        monkeypatch.setitem(sys.modules, name, MagicMock())
+    module = "preprocessing.motion_analysis.tactile_quantification.io.contact_depth_comparison_source"
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    source = importlib.import_module(module)
+    monkeypatch.delitem(sys.modules, module)
 
     (tmp_path / "block-order-01" / "kinematics_analysis").mkdir(parents=True)
     (tmp_path / "block-order-01" / "kinematics_analysis" / f"x{source._FIELD_SUFFIX}").write_text("")
