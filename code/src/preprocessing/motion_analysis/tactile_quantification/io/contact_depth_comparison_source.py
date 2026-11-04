@@ -113,7 +113,9 @@ def list_blocks(session_dir: Path) -> List[int]:
     blocks = []
     for path in sorted(session_dir.iterdir()):
         match = _BLOCK_DIR.match(path.name)
-        if match and any(p.name.endswith(_FIELD_SUFFIX) for p in (path / "kinematics_analysis").iterdir()):
+        analysis = path / "kinematics_analysis"
+        # Some block folders hold only earlier stages (e.g. handstickers); those aren't viewable blocks.
+        if match and analysis.is_dir() and any(p.name.endswith(_FIELD_SUFFIX) for p in analysis.iterdir()):
             blocks.append(int(match.group(1)))
     if not blocks:
         raise FileNotFoundError(f"No block in {session_dir} has a depth sidecar.")

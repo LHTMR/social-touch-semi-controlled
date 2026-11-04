@@ -530,3 +530,15 @@ def test_frame_carries_and_prints_its_instruction():
     assert "Instruction: no trial" in frame_readout_lines(block.frame(0))
     assert block.frame(1).instruction["force_metadata"] == "light"
     assert any("force_metadata = light" in line for line in frame_readout_lines(block.frame(1)))
+
+
+def test_list_blocks_skips_folders_without_later_stages(tmp_path):
+    """A block folder holding only earlier stages is not a viewable block, and must not crash the listing."""
+    from preprocessing.motion_analysis.tactile_quantification.io import contact_depth_comparison_source as source
+
+    (tmp_path / "block-order-01" / "kinematics_analysis").mkdir(parents=True)
+    (tmp_path / "block-order-01" / "kinematics_analysis" / f"x{source._FIELD_SUFFIX}").write_text("")
+    (tmp_path / "block-order-03" / "handstickers").mkdir(parents=True)
+    (tmp_path / "block-order-04" / "kinematics_analysis").mkdir(parents=True)
+
+    assert source.list_blocks(tmp_path) == [1]
