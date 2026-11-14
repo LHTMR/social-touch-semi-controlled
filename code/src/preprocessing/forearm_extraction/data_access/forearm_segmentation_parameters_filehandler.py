@@ -87,7 +87,7 @@ if __name__ == "__main__":
     original_params = {
         'down_sampling': {'enabled': False, 'leaf_size': 5.0},
         'box_filter': {'enabled': True, 'min_z': -math.inf, 'max_z': math.inf},
-        'color_skin_filter': {'enabled': 1.0, 'hsv_lower_bound': [], 'hsv_upper_bound': []},
+        'color_skin_filter': {'enabled': True, 'hsv_h_range': [0, 360], 'hsv_s_range': [0.0, 1.0], 'hsv_v_range': [0.0, 1.0]},
         'region_growing': {'dbscan_eps': 10.0, 'min_cluster_size': 500.0}
     }
     
