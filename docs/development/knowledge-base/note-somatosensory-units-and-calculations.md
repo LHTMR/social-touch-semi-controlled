@@ -188,3 +188,15 @@ When adding new metrics derived from Kinect point-cloud geometry:
 - `code/src/merging/gui/sticker_velocity_compass.py`
 - `code/src/preprocessing/common/data_access/kinect_mkv_manager.py`
 - `code/src/preprocessing/forearm_extraction/arm_segmentation.py` (line 71: `dbscan_eps` documented as mm)
+
+## Contact group IDs
+
+`kinematics_analysis/<stem>_contact_group_ids.parquet`, from the task
+`label_contact_groups`, holds one `contact_group_id` per point of the kinematic
+CSV's `contact_points` cell: columns `frame_index`, `point_index`,
+`contact_group_id`, schema `contact_group_ids` version 1. The ID is the output of
+`cluster_points(points, 4.0, 3)`. It is unique only within one frame, its
+numbering follows the cell's point order, and it means nothing across frames.
+Join on `(block, frame_index, point_index)` against the cell, and check that the
+CSV's SHA-256 equals `source_sha256`. It does not map row by row onto `3_merged`,
+whose points are deduplicated and snapped, and interpolated rows have no ID.

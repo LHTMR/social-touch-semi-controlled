@@ -56,7 +56,8 @@ from _3_preprocessing._3_forearm_extraction import (
 )
 
 from _3_preprocessing._4_somatosensory_quantification import (
-    compute_somatosensory_characteristics
+    compute_somatosensory_characteristics,
+    label_contact_groups
 )
 
 from _3_preprocessing._5_led_tracking import (
@@ -397,6 +398,27 @@ def compute_somatosensory_characteristics_flow(
     return contact_characteristics_path, contact_depth_field_path
 
 
+def label_contact_groups_flow(
+    current_video_filename: str,
+    output_dir: Path,
+    *,
+    cluster_eps_mm: float,
+    min_cluster_size: int,
+    force_processing: bool = False
+) -> Path:
+    # Same path arithmetic as compute_somatosensory_characteristics_flow. A
+    # missing CSV raises in the task.
+    print(f"[{output_dir.name}] Labelling contact groups...")
+    name_baseline = Path(current_video_filename).stem
+    return label_contact_groups(
+        output_dir / (name_baseline + "_contact_and_kinematic_data.csv"),
+        output_dir / (name_baseline + "_contact_group_ids.parquet"),
+        cluster_eps_mm=cluster_eps_mm,
+        min_cluster_size=min_cluster_size,
+        force_processing=force_processing
+    )
+
+
 # Stage 10: Define Trial IDs
 def define_trial_ids_flow(rgb_video_path: Path, output_dir: Path, *, force_processing: bool = False) -> Path:
     print(f"[{output_dir.name}] Defining Trial IDs...")
@@ -590,6 +612,17 @@ def run_single_session_pipeline(
                             "current_video_filename": context.get("rgb_video_path").name,
                             "output_dir": config.video_processed_output_dir / "kinematics_analysis"},
          "outputs": ["somatosensory_chars_path", "contact_depth_field_path"]},
+
+        # Writes only its own new file. Not an input of any later stage, so it
+        # cannot make them stale. Its two options are required, hence [] and
+        # not .get(): they must equal the postprocess DAG's (a test checks).
+        {"name": "label_contact_groups",
+         "func": label_contact_groups_flow,
+         "params": lambda: {"current_video_filename": context.get("rgb_video_path").name,
+                            "output_dir": config.video_processed_output_dir / "kinematics_analysis",
+                            "cluster_eps_mm": dag_handler.get_task_options("label_contact_groups")["cluster_eps_mm"],
+                            "min_cluster_size": dag_handler.get_task_options("label_contact_groups")["min_cluster_size"]},
+         "outputs": ["contact_group_ids_path"]},
 
         {"name": "find_single_touches",
          "func": find_single_touches_flow,

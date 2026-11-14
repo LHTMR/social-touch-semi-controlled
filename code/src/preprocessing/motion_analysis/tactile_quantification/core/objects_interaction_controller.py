@@ -124,6 +124,8 @@ class ObjectsInteractionController:
         print(f"Computing {num_frames} frames...")
         visualization_frames = []
         depth_field_series: List[ContactDepthFrame] = []
+        # The hand after vertex removal on the previous frame, for the pose-jump flag.
+        previous_hand_vertices: Optional[np.ndarray] = None
 
         # Iterate directly over the sequence of meshes and times
         for frame_id, (time, current_mesh) in enumerate(zip(self.timestamps, self.hand_meshes)):
@@ -151,7 +153,9 @@ class ObjectsInteractionController:
                 frame_index=frame_id,
                 time_s=float(time),
                 _debug=False,
+                previous_hand_vertices=previous_hand_vertices,
             )
+            previous_hand_vertices = np.asarray(current_mesh.vertices).copy()
 
             if depth_field is not None:
                 depth_field_series.append(depth_field)

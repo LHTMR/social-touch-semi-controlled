@@ -3,7 +3,17 @@ import open3d as o3d
 from typing import Optional, Dict, Union, Tuple, Any
 from preprocessing.forearm_extraction import serialize_contact_points
 
+from dataclasses import replace
+
 from .contact_depth_field import ContactDepthFrame, signed_contact_depth_mm
+from .directional_contact_depth import (
+    REASON_SEPARATOR,
+    depth_along_direction_mm,
+    forearm_mean_normal,
+    forearm_vertices_in_line_with_hand,
+    implausible_geometry_reasons,
+    max_vertex_step_mm,
+)
 
 class ObjectsInteractionProcessor:
     """
@@ -34,6 +44,7 @@ class ObjectsInteractionProcessor:
         self.ref_mesh: Optional[o3d.geometry.TriangleMesh] = None
         self.ref_triangle_areas: Optional[np.ndarray] = None
         self.ref_vertices: Optional[np.ndarray] = None
+        self.ref_mean_normal: Optional[np.ndarray] = None
         
         self._debug = use_debug
         
@@ -76,12 +87,15 @@ class ObjectsInteractionProcessor:
         cross_product = np.cross(v1 - v0, v2 - v0)
         self.ref_triangle_areas = 0.5 * np.linalg.norm(cross_product, axis=1)
         self.ref_vertices = vertices
+        # One direction per scan: it changes only when the scan changes.
+        self.ref_mean_normal = forearm_mean_normal(self.ref_mesh)
 
     def _calculate_intersection_volume(
             self,
             input_mesh: o3d.geometry.TriangleMesh,
             frame_index: int,
-            time_s: float
+            time_s: float,
+            previous_hand_vertices: Optional[np.ndarray] = None,
         ) -> tuple[dict, dict, Optional[ContactDepthFrame]]:
         """
         Summarises one frame of contact into the CSV row schema.
@@ -96,6 +110,8 @@ class ObjectsInteractionProcessor:
             input_mesh: The dynamic object mesh.
             frame_index: Kinect frame index, stamped onto the returned field.
             time_s: Frame timestamp in seconds, stamped onto the returned field.
+            previous_hand_vertices: The hand's vertices on the previous frame, for
+                the pose-jump reason; ``None`` on the first frame, which has none.
 
         Returns:
             Tuple containing contact metrics, visualization data, and the
@@ -111,6 +127,18 @@ class ObjectsInteractionProcessor:
         if frame is None:
             # No contact this frame — a legitimate empty result, not a failure.
             contact_quantities, contact_info = self.empty_structure()
+            # Nothing is touched, but a fully sunk finger also leaves no patch, so
+            # the forearm vertices in line with the hand are checked for one.  The
+            # frame's depth columns stay those of no contact.
+            in_line = forearm_vertices_in_line_with_hand(
+                self.ref_vertices, np.asarray(input_mesh.vertices), self.ref_mean_normal)
+            hand_top = 0.0
+            if len(in_line):
+                hand_top = depth_along_direction_mm(
+                    input_mesh, in_line, self.ref_mean_normal
+                ).hand_top_behind_skin_mm
+            contact_quantities.update(self._flag_columns(
+                0.0, hand_top, input_mesh, previous_hand_vertices))
             return contact_quantities, contact_info, None
 
         # Depth Estimation:
@@ -122,6 +150,12 @@ class ObjectsInteractionProcessor:
 
         contact_points = frame.points
 
+        # The depth along the scan's mean normal, on the same patch.  It sits beside
+        # contact_depth and leaves it and the signed field untouched.
+        along_normal = depth_along_direction_mm(
+            input_mesh, contact_points, self.ref_mean_normal)
+        frame = replace(frame, depth_along_normal_mm=along_normal.depth_mm)
+
         contact_quantities = {
             "contact_detected": 1,
             "contact_points": serialize_contact_points([tuple(pt) for pt in contact_points]),
@@ -130,6 +164,15 @@ class ObjectsInteractionProcessor:
             "contact_location_x": float(frame.mean_location[0]),
             "contact_location_y": float(frame.mean_location[1]),
             "contact_location_z": float(frame.mean_location[2]),
+            "contact_depth_along_normal": along_normal.max_depth_mm,
+            "contact_depth_along_normal_no_value_count": along_normal.n_no_value,
+            "contact_depth_along_normal_incomplete_count": along_normal.n_incomplete,
+            **self._flag_columns(
+                along_normal.max_depth_mm,
+                along_normal.hand_top_behind_skin_mm,
+                input_mesh,
+                previous_hand_vertices,
+            ),
         }
 
         contact_info = {
@@ -144,7 +187,8 @@ class ObjectsInteractionProcessor:
             current_mesh: o3d.geometry.TriangleMesh,
             frame_index: int,
             time_s: float,
-            _debug: bool = False
+            _debug: bool = False,
+            previous_hand_vertices: Optional[np.ndarray] = None,
         ) -> tuple[dict, dict, Optional[ContactDepthFrame]]:
         """
         Processes a single frame of interaction.
@@ -155,6 +199,8 @@ class ObjectsInteractionProcessor:
                 the field can be joined back to the CSV row for this frame.
             time_s (float): Frame timestamp in seconds; stamped onto the depth field.
             _debug (bool): Enable debug visualization for this frame.
+            previous_hand_vertices: The same hand's vertices on the previous frame,
+                for the pose-jump reason; ``None`` on the first frame.
 
         Returns:
             Tuple[dict, dict, Optional[ContactDepthFrame]]: contact_data,
@@ -176,7 +222,31 @@ class ObjectsInteractionProcessor:
                 "Record it as absent — do not process it as a zero-depth frame."
             )
 
-        return self._calculate_intersection_volume(current_mesh, frame_index, time_s)
+        return self._calculate_intersection_volume(
+            current_mesh, frame_index, time_s, previous_hand_vertices)
+
+    @staticmethod
+    def _flag_columns(
+            max_depth_mm: float,
+            hand_top_behind_skin_mm: float,
+            hand_mesh: o3d.geometry.TriangleMesh,
+            previous_hand_vertices: Optional[np.ndarray],
+        ) -> dict:
+        """The implausible-geometry flag and its reasons; values stay as they are."""
+        vertex_step = None
+        if previous_hand_vertices is not None:
+            vertex_step = max_vertex_step_mm(
+                previous_hand_vertices, np.asarray(hand_mesh.vertices))
+        reasons = implausible_geometry_reasons(
+            max_depth_mm=max_depth_mm,
+            hand_top_behind_skin_mm=hand_top_behind_skin_mm,
+            vertex_step_mm=vertex_step,
+        )
+        return {
+            "implausible_geometry": int(bool(reasons)),
+            "implausible_geometry_reasons": REASON_SEPARATOR.join(reasons),
+        }
+
     
     def empty_structure(self) -> tuple[dict, dict]:
         """Returns standard empty data structure."""
@@ -189,6 +259,11 @@ class ObjectsInteractionProcessor:
         contact_data["contact_area"] = 0.0
         contact_data["contact_depth"] = 0.0
         contact_data["contact_points"] = "[]"
+        contact_data["contact_depth_along_normal"] = 0.0
+        contact_data["contact_depth_along_normal_no_value_count"] = 0
+        contact_data["contact_depth_along_normal_incomplete_count"] = 0
+        contact_data["implausible_geometry"] = 0
+        contact_data["implausible_geometry_reasons"] = ""
         
         visualization = {
             "contact_points": np.array([]),

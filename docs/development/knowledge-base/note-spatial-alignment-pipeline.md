@@ -168,13 +168,26 @@ PCA calibration (`PCACalibrationEngine`):
 1. Tapping gestures -> Z-axis (normal to skin)
 2. Stroking gestures (post step-1 rotation) -> X-axis (along forearm)
 
-### C4. export_forearm_pca_calibrated (PLY: Space 2 -> 3)
+### C4. PCA-calibrated forearm PLY (Space 2 -> 3), inside `calibrate_pca_xyz`
 
-**Script**: `code/scripts/_5_postprocessing/export_forearm_pca_calibrated.py`
+There is no separate export script any more (`export_forearm_pca_calibrated.py`
+was removed). The DAG task `calibrate_pca_xyz` (function `calibrate_pca_xyz`
+in `code/scripts/_5_postprocessing/set_xyz_reference_from_gestures.py`,
+called by `calibrate_pca_xyz_flow` in `postprocess_workflow_kinect_auto.py`)
+applies the same PCA transform it fits on the block CSVs (C3) to the forearm
+PLY, in the same run.
 
-- **Input**: `{session_id}_unified_registered.ply` + `pca-xyz_transformation-matrices.json`
-- **Output**: `forearm_pca_calibrated/{session_id}_forearm.ply`
-- **Fallback**: If no `_unified_registered.ply`, uses any single PLY in `forearm_pointclouds/`
+- **Input**: the **deduplicated** forearm `forearm_deduped/{session_id}_forearm.ply`
+  (output of C1 `deduplicate_xy`; the workflow passes `deduped_forearm`, not
+  `forearm_source/`), and the PCA fitted on `blocks_projected/*.csv`
+- **Output**: `forearm_pca_calibrated/{session_id}_forearm.ply` (same file name
+  as the input PLY), next to `blocks_pca_calibrated/*.csv` and
+  `blocks_pca_calibrated/pca-xyz_transformation-matrices.json`
+- **Idempotency**: the PLY and the CSVs/JSON are one output set of the task,
+  so they are never produced out of step; there is no fallback PLY search
+- The function's docstring still says "from forearm_source/" for
+  `forearm_ply_path`; the caller passes the deduplicated PLY (corrected
+  2026-10-03, plan `contact-features-1khz`)
 
 ### C5. center_on_receptive_field (Space 3 -> 4)
 
@@ -248,6 +261,7 @@ PHASE C (Postprocessing)
   C3: blocks_pca_calibrated/*.csv                          [Space 3]
       pca-xyz_transformation-matrices.json
   C4: forearm_pca_calibrated/{session}_forearm.ply         [Space 3]
+      (written by calibrate_pca_xyz from forearm_deduped/)
   C5: blocks_rf_centered/*.csv                             [Space 4]
       forearm_rf_centered/{session}_forearm.ply             [Space 4]
       rf_center_origin.json
