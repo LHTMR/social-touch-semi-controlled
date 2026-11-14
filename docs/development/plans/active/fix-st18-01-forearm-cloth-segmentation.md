@@ -588,27 +588,154 @@ data root, not in `2_processed\kinect\`, so that it cannot match the
 
 ### Phase 3: Downstream rerun for ST18-01 only
 **Goal:** Every ST18-01 output rebuilt from the new forearm.
-**Started:** —
-**Completed:** —
+**Started:** 2026-11-14 10:05
+**Completed:** 2026-11-14 11:30 (runs 10:07-11:14; check 2c 5% criterion failed, explained below)
 
 Each DAG edit below is session-specific and temporary; restore every YAML after
 the run (`git diff configs/` must be empty at the end).
 
-- [ ] `configs/preprocess_workflow_kinect_auto_dag.yaml`:
+- [x] `configs/preprocess_workflow_kinect_auto_dag.yaml`:
       `kinect_configs: [valid_configs_ST18-01]`;
       `compute_somatosensory_characteristics.force_processing: true`;
       set `generate_3d_hand_in_motion` and `stabilise_hand_motion` to
       `force_processing: false` (they are forced in the shipped DAG and would
       recompute hand motion for all 16 blocks). Run Preprocess [Auto].
-- [ ] Merging auto DAG: `kinect_configs: [valid_configs_ST18-01]`; force
+      Also forced: `label_contact_groups` and `unify_processed_data` (see
+      results).
+- [x] Merging auto DAG: `kinect_configs: [valid_configs_ST18-01]`; force
       `unify_dataset`, `filter_by_neural_quality`,
       `filter_contact_depth_field_by_neural_quality`. Run.
-- [ ] `configs/postprocess_workflow_kinect_auto_dag.yaml`:
+- [x] `configs/postprocess_workflow_kinect_auto_dag.yaml`:
       `kinect_configs: [valid_configs_ST18-01]`; force all eight tasks,
       starting with `fetch_forearm_of_reference`. Run.
-- [ ] Move the stale caches (`forearm_vertices.npy`, `forearm_colors.npy`,
+- [x] Move the stale caches (`forearm_vertices.npy`, `forearm_colors.npy`,
       `*_forearm_mesh_*.obj`) into the backup folder.
-- [ ] Restore all DAG YAMLs.
+- [x] Restore all DAG YAMLs.
+
+**Phase 3 results (2026-11-14):**
+
+Working folder: `<bk>\phase3\` (scripts in `scripts\`, logs in `logs\`, all
+numbers in `phase3_results.json`).
+
+- **DAG edits.** The three root DAG YAMLs were copied byte for byte to
+  `<bk>\phase3\dag_yaml_originals\` (with `SHA256SUMS`) before the edit, then
+  edited with ruamel round-trip (`edit_dags_st18_01.py`). The root
+  `configs/*.yaml` files are tracked by git (`.gitignore` re-includes them with
+  `!configs/*.yaml`; only the subfolders are ignored), so `git diff configs/`
+  also proves restoration. `kinect_configs` was set to the flow list
+  `[valid_configs_ST18-01]` in all three. Forced tasks (exact list):
+  - Preprocess: `compute_somatosensory_characteristics`,
+    `label_contact_groups`, `unify_processed_data`. Set to
+    `force_processing: false`: `generate_3d_hand_in_motion`,
+    `stabilise_hand_motion`. Every other task kept `force_processing: false`.
+    **Decision:** `label_contact_groups` (stores contact group ids for the
+    contact CSV) is forced because it reads the new contact CSV and is not a
+    staleness dependant of any later task. `find_single_touches` is not
+    forced: it reads sticker XYZ, trial ids and stimulus metadata, none of
+    which depend on the forearm.
+  - Merging: `unify_dataset`, `filter_by_neural_quality`,
+    `filter_contact_depth_field_by_neural_quality`.
+  - Postprocess: `fetch_forearm_of_reference`, `apply_icp_registration`,
+    `deduplicate_xy`, `project_contacts_onto_forearm`, `calibrate_pca_xyz`,
+    `center_on_receptive_field`, `interpolate_contacts_on_forearm` (also
+    writes the 1 kHz columns), `aggregate_session`.
+- **Headless runs.** The batch wrappers only log failures, so drivers call
+  the workflows' per-block / per-session functions with no monitor and raise
+  on any non-success result (`run_preprocess_st18_01.py`,
+  `run_merge_post_st18_01.py`). The repo's CuPy-first rule is honoured by
+  importing CuPy first when it is installed; this environment has no CuPy.
+  **Decision (upstream guard):** the preprocess driver wraps
+  `should_process_task` so that any non-forced task that would reprocess
+  raises before writing. A side-effect-free probe run first showed every
+  upstream task up to date on all 16 blocks (`preprocess_probe.json`), and
+  the probe changed no file.
+  - Preprocess 10:07-10:15: 16/16 blocks success; only the 3 forced tasks
+    processed. A stat diff of the ST18-01 tree shows exactly 64 changed files
+    (16 blocks x contact CSV, contact depth field parquet, contact group ids
+    parquet, unified CSV); nothing upstream changed.
+  - Merging 10:15-10:16: 16/16 success.
+  - Postprocess 10:16-11:14: all 8 stages success. Dedup kept all 8685
+    vertices.
+  - Every file of `3_merged\2022-06-22_ST18-01\` was rewritten except
+    `contact_interpolation_review\` (13 review files written by the review
+    DAG, not by the auto DAGs; now stale, left in place).
+- **Stale caches.** `2022-06-22_ST18-01_forearm_vertices.npy`,
+  `_forearm_colors.npy`, `_forearm_mesh_bpa.obj`, `_forearm_mesh_delaunay.obj`
+  moved from `3_merged\2022-06-22_ST18-01\` to `<bk>\phase3\stale_caches\`
+  (SHA-256 verified after the move).
+- **YAML restore.** All three files copied back from the originals; SHA-256
+  matches all three, and `git diff configs/` is empty.
+- **Check a (staged forearm).** `forearm_source\2022-06-22_ST18-01_forearm.ply`
+  is byte-identical to the new `_with_normals.ply` (SHA-256 `7307228...`),
+  8685 vertices, 0 with saturation < 0.15 (min 0.1515). Pass.
+- **Check 2c (per-row `contact_area`, new pipeline vs the Phase 2
+  prediction).** 39714 rows matched one to one by block + `frame_index`.
+  New per-row `contact_area` rebuilds exactly from the new `contact_points`
+  and the new mesh (max difference 1.8e-12 mm²).
+  - New minus predicted, 26697 rows with any contact: median +0.2 mm²,
+    quartiles -111 / +49 mm², 5-95% -266 / +214 mm². 20% of rows within
+    10 mm², 42% within 50 mm².
+  - Rows that touched no cloth vertex before (15192 with contact): only 4261
+    (28.0%) keep `contact_area` within 5%; median change +4%, quartiles -3% /
+    +61%. **The 5% criterion fails.** Outliers: 10931 rows (2565 of them
+    below 50 mm² before); the top 30 are in `verify_phase3_results.json`.
+  - Rows >= 350 mm² before (14605): median drop 257 mm² (predicted 127);
+    1296 fall below 350 mm² (predicted 784); 95.0% stay on the same side of
+    350 mm² as the prediction (96.9% over all contact rows).
+  - Contact rows: 25969 before, 25609 predicted, 26472 new (728 rows
+    without contact before now have contact; 225 rows lose all contact,
+    predicted 360).
+  - **Attribution** (blocks 01 and 08, 4526 rows; scripts
+    `attribution_experiment.py`, `attribution_coverage.py`,
+    `mesh_triangle_stats.py`, `contact_over_old_cloth.py`). The production
+    `compute_somatosensory_characteristics` was rerun on temp copies of the
+    old mesh.
+    1. Harness: the old mesh reproduces the stored old `contact_area`
+       exactly (max difference 0.0).
+    2. The rigid parallax shift alone (old mesh moved by the Phase 2 ICP
+       transform, 0.92 mm) keeps 93.7% of the no-cloth rows within 5% and
+       moves the median large-row area by 2 mm². The shift is not the cause.
+    3. The cause is the re-extracted surface. 1928 mm² of the old non-cloth
+       mesh has no new vertex within 3 mm (the outline moved, as in check
+       4). On rows >= 350 mm², a median 143 mm² of the predicted area lies
+       on that missing surface. The new area equals the predicted area on
+       the surface both scans share (median difference -1.8 mm²; 68% of
+       large rows within 10%). New vertices also sample the skin
+       differently, so per-row areas of the shared surface are not
+       reproducible to 5%.
+    4. Mesh artefact, already present in the old mesh: the 2.5D Delaunay
+       builder bridges concave gaps with long triangles. The new mesh has
+       176 triangles with an edge > 10 mm (4759 mm², up to 111 mm; old mesh:
+       89, 1641 mm²), several spanning the hole the cloth left. 4.5% of the
+       new total contact area lies on new triangles whose centroid is
+       within 3 mm (x-y) of the old cloth position; median 0.9 mm² on rows
+       >= 350 mm². The pressed vertices (`contact_points`, contact depth
+       field) are scan vertices, all with saturation >= 0.15.
+  - **Decision:** the check 2c failure does not show a wrong ST18-01 result.
+    The pipeline is consistent with the new forearm (exact rebuild,
+    unchanged lags, cloth-free vertices), and the 5% rule assumed an
+    unchanged mesh. Two data findings are open for Basil: (i) the new scan
+    lacks about 1.9k mm² of old outline skin on which large contacts
+    pressed; (ii) long bridging triangles carry 4.5% of the contact area,
+    partly over the old cloth position. Outputs are kept; nothing was
+    reverted.
+- **Check c (merge lag).** All 16 blocks unchanged (`record_merge_lags.py`
+  rerun into `merge_lags_after.json`; all align on TTLs, and the temp merge
+  equals the new stored `blocks_merged` CSV in all 16 blocks).
+- **Check d (`rf_center_origin.json`).** Still `no_cluster_found`,
+  `rf_center: null`, 0 points above threshold; points evaluated 8276 ->
+  5798. The data pass through uncentred as before, so there is no origin
+  shift to report.
+- **Check e (other sessions).** Stat snapshot verify: 3092 files checked,
+  0 changed, 0 added, 0 removed.
+- **Check f (final outputs).** All dated 2026-11-14:
+  - aggregated session CSV: 1267962 rows (before 1267962), 605 MB (before
+    678 MB);
+  - aggregated interpolated contact depth field parquet: 219517075 rows
+    (before 270495239);
+  - session forearm PLY `2022-06-22_ST18-01_forearm.ply`: 8685 vertices
+    (before 12254);
+  - staged `forearm_source` PLY: 8685 vertices (before 12254).
 
 **Dependencies:** Phase 2
 
@@ -617,20 +744,26 @@ the run (`git diff configs/` must be empty at the end).
 ## Testing Plan
 
 ### Unit Tests
-- [ ] Old HSV keys raise `ValueError`.
-- [ ] New keys load and filter; hue `[0, 360]` passes every hue, `[335, 25]` wraps.
+- [x] Old HSV keys raise `ValueError`.
+- [x] New keys load and filter; hue `[0, 360]` passes every hue, `[335, 25]` wraps.
+      (`code/tests/test_arm_segmentation_hsv_keys.py`, in the full run below.)
 
 ### Integration Tests
 - [ ] `resolve_rgb_video_paths` finds the ST18-01 videos after the link fix.
-- [ ] Existing tests pass (`pytest`), including `test_fetch_forearm_of_reference.py`
-      and `test_forearm_roi_roundtrip.py`.
+- [x] Existing tests pass (`pytest`), including `test_fetch_forearm_of_reference.py`
+      and `test_forearm_roi_roundtrip.py`. 2026-11-14 11:28, after Phase 3:
+      1237 passed, 7 skipped.
 
 ### Manual Verification (acceptance checks)
-1. [ ] Numeric checks 1-5 of "Numeric acceptance of the new forearm" pass, on
+1. [x] Numeric checks 1-5 of "Numeric acceptance of the new forearm" pass, on
        `_with_normals.ply` and on the staged
        `forearm_source\2022-06-22_ST18-01_forearm.ply` (the two must be
-       byte-identical).
-2. [ ] Contact area, old vs new pipeline output. Three parts:
+       byte-identical). Phase 2 gate on `_with_normals.ply`; Phase 3: staged
+       copy byte-identical (SHA-256), 0 vertices below saturation 0.15.
+2. [ ] Contact area, old vs new pipeline output. Three parts. **a and b pass
+       (Phase 2); c fails its 5% rule (28.0% of no-cloth rows within 5%),
+       explained in Phase 3 results: the re-extracted surface, not the
+       pipeline; open for Basil.**
        a. **Verify the rebuild claim on the OLD backup data first.** Rebuild
           per-row `contact_area` from the old `contact_points` and the old
           `_frame_0090_mesh.obj` (gap rule: linear blend across gaps; a gap next
@@ -652,10 +785,13 @@ the run (`git diff configs/` must be empty at the end).
           keep their `contact_area` within 5%. Also report the median drop of
           large-contact frames next to the diagnosis estimate (about 100 mm²
           stroke, 55 mm² tap).
-3. [ ] Per-block merge lag, before vs after; every change is explained by the
-       contact-area fallback.
-4. [ ] `rf_center_origin.json` shift reported in mm.
-5. [ ] Other sessions' outputs byte-identical to the Phase 2 hash manifest.
+3. [x] Per-block merge lag, before vs after; every change is explained by the
+       contact-area fallback. All 16 lags unchanged (TTL alignment).
+4. [x] `rf_center_origin.json` shift reported in mm. No shift: `no_cluster_found`
+       before and after (points evaluated 8276 -> 5798).
+5. [x] Other sessions' outputs byte-identical to the Phase 2 hash manifest.
+       Checked against the stat snapshot that replaced the hash manifest
+       (Basil's Phase 2 decision): 3092 files, 0 changed, 0 added, 0 removed.
 
 ---
 
@@ -673,7 +809,7 @@ check 2b (predicted cloth-free area).
 
 ## Documentation Plan
 
-- [ ] Changelog entry: `docs/changelogs/fix-st18-01-forearm-cloth-segmentation.md`
+- [x] Changelog entry: `docs/changelogs/fix-st18-01-forearm-cloth-segmentation.md`
       (cause, new parameters, rerun scope, RF origin shift, merge-lag changes).
 - [ ] Note in the forearm extraction docs that old HSV keys now raise.
 - [ ] Knowledge-base note if the parallax question shows a mixed-version state.
