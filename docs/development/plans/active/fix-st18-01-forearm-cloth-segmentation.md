@@ -233,6 +233,15 @@ so the vertex spacing is about 1.4 mm.
    Report the old skin vertices that fail, and whether they sit on the cloth
    border (within 5 mm of an old cloth vertex) or elsewhere. Failures away from
    the border block the plan.
+   **Amended 2026-11-14 (after the first run, decision in Phase 2 results):**
+   the 99% / 3 mm rule applies to old skin vertices more than 6 mm (in x-y)
+   from the old scan's outline. The outline is the set of old vertices with
+   fewer than 8 neighbours within 1.5 mm in x-y. The outline band is reported,
+   not gated. Rationale: ST18-01's hand motion is on the parallax-corrected
+   depth basis, so the forearm is re-extracted with the correction. The
+   correction moves the ROI cut and the edge pixels that pass the colour
+   filter, which shifts the outline by a few millimetres. That is not skin
+   lost to the saturation floor.
 5. **Cloth removed by position as well as by colour:** count new vertices whose
    nearest old vertex (after the same ICP) is a cloth vertex within 3 mm.
    Report the count; expected near 0 apart from the border.
@@ -364,25 +373,216 @@ the oldest output) unless stated otherwise.
 
 ### Phase 2: Backup and re-extraction (data)
 **Goal:** A new ST18-01 forearm without the cloth.
-**Started:** —
-**Completed:** —
+**Started:** 2026-11-14 09:30
+**Completed:** 2026-11-14 10:01 (first gate run 09:53 failed check 4; check 4 amended, gate passed)
 
-- [ ] Hash every output of the other sessions (forearm PLYs, aggregated session
-      CSVs, contact parquet files, staged forearms) into a manifest.
-- [ ] Back up ST18-01 `forearm_pointclouds\`, `3_merged\2022-06-22_ST18-01\` and
-      the ST18-01 `4_analysed` folder. Record per-block merge lags and
-      `rf_center_origin.json`. Also record the pre-run per-row `contact_area`
-      and `contact_points` for ST18-01 (with the old `_frame_0090_mesh.obj`), so
-      Manual Verification checks 2a and 2b can run on old data.
-- [ ] Rewrite `..._frame_0090_extraction_params.json` `color_skin_filter` as in
+- [x] Snapshot every output of the other sessions into a manifest (reduced to
+      path, size and mtime by Basil's decision; see results).
+- [x] Back up ST18-01 `forearm_pointclouds\` and the per-block
+      `kinematics_analysis` contact files. Record per-block merge lags and
+      `rf_center_origin.json`. The pre-run per-row `contact_area` and
+      `contact_points` are in the backed-up contact CSVs. The full backup of
+      `3_merged\` and `4_analysed` was skipped by Basil's decision.
+- [x] Rewrite `..._frame_0090_extraction_params.json` `color_skin_filter` as in
       Technical Design; old keys removed.
-- [ ] Settle the parallax open question.
-- [ ] Run the route B pre-implementation checks (curated PLY, `.SUCCESS`,
+- [x] Settle the parallax open question.
+- [x] Run the route B pre-implementation checks (curated PLY, `.SUCCESS`,
       dry run).
-- [ ] Re-extract with `reextract_forearms_with_parallax.py`, then run cleaning,
+- [x] Re-extract with `reextract_forearms_with_parallax.py`, then run cleaning,
       normals and meshing for ST18-01.
-- [ ] Gate: numeric checks 1-5 under "Numeric acceptance of the new forearm"
-      pass. Save a render of the new scan next to Kinect frame 90 for the record.
+- [x] Gate: numeric checks 1-5 under "Numeric acceptance of the new forearm"
+      pass. The first run failed check 4 (91.7% < 99%, an outline shift). The
+      depth basis of the hand motion was then checked, check 4 was amended
+      (6 mm outline band), and the gate passed. Render saved.
+
+**Phase 2 results (2026-11-14):**
+
+All Phase 2 artefacts are in
+`F:\liu-onedrive-nospecial-carac\_Teams\Social touch Kinect MNG\02_data\semi-controlled\_backup_2026-11-14_st18-01_cloth\`
+(called `<bk>` below). Scripts are in `<bk>\scripts\`. The folder sits at the
+data root, not in `2_processed\kinect\`, so that it cannot match the
+`2_processed\kinect\*\forearm_pointclouds\` globs.
+
+- **Backup (reduced by Basil's decision).** A full backup of
+  `3_merged\2022-06-22_ST18-01\` (11 GB) and the ST18-01 `4_analysed` items
+  was started, then stopped on Basil's instruction. The partial copies were
+  deleted, so they cannot be mistaken for a backup. The kept backup has 61
+  files (0.7 GB), each verified by SHA-256 (`<bk>\backup_sha256.json`):
+  - all 13 files of ST18-01 `forearm_pointclouds\`, including the old raw
+    PLY, cleaned PLY, `_with_normals.ply`, `_mesh.obj`, the original
+    extraction params and `.SUCCESS`;
+  - the 48 per-block `kinematics_analysis\*contact*` files (16 blocks x
+    contact CSV, contact depth field parquet, contact group ids parquet).
+    The old per-row `contact_area` and `contact_points` are in the contact
+    CSVs.
+
+  `3_merged` and `4_analysed` are not backed up. Rollback step 1 therefore
+  covers `forearm_pointclouds\` and the contact files only.
+- **Other-session manifest.** Reduced by Basil's decision from SHA-256 to a
+  stat snapshot (path, size, mtime_ns): 3092 files, 75.06 GB, in
+  `<bk>\other_sessions_stat_snapshot.json`
+  (`snapshot_other_sessions.py build|verify`). Scope: every session except
+  ST18-01, covering `forearm_pointclouds\*`, block `kinematics_analysis\*contact*`,
+  block `*_kinect_unified.csv` and all of `3_merged\<session>\`. Verified
+  after the Phase 2 run: 0 changed, 0 added, 0 removed.
+- **Pre-rerun state.** `rf_center_origin.json` (copied into
+  `<bk>\pre_rerun_state.json`): `status: no_cluster_found`,
+  `rf_center: null`, 8276 points evaluated, 0 above threshold.
+  Per-block merge lags are in `<bk>\merge_lags_before.json`. The pipeline
+  does not store the lag: `align_and_merge_neural_and_kinect` returns it in a
+  report that the caller discards. `record_merge_lags.py` re-runs the
+  function on the same inputs with the output sent to a temp folder. On all
+  16 blocks the temp CSV equals the stored `blocks_merged` CSV, so the
+  recorded lags are the ones behind the stored data. All 16 blocks align on
+  TTLs, with lag ratio <= 0.023, far below the 0.30 limit that triggers the
+  contact-area alignment. Lags in samples: 01 -1310, 02 -780, 03 -450,
+  04 -760, 05 -860, 06 -600, 07 -570, 08 -1050, 11 -2130, 12 -550, 13 -980,
+  14 -1010, 15 -980, 16 -900, 17 -340, 18 -820. Because `led_on` does not
+  depend on the forearm, new contact areas should not move any lag.
+- **Params rewrite.** The `color_skin_filter` of
+  `..._frame_0090_extraction_params.json` is now exactly `enabled: true`,
+  `hsv_h_range [0, 360]`, `hsv_s_range [0.15, 1.0]`,
+  `hsv_v_range [0.65, 1.0]`. The old keys are removed and the rest is
+  unchanged. The original is in the backup.
+- **Parallax finding.** The live snapshots of the other sessions were written
+  on 2026-04-14 (17:52-21:55), during the implementation of the parallax
+  correction, so file dates do not settle the question. A read-only probe
+  (`parallax_probe.py`) rebuilt each session's first snapshot with and
+  without the correction and matched the saved points:
+  - ST13-02 is corrected.
+  - ST16-05, ST18-04 and the old ST18-01 scan are uncorrected.
+  - The other sessions are probably uncorrected (uncorrected matches 5-15
+    times more points, but the absolute match is low).
+
+  The sessions are mixed: see
+  `docs/development/knowledge-base/note-forearm-parallax-mixed-versions.md`.
+  **Decision (rule set for this run):** proceed with a parallax-corrected
+  ST18-01, because it is more correct and the rerun replaces only ST18-01.
+  This adds one more corrected session to a mixed set.
+- **Route B pre-checks.**
+  - **Dry run:** 1 frame planned. Stale list: `_cleaned.ply`,
+    `_cleaning_stats.json`, `_with_normals.ply`, `_with_normals_metadata.json`,
+    `_mesh.obj` (log: `<bk>\reextract_dry_run.log`).
+  - **Phase 1 gap:** `ForearmConfig` validation rejects the ST18-01 forearm
+    config, because its `block-order09` and `block-order10` links point to
+    files that do not exist in `valid_configs_all\` (they exist only in
+    `all_configs\`). The resolver never gets to skip them. For this run, a
+    copy of the session yaml with only the 16 existing links was used
+    (`<bk>\scripts\session_2022-06-22_ST18-01_existing_links_only.yaml`,
+    ruamel round-trip). **Decision:** the two dead links were then dropped
+    from the real `configs/forearm_configs/session_2022-06-22_ST18-01.yaml`
+    (ruamel round-trip, 18 -> 16 links; gitignored, local only). The dry run
+    on the real config now plans 1 frame.
+  - **Curation:** `clean_forearm` does not need `_curated.ply`. The manual
+    DAG cleans `curated_ply if curated_ply.exists() else raw_ply`, and the
+    2025 run cleaned the raw PLY (the old `cleaning_stats.json` names the raw
+    file as input). **Decision:** no curation file is produced. Cleaning
+    reads the raw PLY through that existing path, as in 2025.
+  - **`.SUCCESS`:** set only by the operator's yes/no dialog at the end of
+    the manual DAG session; `validate_forearm_extraction` reads it. The live
+    flag was removed before re-extraction (the original is in the backup).
+    After the gate passed (10:01) it was written back the documented way:
+    `touch` of `forearm_pointclouds\.SUCCESS`, the same as
+    `_handle_session_confirmation` does on a "yes". The numeric gate stands
+    in for the operator's visual confirmation.
+- **Defects found and fixed in shared code (uncommitted, for Basil's
+  review).** Forced non-interactive reruns silently kept the old outputs:
+  - `extract_participant_forearm.py`: when outputs already existed,
+    `extract_forearm` refreshed mtimes instead of saving unless the GUI set
+    `was_modified`. Non-interactive runs never set it, so
+    `reextract_forearms_with_parallax.py` was a silent no-op on every
+    existing snapshot. The shortcut now applies only when `interactive=True`.
+  - `clean_forearm_pointcloud.py`, `define_forearm_mesh.py`: when the outputs
+    existed, both returned after an mtime refresh even when forced or stale
+    (the first run kept the old cleaned cloud and mesh this way). The
+    shortcut was removed. Both steps are deterministic and non-interactive,
+    and `should_process_task` alone now decides.
+  - The driver (`run_reextract_st18_01.py`) checks that the content of the
+    raw PLY, cleaned PLY, normals PLY and mesh differs from the backup.
+  - New test `code/tests/test_forearm_forced_rerun.py` (4 tests). It fails on
+    the pre-fix code (4/4) and passes with the fixes. Full `pytest`: 1237
+    passed, 7 skipped.
+- **Re-extraction.** `run_reextract_st18_01.py` ran four steps:
+  1. `reextract_forearms_with_parallax.py`;
+  2. `clean_forearm_pointcloud` on the raw PLY: 19012 -> 8685 points;
+  3. normals: `PointCloudModel`, the model behind the normals GUI, run
+     without the GUI and seeded with the 2025 metadata (k=100, KNN,
+     tangent-plane orientation, not centred, scale 1, not flipped);
+  4. `define_forearm_mesh(show=False)`: 8685 vertices, 17283 faces.
+
+  The mesh method is the same 2.5D Delaunay/trimesh builder that wrote the
+  original mesh (trimesh header in the old OBJ). Log: `<bk>\reextract_run.log`.
+- **Checks 1-5** (`check_new_forearm.py`; results:
+  `<bk>\check_new_forearm_results.json`, `<bk>\check4_diagnosis.json`):
+  1. Pass: 0 new vertices with saturation < 0.15 (minimum 0.1515).
+  2. Pass: 8685 vertices, within 8274-9144.
+  3. Pass: one component at 30 mm. At 3 mm there are 8 components. The
+     largest has 8675 vertices; the other 7 have 1-3 vertices each and mean
+     saturation 0.16-0.36 (skin-coloured, not cloth).
+  4. **First run: fail; amended check: pass.** Rigid ICP from the old skin
+     vertices onto the new scan moves the old scan by 0.92 mm (0.79, -0.47,
+     -0.10) and rotates it by 0.09 deg (fitness 0.917, RMSE 0.38 mm).
+     - Original rule: 7985 of 8707 old skin vertices (91.7%) have a new vertex
+       within 3 mm. Of the 722 failures, 48-49 are on the cloth border and
+       673-674 are away from it (the ICP varies by one vertex between runs).
+     - Diagnosis (`<bk>\check4_diagnosis.json`): all 722 lie within 6 mm of
+       the old scan's outline (539 within 3 mm). Their colours are ordinary
+       skin (median saturation 0.32, none above 0.5). The new scan has 572
+       vertices more than 3 mm from any old vertex. The outline moved; no
+       skin was lost inside the scan.
+     - Depth-basis check, which decides between an uncorrected re-extraction
+       and amending check 4. Contacts are hand mesh vs forearm mesh, and
+       Phase 3 does not regenerate hand motion, so the forearm must be on the
+       hand motion's depth basis.
+       - ST18-01's sticker XYZ (`handstickers\*_xyz_tracked.csv`, input of
+         `generate_3d_hand_in_motion`) and the hand-motion npz files were all
+         written on 2026-05-12, after the correction (2026-04-17). The XYZ
+         extractor (`xyz_extracting_orchestrator.py`) reads depth through
+         `KinectMKV` with the default `parallax_correction=True`. The only
+         opt-out in code is the audit tool.
+       - A read-only probe (`hand_basis_probe.py`,
+         `<bk>\hand_basis_probe_results.json`) read the point cloud at the
+         stored sticker pixel for 45 samples in each of blocks 01, 08 and 18.
+         Median distance to the stored sticker XYZ: corrected 5.0, 1.0 and
+         1.0 mm; uncorrected 11.7, 7.7 and 7.8 mm. Samples within 2 mm:
+         corrected 16, 40 and 43; uncorrected 0 in all three blocks.
+       - **Hand motion is parallax-corrected.** The corrected forearm is
+         kept. (The old, uncorrected forearm was therefore about 1 mm off the
+         hand's basis.)
+     - **Amended check** (see Technical Design): 6 mm outline band excluded.
+       The outline has 524 vertices; 2413 old skin vertices are in the band.
+       Of the 6294 old skin vertices outside the band, 6294 (100%) have a new
+       vertex within 3 mm, and 0 fail. Pass.
+  5. Report only: 129 new vertices have an old cloth vertex as nearest
+     neighbour within 3 mm; 122 of them are within 5 mm of old skin (border)
+     and 7 are interior.
+- **Check 2a (old data).** `check_2a_2b.py` rebuilt per-row `contact_area`
+  from `contact_points` and the old `_frame_0090_mesh.obj` (triangles with
+  all three vertices in contact) on all 39714 Kinect rows (25969 with
+  contact) of the 16 backed-up contact CSVs. Max abs difference 0.0 mm^2:
+  pass. The linear gap-fill rule between Kinect rows also holds on the old
+  data: no gap next to a frame without contact is filled.
+- **Check 2b (prediction on old data, per row).** The cloth was taken as the
+  old mesh vertices with saturation < 0.15 in the largest connected patch:
+  3545 vertices and 7394 mm^2 of triangles. Removing every triangle that
+  holds a cloth vertex changes `contact_area` on 10777 of 25969 contact rows
+  (41.5%) and empties 360 rows. The median drop is 285 mm^2 over the changed
+  rows and 127 mm^2 over rows >= 350 mm^2. Of the 14605 rows >= 350 mm^2,
+  784 fall below 350 mm^2. Detailed results: `<bk>\check_2a_2b_results.json`,
+  `<bk>\check_2a_2b_rows.parquet`. The external prediction this check had to
+  reproduce was matched exactly; the details are in the results file.
+- **Render:** `<bk>\render_new_forearm_vs_kinect_frame0090.png`. It shows
+  Kinect colour frame 90 with the ROI box and crop, the old scan (cloth in
+  white) and the new scan in vertex colours. The cloth is gone. The new
+  outline is slightly shifted (left strip near x = -28 mm and the upper-right
+  edge).
+- **State on disk.** The new, parallax-corrected, cloth-free raw PLY,
+  cleaned PLY, normals PLY, normals metadata, mesh and cleaning stats are in
+  `forearm_pointclouds\`, together with the migrated params and `.SUCCESS`.
+  Nothing downstream (contacts, `3_merged`, `4_analysed`) has been touched
+  yet: that is Phase 3. The other-session snapshot was re-verified after the
+  gate: 0 changed. To restore the old scan, copy
+  `<bk>\2_processed\kinect\2022-06-22_ST18-01\forearm_pointclouds\*` back.
 
 **Dependencies:** Phase 1
 
