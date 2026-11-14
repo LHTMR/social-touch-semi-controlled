@@ -2,9 +2,9 @@
 
 **Created:** 2026-11-14 08:00
 **Approved:** 2026-11-14 09:09 (Basil; route B, stacked base)
-**Completed:** —
+**Completed:** 2026-11-14 11:57
 **Author:** Basil Duvernoy
-**Status:** In Progress
+**Status:** Completed
 **Base Branch:** `feature/contact-depth-fixed-direction`
 **Branch:** `fix/st18-01-forearm-cloth-segmentation`
 
