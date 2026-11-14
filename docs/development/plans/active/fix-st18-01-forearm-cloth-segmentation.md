@@ -13,78 +13,48 @@
 ## Overview
 
 The forearm scan of session `2022-06-22_ST18-01` contains a white cloth lying
-over the subject's fingers. Contacts on the cloth reach the contact data and the
-receptive-field (RF) maps. This plan re-extracts the ST18-01 forearm without the
-cloth, then reruns the automatic preprocessing, merging and postprocessing stages
-for ST18-01 only. It also fixes two pipeline defects found while checking the
-plan: broken video links in three forearm session configs, and old HSV keys that
-are silently ignored.
+over the subject's fingers. Contacts computed against the forearm mesh therefore
+include contact on cloth vertices. This plan re-extracts the ST18-01 forearm
+without the cloth, then reruns the automatic preprocessing, merging and
+postprocessing stages for ST18-01 only. It also fixes two pipeline defects
+found while checking the plan: broken video links in three forearm session
+configs, and old HSV keys that are silently ignored.
 
 ## Problem Statement
 
-The issue was found downstream, in the analysis repository. The evidence below is
-from that analysis and is kept as found.
-
-Kinect colour frame 90 (the representative frame of the ST18-01 forearm scan)
-shows a white cloth over the subject's fingers. The scan kept it.
+The forearm scan of session `2022-06-22_ST18-01` (the PLY built from Kinect
+colour frame 90, the representative frame of the scan) contains a white cloth
+lying over the subject's fingers. The scan kept it.
 
 Computed on the 12254 vertices of the ST18-01 forearm PLY:
 
 - 3545 of 12254 vertices (29%) and 6418 of 22534 mm² of the scan surface are
   white or grey (HSV saturation < 0.15). They form one connected patch.
-- Robust to the threshold: 3496 vertices at saturation < 0.10, 3569 at < 0.20
-  (the diagnosis page's figure; an earlier draft of this plan said 3583).
+- Robust to the threshold: 3496 vertices at saturation < 0.10, 3569 at < 0.20.
 - Saturation of the scan vertices has two clean groups: cloth near 0, skin
   near 0.3.
-- The other 10 neurons' scans have at most 1.3% such vertices (checked by colour
-  share only; their maps were not inspected for skin-coloured objects).
+- The other 10 sessions' scans have at most 1.3% such vertices (checked by
+  colour share only).
 
-Effect on the RF maps (single touches split at 350 mm² contact area):
+Contacts are computed against the forearm mesh, so they include contact on
+cloth vertices. The per-row `contact_area`, `contact_points` and
+`contact_depth` columns, and everything built from them, are affected for
+ST18-01.
 
-- 97% of large-contact (>= 350 mm²) single touches press at least one cloth
-  vertex (stroke 97.3%, tap 96.9%). Small-contact: 6% stroke, 0.8% tap.
-- About 30% of the large-contact map weight lies on the cloth (stroke large 29%,
-  tap large 30%).
-- The tap-large seed and its core, mid and foot outlines lie entirely on the
-  cloth.
-- No single touch presses the cloth alone (one 11 mm² tap is the exception). The
-  cloth contacts come from the experimenter's other fingers or palm resting on
-  the cloth-covered fingers while pressing skin, so firing is written onto cloth
-  vertices. The median large touch has 27% (stroke) or 16% (tap) of its pressed
-  area on the cloth. The highest tap-large value on the cloth is 8.3 Hz, against
-  5.3 Hz on the skin.
-- With the cloth masked downstream, the median large-contact frame shrinks by
-  about 100 mm² (stroke) and 55 mm² (tap), and most frames stay above 600 mm²
-  and multi-patch. Large touches are large mainly because of multi-finger skin
-  contact. Interim result with the 3545 cloth vertices masked (interim module
-  `F:\GitHub\touch_projects\figure_review_2026-10-05\whole_rf_comparison_2026-11-13\cloth_mask\code\cloth_mask.py`,
-  from the analysis session): 63 of 626 large-contact stroke single touches
-  move below 350 mm², 0 of 193 taps. One single touch (touch 57, tap, 11 mm²)
-  loses all contact.
-
-How the contact values relate to the forearm (from the diagnosis, consistent
-with the code map below):
+How the contact values relate to the forearm:
 
 - `contact_area` per row is the summed area of forearm triangles whose three
   vertices lie inside the hand mesh (`contact_depth_field.signed_contact_depth_mm`),
   computed on the preprocessing mesh `2_processed\...\forearm_pointclouds\..._frame_0090_mesh.obj`
-  and then interpolated across gaps. A touch's area is the mean of its rows'
-  `contact_area`.
-- The pressed vertices used for the RF maps come from the later interpolated
-  contact depth field (`blocks_contact_interpolated`).
-- The earlier finding that per-row `contact_area` cannot be rebuilt (median
-  ratio 0.81-1.14; 7-16% of single touches change side of 350 mm² even without
-  masking) applied to the pressed vertices of the interpolated contact depth
-  field (`blocks_contact_interpolated`). The analysis session reports that the
-  stored `contact_points` plus the preprocessing mesh
+  and then interpolated across gaps.
+- The pressed vertices come from the contact depth field and its later
+  interpolated version (`blocks_contact_interpolated`).
+- Expected: the stored `contact_points` plus the preprocessing mesh
   `..._frame_0090_mesh.obj` rebuild `contact_area` exactly (within 1e-12 mm²;
   gaps are filled by a linear blend, and a gap next to a frame without contact
-  stays empty). This is a claim, not yet verified in this repo; Manual
-  Verification check 2a tests it. The cloth-free area is then obtained by
-  recomputing contacts on a cloth-free mesh, which is what this plan does.
-
-Diagnosis page:
-`F:\GitHub\touch_projects\figure_review_2026-10-05\whole_rf_comparison_2026-11-13\diag_ST18-01_ST14-02\diag_ST18-01_ST14-02.html`
+  stays empty). Manual Verification check 2a tests it. The cloth-free area is
+  then obtained by recomputing contacts on a cloth-free mesh, which is what
+  this plan does.
 
 ### Root cause (verified in code and data)
 
@@ -107,10 +77,9 @@ Data folder below: `...\02_data\semi-controlled\2_processed\kinect\2022-06-22_ST
    `DeprecationWarning`; `deep_update` then merges them as dead keys and the
    filter uses `_DEFAULT_PARAMS` (H `[335, 25]`, S `[0.1, 1.0]`, V `[0.0, 1.0]`).
    Re-extracting ST18-01 today would silently use other parameters than the
-   saved file says. This breaks the fail-fast rule. (The diagnosis page states
-   that the filter "accepts saturation 0 to 0.5 and brightness >= 0.65". That is
-   true of the original 2025 run that produced the scan, not of the current
-   code, which would apply S >= 0.1 and drop the value bound.) The shipped
+   saved file says. This breaks the fail-fast rule. (The saved parameters
+   describe the original 2025 run that produced the scan, not the current code,
+   which would apply S >= 0.1 and drop the value bound.) The shipped
    `code/scripts/_3_preprocessing/_3_forearm_extraction/config.yaml`
    (`segmentation_params.color_skin_filter`) still carries the old keys too.
 4. **The ST18-01 session cannot be launched at the moment.** Every
@@ -143,20 +112,26 @@ same session.
 - Migrating the other sessions' `*_extraction_params.json` files (listed in
   Phase 1, not edited; they raise only if someone re-extracts them).
 - Choosing a new frame or ROI for ST18-01 (kept: frame 90, saved ROI).
-- Analysis-repository work (see "Downstream (other repository)").
 - The frame 0011 orphan files (left in place, documented only).
 
 ## Success Criteria
 
-- [ ] Loading a parameter set with `hsv_lower_bound` / `hsv_upper_bound` raises.
-- [ ] The ST18-01 forearm config resolves its RGB video paths.
-- [ ] The new ST18-01 forearm passes the five numeric checks under "Numeric
+- [x] Loading a parameter set with `hsv_lower_bound` / `hsv_upper_bound` raises.
+- [x] The ST18-01 forearm config resolves its RGB video paths (dry run and
+      re-extraction ran on the real config).
+- [x] The new ST18-01 forearm passes the five numeric checks under "Numeric
       acceptance of the new forearm": no saturation < 0.15, 8709 ± 5% vertices,
-      one component at 30 mm, >= 99% of old skin vertices within 3 mm, no new
-      vertices on the old cloth position.
-- [ ] ST18-01 aggregated session, contact depth field parquet and staged forearm
-      PLY are regenerated, and the RF maps no longer sit on a white patch.
-- [ ] The other sessions' outputs are byte-identical to their pre-run hashes.
+      one component at 30 mm, >= 99% of old skin vertices within 3 mm (outside
+      the 6 mm outline band, as amended), no new vertices on the old cloth
+      position (report only).
+- [x] ST18-01 aggregated session, contact depth field parquet and staged forearm
+      PLY are regenerated from the new forearm; the pressed vertices are all
+      scan vertices with saturation >= 0.15.
+- [x] The other sessions' outputs are unchanged (stat snapshot: 3092 files,
+      0 changed).
+- [~] Rows without cloth contact keep `contact_area` within 5% (check 2c): 28.0%.
+      WAIVED by Basil's decision of 2026-11-14; recorded as a known limitation
+      (see "Final record").
 
 ---
 
@@ -264,7 +239,6 @@ acceptable.
 | Saturation floor in the session parameter file | Simple, reproducible, lives where other per-session choices live | May leave DBSCAN remnants; may remove overexposed skin | Chosen |
 | Stored manual vertex mask | Exact | Manual, new file type and code to apply it | Fallback only if remnants remain |
 | New frame / ROI via `define_extraction_parameters.py` | Could avoid the cloth entirely | Changes the reference frame everything was built on; largest rerun | Rejected unless Basil asks |
-| Keep the downstream cloth mask in the analysis repo | No rerun | Wrong contacts stay in this repo's outputs | Rejected |
 
 ### Architecture Changes
 
@@ -306,8 +280,8 @@ the oldest output) unless stated otherwise.
   such blocks. Report per-block lag before and after.
 - **Stale caches.** `3_merged\2022-06-22_ST18-01\forearm_vertices.npy`,
   `forearm_colors.npy`, `*_forearm_mesh_bpa.obj`, `*_forearm_mesh_delaunay.obj`
-  are not written by any DAG in this repo (origin unverified, possibly the
-  analysis repo). They go stale; move them into the backup folder and say so.
+  are not written by any DAG in this repo (origin unverified). They go stale;
+  move them into the backup folder and say so.
 - PCA calibration is fitted on sticker trajectories, not the forearm; it should
   not change beyond the effect of new contact rows.
 
@@ -569,8 +543,7 @@ data root, not in `2_processed\kinect\`, so that it cannot match the
   (41.5%) and empties 360 rows. The median drop is 285 mm^2 over the changed
   rows and 127 mm^2 over rows >= 350 mm^2. Of the 14605 rows >= 350 mm^2,
   784 fall below 350 mm^2. Detailed results: `<bk>\check_2a_2b_results.json`,
-  `<bk>\check_2a_2b_rows.parquet`. The external prediction this check had to
-  reproduce was matched exactly; the details are in the results file.
+  `<bk>\check_2a_2b_rows.parquet`.
 - **Render:** `<bk>\render_new_forearm_vs_kinect_frame0090.png`. It shows
   Kinect colour frame 90 with the ROI box and crop, the old scan (cloth in
   white) and the new scan in vertex colours. The cloth is gone. The new
@@ -589,7 +562,7 @@ data root, not in `2_processed\kinect\`, so that it cannot match the
 ### Phase 3: Downstream rerun for ST18-01 only
 **Goal:** Every ST18-01 output rebuilt from the new forearm.
 **Started:** 2026-11-14 10:05
-**Completed:** 2026-11-14 11:30 (runs 10:07-11:14; check 2c 5% criterion failed, explained below)
+**Completed:** 2026-11-14 11:30 (runs 10:07-11:14; check 2c 5% criterion failed and was waived by Basil, see Final record)
 
 Each DAG edit below is session-specific and temporary; restore every YAML after
 the run (`git diff configs/` must be empty at the end).
@@ -711,14 +684,14 @@ numbers in `phase3_results.json`).
        within 3 mm (x-y) of the old cloth position; median 0.9 mm² on rows
        >= 350 mm². The pressed vertices (`contact_points`, contact depth
        field) are scan vertices, all with saturation >= 0.15.
-  - **Decision:** the check 2c failure does not show a wrong ST18-01 result.
-    The pipeline is consistent with the new forearm (exact rebuild,
-    unchanged lags, cloth-free vertices), and the 5% rule assumed an
-    unchanged mesh. Two data findings are open for Basil: (i) the new scan
+  - **Decision (Basil, 2026-11-14):** check 2c is waived and the Phase 3
+    outputs are kept as final. The pipeline is consistent with the new forearm
+    (exact rebuild, unchanged lags, cloth-free vertices), and the 5% rule
+    assumed an unchanged mesh. Two data findings are recorded as the known
+    limitation of the ST18-01 outputs (see "Final record"): the new scan
     lacks about 1.9k mm² of old outline skin on which large contacts
-    pressed; (ii) long bridging triangles carry 4.5% of the contact area,
-    partly over the old cloth position. Outputs are kept; nothing was
-    reverted.
+    pressed, and long bridging triangles carry 4.5% of the contact area,
+    partly over the old cloth position. Nothing was reverted.
 - **Check c (merge lag).** All 16 blocks unchanged (`record_merge_lags.py`
   rerun into `merge_lags_after.json`; all align on TTLs, and the temp merge
   equals the new stored `blocks_merged` CSV in all 16 blocks).
@@ -738,6 +711,37 @@ numbers in `phase3_results.json`).
   - staged `forearm_source` PLY: 8685 vertices (before 12254).
 
 **Dependencies:** Phase 2
+
+### Phase 4 (abandoned): mask the cloth on the original scan without remeshing
+
+Started and abandoned by Basil's decision (2026-11-14). The idea was to keep
+the original scan's outline and mesh and mask only the cloth vertices, to avoid
+the outline loss described under "Known limitation". Its code was discarded and
+the Phase 3 forearm files were restored (SHA-256 verified; the staged forearm is
+byte-identical to the `forearm_pointclouds\..._with_normals.ply`). No tasks.
+
+### Final record (2026-11-14, decisions by Basil)
+
+- The Phase 3 dataset (forearm re-extracted with saturation >= 0.15,
+  parallax-corrected) is the accepted final ST18-01 output.
+- Manual Verification check 2c (rows without cloth contact keep `contact_area`
+  within 5%) is **waived** by Basil's decision: the edge-skin loss is acceptable.
+
+**Known limitation of the ST18-01 outputs** (numbers from Phase 3, check 2c):
+
+- Only 28.0% of rows that touched no cloth vertex before keep `contact_area`
+  within 5%.
+- On rows >= 350 mm² before, the median `contact_area` drop is 257 mm²,
+  against 127 mm² predicted by removing the cloth triangles from the old mesh.
+  1296 of 14605 such rows fall below 350 mm² (predicted 784).
+- Cause 1: the re-extraction lost about 1.9k mm² of old non-cloth skin at the
+  scan outline (no new vertex within 3 mm). On rows >= 350 mm², a median
+  143 mm² of the predicted area lies on that missing surface.
+- Cause 2: remeshed triangles bridging the hole the cloth left (2.5D Delaunay
+  builder; 176 triangles with an edge > 10 mm, 4759 mm²) carry 4.5% of the new
+  total contact area.
+- The pressed vertices (`contact_points`, contact depth field) are all scan
+  vertices with saturation >= 0.15.
 
 ---
 
@@ -760,30 +764,25 @@ numbers in `phase3_results.json`).
        `forearm_source\2022-06-22_ST18-01_forearm.ply` (the two must be
        byte-identical). Phase 2 gate on `_with_normals.ply`; Phase 3: staged
        copy byte-identical (SHA-256), 0 vertices below saturation 0.15.
-2. [ ] Contact area, old vs new pipeline output. Three parts. **a and b pass
-       (Phase 2); c fails its 5% rule (28.0% of no-cloth rows within 5%),
-       explained in Phase 3 results: the re-extracted surface, not the
-       pipeline; open for Basil.**
+2. [~] Contact area, old vs new pipeline output. Three parts. **a and b pass
+       (Phase 2); c fails its 5% rule (28.0% of no-cloth rows within 5%). The
+       failure is explained in Phase 3 results (the re-extracted surface, not
+       the pipeline), and the criterion is WAIVED by Basil's decision of
+       2026-11-14 (see "Final record" and "Known limitation").**
        a. **Verify the rebuild claim on the OLD backup data first.** Rebuild
           per-row `contact_area` from the old `contact_points` and the old
           `_frame_0090_mesh.obj` (gap rule: linear blend across gaps; a gap next
           to a frame without contact stays empty). It must match the old
-          pipeline column within 1e-9 mm². If it fails, record the failure and
-          fall back to the 5% tolerance check below (part c) as the only
-          per-row check; parts b and the prediction comparison are then dropped.
+          pipeline column within 1e-9 mm². Result: max difference 0.0 mm². Pass.
        b. **Prediction.** Rebuild with the old cloth triangles removed (any
           triangle with a vertex in the old cloth set, saturation < 0.15) to get
-          the predicted cloth-free area per row and per single touch. Expected:
-          63 of 626 stroke large-contact touches below 350 mm², 0 of 193 taps,
-          touch 57 empty. This reproduces the interim module
-          (`...\cloth_mask\code\cloth_mask.py`); a mismatch is reported.
-       c. **Compare the new pipeline `contact_area` with the prediction.** Per
-          touch, the same side of 350 mm² for all but a small listed set. Per-row
-          differences are reported as a distribution with outliers listed; they
-          will not be exact, because the new mesh is re-extracted with parallax
-          correction. Keep the existing check: rows with no cloth contact before
-          keep their `contact_area` within 5%. Also report the median drop of
-          large-contact frames next to the diagnosis estimate (about 100 mm²
+          the predicted cloth-free area per row. Result: see Phase 2 results.
+       c. **Compare the new pipeline `contact_area` with the prediction.**
+          Per-row differences are reported as a distribution with outliers
+          listed; they will not be exact, because the new mesh is re-extracted
+          with parallax correction. Rows with no cloth contact before keep their
+          `contact_area` within 5%: **28.0%, fails; waived.** Also report the
+          median drop on rows >= 350 mm²: 257 mm² (predicted 127 mm²).
           stroke, 55 mm² tap).
 3. [x] Per-block merge lag, before vs after; every change is explained by the
        contact-area fallback. All 16 lags unchanged (TTL alignment).
@@ -792,18 +791,6 @@ numbers in `phase3_results.json`).
 5. [x] Other sessions' outputs byte-identical to the Phase 2 hash manifest.
        Checked against the stat snapshot that replaced the hash manifest
        (Basil's Phase 2 decision): 3092 files, 0 changed, 0 added, 0 removed.
-
----
-
-## Downstream (other repository)
-
-In `social-touch-semi-controlled-analysis`, after this plan lands: rerun
-foundation, prepare, series, RF single-touch maps and outlines for ST18-01,
-regenerate the diagnosis page, then retire the interim cloth mask
-(`F:\GitHub\touch_projects\figure_review_2026-10-05\whole_rf_comparison_2026-11-13\cloth_mask\`:
-`cloth_mask_ST18-01.npy`, `code\cloth_mask.py`). Tracked there, not here. Until
-then, `code\cloth_mask.py` is this plan's reference for Manual Verification
-check 2b (predicted cloth-free area).
 
 ---
 

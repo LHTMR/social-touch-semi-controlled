@@ -113,22 +113,33 @@ any DAG in this repo. They were stale and were moved out of the session folder.
   origin shift.
 - Other sessions: 3092 output files unchanged (size and mtime).
 - Per-row `contact_area` against the prediction (old mesh minus the cloth
-  triangles): median difference +0.2 mm², but wide (quartiles -111 / +49 mm²).
-  Rows >= 350 mm² lose a median 257 mm² (127 mm² predicted); 95% stay on the
-  same side of 350 mm² as predicted. Only 28% of rows that touched no cloth
-  before keep `contact_area` within 5%, so the plan's 5% rule fails.
-  Attribution:
-  - The rigid 0.9 mm shift alone keeps 94% of those rows within 5%, so it is
-    not the cause.
-  - About 1.9k mm² of old non-cloth surface at the scan outline has no new
-    vertex within 3 mm, and large contacts pressed there (median 143 mm² per
-    large row).
-  - On the surface both scans share, new and predicted areas agree (median
-    difference -1.8 mm²).
+  triangles): median difference +0.2 mm², quartiles -111 / +49 mm². Rows
+  >= 350 mm² lose a median 257 mm² (127 mm² predicted); 95% stay on the same
+  side of 350 mm² as predicted.
+- Phase 3 dataset accepted as the final ST18-01 output (Basil, 2026-11-14).
+  The plan's check 2c (rows without cloth contact keep `contact_area` within
+  5%) is waived.
+
+## Known limitation of the ST18-01 outputs
+
+Only 28.0% of rows that touched no cloth vertex before keep `contact_area`
+within 5%. Causes:
+
+- The re-extraction lost about 1.9k mm² of old non-cloth skin at the scan
+  outline (no new vertex within 3 mm). Large contacts pressed there: a median
+  143 mm² of the predicted area on rows >= 350 mm². The rigid 0.9 mm parallax
+  shift alone keeps 94% of those rows within 5%, so it is not the cause. On
+  the surface both scans share, new and predicted areas agree (median
+  difference -1.8 mm²).
 - The 2.5D Delaunay mesh bridges concave gaps with long triangles, including
   across the hole the cloth left: 176 triangles with an edge > 10 mm, 4759 mm².
   4.5% of the new total contact area lies on triangles over the old cloth
-  position. The pressed vertices themselves are all skin-coloured.
+  position. The pressed vertices themselves are all skin-coloured
+  (saturation >= 0.15).
 
-The last two points are open for review: the outline skin lost by the
-re-extraction, and contact area carried by bridging triangles.
+## Abandoned attempt
+
+A Phase 4 (mask the cloth on the original scan without remeshing) was started
+and abandoned by Basil's decision. Its code was discarded and the Phase 3
+forearm files were restored (SHA-256 verified; the staged forearm is
+byte-identical to the `forearm_pointclouds` `_with_normals.ply`).
