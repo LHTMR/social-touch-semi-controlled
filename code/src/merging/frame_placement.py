@@ -49,7 +49,9 @@ __all__ = [
     "BlockFit",
     "EdgePair",
     "FramePlacementParams",
+    "FrameRowPlacement",
     "TransitionEdge",
+    "advance_by_samples",
     "classify_transitions",
     "coarse_offset_from_lag",
     "conduction_lag_samples",
@@ -59,8 +61,10 @@ __all__ = [
     "led_state_on_sample_grid",
     "linearised_roi_mean",
     "list_glitch_frames",
+    "nearest_sample_rows",
     "normalise_led",
     "pair_edges",
+    "place_frames_on_sample_rows",
     "robust_levels",
     "ttl_edges",
     "validate_frame_index",
@@ -706,3 +710,109 @@ def evaluate_acceptance(fit: BlockFit, params: FramePlacementParams) -> BlockAcc
 def conduction_lag_samples(lag_s: float, fs: float) -> int:
     """Conduction lag in samples, rounded to the nearest sample (not truncated)."""
     return round(fs * lag_s)
+
+
+def advance_by_samples(values: np.ndarray, n_samples: int, fill_value: float) -> np.ndarray:
+    """Move a sampled signal ``n_samples`` earlier: position ``i`` takes ``values[i + n]``.
+
+    The last ``n_samples`` positions take ``fill_value``. Same result as
+    ``pandas.Series.shift(-n_samples, fill_value=fill_value)``, the operation of
+    the conduction-velocity step (a spike recorded at the electrode is moved
+    back to the time it left the end organ).
+    """
+    if n_samples < 0:
+        raise ValueError(f"n_samples must be non-negative, got {n_samples}")
+    v = np.asarray(values)
+    if v.ndim != 1:
+        raise ValueError("values must be 1-D")
+    out = np.full(v.shape, fill_value, dtype=np.result_type(v, np.asarray(fill_value)))
+    if n_samples < v.size:
+        out[: v.size - n_samples] = v[n_samples:]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Frames on the rows of the nerve clock (merged output layout)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FrameRowPlacement:
+    """Camera frames placed on the rows of a sampled clock.
+
+    Attributes:
+        first_row: first sample row of the output span (the row of the first
+            frame that falls inside the sampled range).
+        stop_row: end of the span, exclusive: the row nearest ``a + n*P`` (the
+            start of the slot after the last frame), or the number of samples
+            when that time lies beyond the last sample.
+        frame_rows: sample row of every frame, -1 for a frame outside the
+            sampled range (such frames are dropped, never padded).
+    """
+
+    first_row: int
+    stop_row: int
+    frame_rows: np.ndarray
+
+    @property
+    def n_frames_outside(self) -> int:
+        return int(np.count_nonzero(self.frame_rows < 0))
+
+
+def _nearest_rows(times_ms: np.ndarray, sample_times_ms: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Nearest sample index of each time (ties to the earlier sample) and an outside mask.
+
+    A time is outside when it lies more than half a sample interval before the
+    first or after the last sample.
+    """
+    s = np.asarray(sample_times_ms, dtype=float)
+    t = np.asarray(times_ms, dtype=float)
+    if s.ndim != 1 or s.size < 2 or not np.all(np.diff(s) > 0):
+        raise ValueError("sample times must be a strictly increasing 1-D array of at least 2 samples")
+    if not np.isfinite(t).all():
+        raise ValueError("times must be finite")
+    right = np.clip(np.searchsorted(s, t), 1, s.size - 1)
+    left = right - 1
+    rows = np.where(t - s[left] <= s[right] - t, left, right)
+    outside = (t < s[0] - (s[1] - s[0]) / 2) | (t > s[-1] + (s[-1] - s[-2]) / 2)
+    return rows, outside
+
+
+def nearest_sample_rows(times_ms: np.ndarray, sample_times_ms: np.ndarray) -> np.ndarray:
+    """Index of the sample nearest each time; -1 for a time outside the sampled range.
+
+    On a regular 1 ms grid starting at 0 this is ``round(t)``. Ties go to the
+    earlier sample; outside means more than half a sample interval before the
+    first or after the last sample.
+    """
+    rows, outside = _nearest_rows(times_ms, sample_times_ms)
+    return np.where(outside, -1, rows)
+
+
+def place_frames_on_sample_rows(
+    n_frames: int,
+    offset_ms: float,
+    frame_period_ms: float,
+    sample_times_ms: np.ndarray,
+) -> FrameRowPlacement:
+    """Put frame ``k`` on the sample row nearest ``T_k = a + k*P``.
+
+    The output span starts at the first frame inside the sampled range and
+    ends at the row nearest ``a + n*P`` (exclusive), so a span never holds a
+    row before its first frame and never extends beyond the samples. Raises if
+    no frame falls inside the samples or if two frames share a row.
+    """
+    if n_frames < 1:
+        raise ValueError("n_frames must be at least 1")
+    if not np.isfinite(offset_ms) or frame_period_ms <= 0:
+        raise ValueError("offset_ms must be finite and frame_period_ms positive")
+    s = np.asarray(sample_times_ms, dtype=float)
+    frame_rows = nearest_sample_rows(offset_ms + np.arange(n_frames) * frame_period_ms, s)
+    placed = frame_rows[frame_rows >= 0]
+    if placed.size == 0:
+        raise ValueError("no frame falls inside the sampled time range")
+    if np.any(np.diff(placed) <= 0):
+        raise ValueError("two frames fall on the same sample row")
+    end_row, end_outside = _nearest_rows(np.array([offset_ms + n_frames * frame_period_ms]), s)
+    stop_row = s.size if end_outside[0] else int(end_row[0])
+    return FrameRowPlacement(first_row=int(placed[0]), stop_row=stop_row, frame_rows=frame_rows)

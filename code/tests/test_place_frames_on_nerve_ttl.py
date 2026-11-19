@@ -7,6 +7,7 @@ Each synthetic block has a camera CSV, a nerve CSV and a lossless ROI clip in
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import sys
 from pathlib import Path
@@ -36,6 +37,8 @@ from _4_merging.place_frames_on_nerve_ttl import (
     BlockFiles,
     FramePlacementError,
     FramePlacementTaskConfig,
+    MergedBlockFiles,
+    MergedOutputConfig,
     place_frames_on_nerve_ttl_blocks,
 )
 
@@ -58,6 +61,16 @@ PARAMETERS = {
     "max_coarse_lag_ratio": 0.30,
 }
 CONFIG = FramePlacementTaskConfig.from_parameters(PARAMETERS)
+MERGE_CONFIG = MergedOutputConfig.from_parameters(
+    {"forward_filled_columns": ["led_on", "contact_detected"], "forward_fill_leading_value": 0}
+)
+# Header of an existing merged CSV for the synthetic camera columns below.
+MERGED_COLUMNS = [
+    "time", "time_kinect", "time_nerve", "led_on", "frame_index", "contact_detected", "contact_area",
+    "contact_points", "Nerve_spike", "Nerve_freq", "Nerve_TTL",
+]  # fmt: skip
+UNIT, VELOCITY_M_S, DISTANCE_CM = "U1", 53.0, 40.0  # lag 7.547 ms: 8 samples rounded, 7 truncated
+LAG_SAMPLES = 8
 ROI_SIZE = 16
 OFF_LINEAR, ON_LINEAR = 0.02, 0.6  # linear-light ROI levels (fraction of full scale)
 
@@ -87,21 +100,52 @@ def _write_block(tmp_path: Path, label: str, a_ms: float, seed: int, ttl_jitter_
     writer.release()
 
     camera_csv = block_dir / "camera.csv"
-    pd.DataFrame({"frame_index": np.arange(n_frames), "led_on": (lit >= 0.5).astype(float)}).to_csv(
-        camera_csv, index=False
-    )
+    contact = (np.arange(n_frames) // 40) % 2
+    pd.DataFrame(
+        {
+            "time": np.arange(n_frames) / 30.0,
+            "led_on": (lit >= 0.5).astype(int),
+            "frame_index": np.arange(n_frames),
+            "contact_detected": contact,
+            "contact_area": np.where(contact == 1, rng.uniform(1.0, 5.0, n_frames), np.nan),
+            "contact_points": np.where(contact == 1, "[[0.1, 0.2]]", ""),
+        }
+    ).to_csv(camera_csv, index=False)
     ttl_edges = np.round(edges + rng.normal(0.0, ttl_jitter_ms, size=edges.size)) if ttl_jitter_ms else edges
     time_ms = np.arange(0.0, float(np.ceil(t_frames[-1] + period)))
     ttl = np.zeros_like(time_ms)
     for s, e in zip(ttl_edges[0::2], ttl_edges[1::2]):
         ttl[(time_ms >= s) & (time_ms < e)] = 1
     nerve_csv = block_dir / "nerve.csv"
-    pd.DataFrame({"Sec_FromStart": time_ms / 1000.0, "TTL_Aut": ttl.astype(int)}).to_csv(nerve_csv, index=False)
-    return BlockFiles(label, camera_csv, nerve_csv, roi_clip, tmp_path / "out" / f"{label}_frame_placement.csv")
+    spikes = (rng.uniform(size=time_ms.size) < 0.02).astype(int)
+    pd.DataFrame(
+        {
+            "Sec_FromStart": time_ms / 1000.0,
+            "Nervespike1": spikes,
+            "Freq": np.cumsum(spikes) * 0.5,
+            "TTL_Aut": ttl.astype(int),
+        }
+    ).to_csv(nerve_csv, index=False)
+    merge = MergedBlockFiles(
+        merged_csv=tmp_path / "out" / "blocks_merged" / f"{label}_merged_data.csv",
+        schema_reference_csv=tmp_path / "reference_merged_data.csv",
+        nerve_metadata_csv=tmp_path / "unit_metadata.csv",
+        unit_name=UNIT,
+    )
+    sidecar_csv = tmp_path / "out" / f"{label}_frame_placement.csv"
+    return BlockFiles(label, camera_csv, nerve_csv, roi_clip, sidecar_csv, merge)
 
 
 @pytest.fixture()
 def blocks(tmp_path):
+    pd.DataFrame(columns=MERGED_COLUMNS).to_csv(tmp_path / "reference_merged_data.csv", index=False)
+    pd.DataFrame(
+        {
+            "Unit_name": ["U0", UNIT],
+            "conduction_velocity (m/s)": [1.0, VELOCITY_M_S],
+            "electrode_endorgan_distance (cm)": [40, DISTANCE_CM],
+        }
+    ).to_csv(tmp_path / "unit_metadata.csv", index=False)
     return {
         "b1": _write_block(tmp_path, "b1", a_ms=123.4, seed=1),
         "b2": _write_block(tmp_path, "b2", a_ms=-57.9, seed=2),
@@ -159,3 +203,84 @@ def test_missing_configuration_key_is_named():
     partial = {k: v for k, v in PARAMETERS.items() if k != "exposure_ms"}
     with pytest.raises(KeyError, match="exposure_ms"):
         FramePlacementTaskConfig.from_parameters(partial)
+
+
+# ---------------------------------------------------------------------------
+# Merged block CSV
+# ---------------------------------------------------------------------------
+
+
+def _digest(paths):
+    return {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+
+
+def test_merged_csv_has_the_reference_schema_and_frames_on_their_rows(blocks):
+    good = [blocks[k] for k in ("b1", "b2")]
+    inputs = [p for b in good for p in (b.camera_csv, b.nerve_csv, b.roi_clip)]
+    before = _digest(inputs)
+    records = place_frames_on_nerve_ttl_blocks(good, CONFIG, MERGE_CONFIG)
+    assert _digest(inputs) == before  # inputs untouched
+
+    for block, record in zip(good, records):
+        merged = pd.read_csv(block.merge.merged_csv)
+        camera = pd.read_csv(block.camera_csv)
+        nerve = pd.read_csv(block.nerve_csv)
+        assert list(merged.columns) == MERGED_COLUMNS
+        assert record["conduction_lag_samples"] == LAG_SAMPLES
+
+        # rows are nerve samples only: no padding, time from the first row
+        first = record["merged_first_nerve_row"]
+        expected_time = nerve["Sec_FromStart"].to_numpy()[first : first + len(merged)]
+        np.testing.assert_allclose(merged["time_nerve"], expected_time)
+        np.testing.assert_allclose(merged["time"], expected_time - expected_time[0])
+
+        # frame k on the nerve row nearest a + k*P (1 ms grid from 0 ms)
+        frame_rows = np.flatnonzero(merged["frame_index"].notna().to_numpy())
+        k = merged["frame_index"].to_numpy()[frame_rows].astype(int)
+        placed_ms = record["a_ms"] + k * CONFIG.params.frame_period_ms
+        np.testing.assert_array_equal(first + frame_rows, np.round(placed_ms).astype(int))
+        assert record["n_frames_outside_nerve"] == len(camera) - k.size
+        np.testing.assert_allclose(merged["time_kinect"].to_numpy()[frame_rows], camera["time"].to_numpy()[k])
+
+        # state flags forward-filled as integers; other camera columns only on frame rows
+        assert merged["led_on"].dtype.kind == "i" and merged["contact_detected"].notna().all()
+        held = camera["led_on"].to_numpy()[k][np.searchsorted(frame_rows, np.arange(len(merged)), side="right") - 1]
+        np.testing.assert_array_equal(merged["led_on"], held)
+        assert merged["contact_area"].notna().sum() == camera["contact_area"].iloc[k].notna().sum()
+
+        # TTL unshifted; spikes and frequency moved earlier by the rounded conduction lag
+        rows = np.arange(first, first + len(merged))
+        np.testing.assert_array_equal(merged["Nerve_TTL"], nerve["TTL_Aut"].to_numpy()[rows])
+        shifted = nerve["Nervespike1"].shift(-LAG_SAMPLES, fill_value=0).to_numpy()
+        np.testing.assert_array_equal(merged["Nerve_spike"], shifted[rows])
+
+
+def test_frames_before_the_nerve_recording_are_dropped_not_padded(blocks):
+    # b2 has a = -57.9 ms: frames 0 and 1 lie before the first nerve sample (0 ms)
+    (record,) = place_frames_on_nerve_ttl_blocks([blocks["b2"]], CONFIG, MERGE_CONFIG)
+    merged = pd.read_csv(blocks["b2"].merge.merged_csv)
+    assert record["n_frames_outside_nerve"] == 2
+    assert merged["frame_index"].dropna().iloc[0] == 2 and merged["frame_index"].notna().iloc[0]
+    assert (np.diff(merged["time_nerve"]) > 0).all() and merged["time_nerve"].iloc[0] > 0
+
+
+def test_failed_block_and_schema_mismatch_write_no_merged_csv(blocks, tmp_path):
+    with pytest.raises(FramePlacementError) as info:
+        place_frames_on_nerve_ttl_blocks([blocks["b1"], blocks["bad"]], CONFIG, MERGE_CONFIG)
+    assert [label for label, _ in info.value.failures] == ["bad"]
+    assert blocks["b1"].merge.merged_csv.exists() and not blocks["bad"].merge.merged_csv.exists()
+
+    swapped = MERGED_COLUMNS[:3] + MERGED_COLUMNS[4:5] + MERGED_COLUMNS[3:4] + MERGED_COLUMNS[5:]
+    pd.DataFrame(columns=swapped).to_csv(tmp_path / "reference_merged_data.csv", index=False)
+    with pytest.raises(FramePlacementError) as info:
+        place_frames_on_nerve_ttl_blocks([blocks["b3"]], CONFIG, MERGE_CONFIG)
+    ((label, reason),) = info.value.failures
+    assert label == "b3" and "reference schema" in reason and "another order" in reason
+    assert not blocks["b3"].merge.merged_csv.exists()
+
+
+def test_merge_requires_merged_paths_for_every_block(blocks):
+    from dataclasses import replace
+
+    with pytest.raises(ValueError, match="b1"):
+        place_frames_on_nerve_ttl_blocks([replace(blocks["b1"], merge=None)], CONFIG, MERGE_CONFIG)

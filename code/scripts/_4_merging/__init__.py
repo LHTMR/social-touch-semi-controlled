@@ -13,6 +13,8 @@ from .place_frames_on_nerve_ttl import (
     BlockFiles,
     FramePlacementError,
     FramePlacementTaskConfig,
+    MergedBlockFiles,
+    MergedOutputConfig,
     place_frames_on_nerve_ttl,
     place_frames_on_nerve_ttl_blocks,
 )

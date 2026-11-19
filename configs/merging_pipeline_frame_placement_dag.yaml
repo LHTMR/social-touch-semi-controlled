@@ -48,11 +48,21 @@ parameters:
   # fails the block (no contact-area fallback, no zero-lag default).
   coarse_correlation_downsampling: 0.1
   max_coarse_lag_ratio: 0.30
+  # Merged block CSV (<merged_root_dirname>/<session>/blocks_merged/), same layout
+  # and columns as the existing merge: integer state flags forward-filled between
+  # frame rows, missing leading values set to forward_fill_leading_value.
+  forward_filled_columns: [led_on, contact_detected]
+  forward_fill_leading_value: 0
+  # Unit metadata for the conduction lag (same file as nerve_metadata_csv in
+  # preprocess_pipeline_nerve_auto_dag.yaml), relative to the project data root.
+  # The lag is rounded to the nearest nerve sample (the existing step truncates).
+  nerve_metadata_csv: "1_primary/nerve/semicontrol_unit-name_to_unit-type.csv"
 
 tasks:
   # Fits the frame offset per block and writes one sidecar CSV per block in
-  # <merged_root_dirname>/<session>/frame_placement/. All blocks are evaluated,
-  # then the run raises listing every failed block.
+  # <merged_root_dirname>/<session>/frame_placement/ and, for every block that
+  # does not fail, its merged CSV in <merged_root_dirname>/<session>/blocks_merged/.
+  # All blocks are evaluated, then the run raises listing every failed block.
   place_frames_on_nerve_ttl:
     enabled: true
     options:

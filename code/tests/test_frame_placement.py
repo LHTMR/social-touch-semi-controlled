@@ -18,6 +18,7 @@ from merging.frame_placement import (  # noqa: E402
     OFF_EDGE,
     ON_EDGE,
     FramePlacementParams,
+    advance_by_samples,
     classify_transitions,
     coarse_offset_from_lag,
     conduction_lag_samples,
@@ -27,8 +28,10 @@ from merging.frame_placement import (  # noqa: E402
     led_state_on_sample_grid,
     linearised_roi_mean,
     list_glitch_frames,
+    nearest_sample_rows,
     normalise_led,
     pair_edges,
+    place_frames_on_sample_rows,
     robust_levels,
     ttl_edges,
     validate_frame_index,
@@ -397,3 +400,75 @@ def test_coarse_offset_from_correlation_lag_is_within_half_a_frame(block):
     lag = int(signal.correlation_lags(g.size, t.size, mode="full")[np.argmax(corr)])
     coarse = coarse_offset_from_lag(lag, block["time_ms"][0], 1.0, PARAMS.frame_period_ms)
     assert abs(coarse - block["a"]) < PARAMS.frame_period_ms / 2
+
+
+# ---------------------------------------------------------------------------
+# Merged output layout: frames on nerve rows, conduction shift
+# ---------------------------------------------------------------------------
+
+
+def test_nearest_sample_rows_rounds_on_a_regular_grid_and_flags_outside():
+    grid = np.arange(0.0, 10.0)  # samples at 0..9 ms
+    rows = nearest_sample_rows(np.array([-0.5, -0.6, 0.4, 3.5, 3.51, 9.5, 9.6]), grid)
+    # ties go to the earlier sample; more than half a sample outside gives -1
+    assert rows.tolist() == [0, -1, 0, 3, 4, 9, -1]
+
+
+def test_nearest_sample_rows_uses_the_actual_sample_times():
+    jittered = np.array([0.0, 1.016, 2.005, 3.021])
+    assert nearest_sample_rows(np.array([1.5, 1.52, 2.6]), jittered).tolist() == [1, 2, 3]
+
+
+def test_nearest_sample_rows_rejects_non_increasing_samples():
+    with pytest.raises(ValueError):
+        nearest_sample_rows(np.array([1.0]), np.array([0.0, 1.0, 1.0]))
+
+
+def test_place_frames_on_sample_rows_puts_frame_k_on_round_a_plus_k_p():
+    grid = np.arange(0.0, 2000.0)
+    a, period, n = 12.3, PARAMS.frame_period_ms, 50
+    placement = place_frames_on_sample_rows(n, a, period, grid)
+    expected = np.round(a + np.arange(n) * period).astype(int)
+    assert placement.frame_rows.tolist() == expected.tolist()
+    assert placement.first_row == expected[0]
+    assert placement.stop_row == round(a + n * period)  # slot after the last frame, exclusive
+    assert placement.n_frames_outside == 0
+
+
+def test_place_frames_on_sample_rows_drops_frames_before_the_first_sample():
+    grid = np.arange(0.0, 500.0)
+    placement = place_frames_on_sample_rows(10, -50.0, 20.0, grid)
+    # frames at -50, -30, -10 lie before the samples: dropped, never padded
+    assert placement.frame_rows[:3].tolist() == [-1, -1, -1]
+    assert placement.first_row == 10 and placement.n_frames_outside == 3
+
+
+def test_place_frames_on_sample_rows_ends_at_the_last_sample():
+    grid = np.arange(0.0, 100.0)
+    placement = place_frames_on_sample_rows(6, 5.0, 20.0, grid)  # frame 5 at 105 ms: outside
+    assert placement.frame_rows.tolist() == [5, 25, 45, 65, 85, -1]
+    assert placement.stop_row == grid.size
+
+
+def test_place_frames_on_sample_rows_raises_without_any_frame_inside():
+    with pytest.raises(ValueError, match="no frame"):
+        place_frames_on_sample_rows(3, 1000.0, 20.0, np.arange(0.0, 100.0))
+
+
+def test_place_frames_on_sample_rows_raises_on_two_frames_per_row():
+    with pytest.raises(ValueError, match="same sample row"):
+        place_frames_on_sample_rows(3, 0.0, 0.4, np.arange(0.0, 100.0))
+
+
+def test_advance_by_samples_matches_the_conduction_step_shift():
+    import pandas as pd
+
+    values = np.array([0, 1, 0, 0, 1, 1, 0])
+    for n in (0, 2, 7, 9):
+        expected = pd.Series(values).shift(-n, fill_value=0).to_numpy()
+        assert advance_by_samples(values, n, 0).tolist() == expected.tolist()
+
+
+def test_advance_by_samples_rejects_a_negative_shift():
+    with pytest.raises(ValueError):
+        advance_by_samples(np.zeros(3), -1, 0)

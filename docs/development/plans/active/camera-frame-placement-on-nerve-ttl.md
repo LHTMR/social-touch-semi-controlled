@@ -177,15 +177,22 @@ Sidecars: `3_merged_frame_placement/<session>/frame_placement/<session>_semicont
 **Dependencies:** Phase 1
 
 ### Phase 3: New merge output writer and resampling
+**Started:** 2026-11-19 18:32
+**Completed:** 2026-11-19 18:41
 **Goal:** write `3_merged_frame_placement/<session>/blocks_merged/<same file name>` with the same columns.
 
-- [ ] 3.1 `interpolate_continuous` (linear between adjacent frames; NaN if either bracketing frame is NaN; NaN outside first/last frame, no extrapolation)
-- [ ] 3.2 `hold_label` (value of the nearest earlier frame; NaN before first and after last frame)
-- [ ] 3.3 `conduction_lag_samples` = `round(fs*lag_s)` (new path only)
-- [ ] 3.4 Output rows = nerve rows; `time_nerve` the nerve clock (same units as existing output), `time` from first nerve row, `time_kinect` interpolated; `Nerve_spike`, `Nerve_freq`, `Nerve_TTL` unshifted by any camera lag; spike/freq shifted by the rounded conduction lag using the same inputs as `preprocess_pipeline_nerve_auto.py:85-110` (pre-adjustment nerve CSV and metadata)
-- [ ] 3.5 Column check against an existing merged CSV: names and order equal, else raise
+Tasks 3.1 and 3.2 (interpolation / holding of camera columns) and `frame_resampling.py` were dropped by D2; 3.3 moved to Phase 1 (1.5). The remaining tasks are worded for the D2 layout.
 
-**Files Modified:** `code/src/merging/frame_resampling.py` (new), `code/tests/test_frame_resampling.py` (new), `code/scripts/_4_merging/place_frames_on_nerve_ttl.py`
+- [x] 3.1 (dropped by D2) ~~`interpolate_continuous`~~
+- [x] 3.2 (dropped by D2) ~~`hold_label`~~
+- [x] 3.3 `conduction_lag_samples` = `round(fs*lag_s)` (done in 1.5); `advance_by_samples` (same shift as the conduction step, pure, tested)
+- [x] 3.4 Existing row layout on the nerve clock: `place_frames_on_sample_rows` puts frame k on the nerve row nearest `a + k*P` (`nearest_sample_rows`, actual sample times); rows are the nerve samples from the first placed frame up to the row of `a + n*P` (exclusive), never padded; frames outside the nerve recording are dropped and counted. Camera columns sit on frame rows only, `led_on` and `contact_detected` forward-filled as integers (config `forward_filled_columns`), as in the existing merge. `time_nerve` = nerve clock (s), `time` = seconds from the first row, `time_kinect` = camera time on frame rows (D2: not interpolated). `Nerve_TTL` unshifted; `Nerve_spike` / `Nerve_freq` read from the pre-adjustment nerve CSV and moved earlier by the rounded conduction lag from the unit metadata (config `nerve_metadata_csv`, same file and formula as `adjust_nerve_conduction_velocity.py`)
+- [x] 3.5 Column check against the existing merged CSV of the same block (header only): names and order equal, else the block fails (listed); failed blocks write no merged CSV
+
+**Run (all 99 blocks, 2.3 min, sidecars reused):** 96 merged CSVs written to `3_merged_frame_placement/<session>/blocks_merged/`; the same 3 blocks as the dry run fail (ST16-02 b12 0 usable edges, ST16-05 b15 SD 16.9 ms, ST18-01 b16 SD 8.7 ms) and get no merged CSV. All 96 headers equal the existing merged CSVs. Frame rows within 0.51 ms of `a + k*P` (nearest-sample quantisation). Conduction: in the 53 blocks where rounding equals truncation, `Nerve_spike` equals the adjusted nerve CSV exactly; in the other 43 it equals it shifted by one sample. TTL edges inside the frame interval implied by the new `led_on` placement (`[T_{j-1} - E/2, T_j + E/2]`): mean 99.1% of paired edges per block (median 100%), against 83.3% for the existing merge. `3_merged/` unchanged (2646 files, size and mtime identical; SHA-256 of one merged CSV per session identical).
+Frames outside the nerve recording are dropped: 37 blocks lose frames, 47626 after the nerve end (the existing merge kept them with NaN nerve columns; up to 72.8 s per block) and 157 before the nerve start (ST14-02 b1: 11, ST14-04 b1: 146; the existing merge zero-padded the nerve columns there). The output starts at the first placed frame; no padding row leaks in.
+
+**Files Modified:** `code/src/merging/frame_placement.py` (`nearest_sample_rows`, `place_frames_on_sample_rows`, `FrameRowPlacement`, `advance_by_samples`), `code/tests/test_frame_placement.py`, `code/scripts/_4_merging/place_frames_on_nerve_ttl.py` (`MergedOutputConfig`, `MergedBlockFiles`, `assemble_merged_block`, `write_merged_block`, `check_merged_columns`, `read_conduction_lag_s`), `code/scripts/_4_merging/__init__.py`, `code/tests/test_place_frames_on_nerve_ttl.py`, `configs/merging_pipeline_frame_placement_dag.yaml`
 **Dependencies:** Phase 2
 
 ### Phase 4: Pipeline wiring, downstream run, docs
