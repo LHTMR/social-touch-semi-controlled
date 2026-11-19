@@ -51,10 +51,12 @@ __all__ = [
     "FramePlacementParams",
     "TransitionEdge",
     "classify_transitions",
+    "coarse_offset_from_lag",
     "conduction_lag_samples",
     "evaluate_acceptance",
     "fit_block_offset",
     "fit_offset",
+    "led_state_on_sample_grid",
     "linearised_roi_mean",
     "list_glitch_frames",
     "normalise_led",
@@ -510,6 +512,46 @@ def pair_edges(
     led_used = [p.led_index for p in pairs]
     assert len(led_used) == len(set(led_used)), "an LED edge was paired twice"
     return sorted(pairs, key=lambda p: p.ttl_index)
+
+
+# ---------------------------------------------------------------------------
+# Coarse placement helpers (the cross-correlation itself is the caller's)
+# ---------------------------------------------------------------------------
+
+
+def led_state_on_sample_grid(led_on: np.ndarray, frame_period_ms: float, sample_period_ms: float) -> np.ndarray:
+    """Frame-held ``led_on`` on a regular sample grid, frame 0 starting at row 0.
+
+    Frame ``k`` holds rows ``round(k*P/dt)`` up to the next frame's first row;
+    the grid covers ``round(n*P/dt)`` rows. A state step at the row of frame
+    ``j`` stands for the boundary between frames ``j-1`` and ``j``.
+    """
+    state = _as_led_state(led_on)
+    if state.ndim != 1 or state.size == 0:
+        raise ValueError("led_on must be a non-empty 1-D array")
+    if frame_period_ms <= 0 or sample_period_ms <= 0:
+        raise ValueError("frame_period_ms and sample_period_ms must be positive")
+    ratio = frame_period_ms / sample_period_ms
+    first_rows = np.round(np.arange(state.size) * ratio).astype(int)
+    n_rows = round(state.size * ratio)
+    frame_of_row = np.searchsorted(first_rows, np.arange(n_rows), side="right") - 1
+    return state[frame_of_row].astype(float)
+
+
+def coarse_offset_from_lag(
+    lag_samples: int,
+    first_sample_ms: float,
+    sample_period_ms: float,
+    frame_period_ms: float,
+) -> float:
+    """Coarse ``a`` from a cross-correlation lag of the grid of :func:`led_state_on_sample_grid`.
+
+    Lag convention of the existing correlation helper: grid row ``r`` matches
+    nerve sample ``r - lag``. Row 0 (start of frame 0) is then at nerve time
+    ``first_sample_ms - lag*dt``, and the mid-exposure of frame 0 is half a
+    frame period later.
+    """
+    return first_sample_ms - lag_samples * sample_period_ms + 0.5 * frame_period_ms
 
 
 # ---------------------------------------------------------------------------

@@ -153,14 +153,27 @@ overwritten without `force_processing`; provenance (P, E, thresholds, git-indepe
 **Dependencies:** None
 
 ### Phase 2: Per-block fit task and sidecar
+**Started:** 2026-11-19
+**Completed:** 2026-11-19 18:28
 **Goal:** run the fit over real blocks and write sidecars, no merged output yet (also the dry run that validates thresholds).
 
-- [ ] 2.1 Read unified CSV, nerve CSV, ROI clip (`<block>_LED_roi.mp4` beside the LED CSV; frame count must equal the CSV frame count or raise); decode with the repo's existing video reader
-- [ ] 2.2 Coarse placement via existing `get_correlation` (TTL only, raise on high lag ratio); fit; collect failures; raise listing all of them after the loop
-- [ ] 2.3 Sidecar row per block: `a_ms`, `n_edges_used`, class counts, `residual_sd_ms`, `on_residual_mean_ms`, `off_residual_mean_ms`, `period_ms`, `exposure_ms`, glitch frames, status
-- [ ] 2.4 Dry run on all 11 sessions; record pass/fail table and the number of usable edges per block (acceptance threshold review, see R2)
+- [x] 2.1 Read unified CSV, nerve CSV, ROI clip (`<block>_LED_roi.mp4` beside the LED CSV; frame count must equal the CSV frame count or raise); decode with the repo's existing video reader
+- [x] 2.2 Coarse placement via existing `get_correlation` (TTL only, raise on high lag ratio); fit; collect failures; raise listing all of them after the loop
+- [x] 2.3 Sidecar row per block: `a_ms`, `n_edges_used`, class counts, `residual_sd_ms`, `on_residual_mean_ms`, `off_residual_mean_ms`, `period_ms`, `exposure_ms`, glitch frames, status
+- [x] 2.4 Dry run on all 11 sessions; record pass/fail table and the number of usable edges per block (acceptance threshold review, see R2)
 
-**Files Modified:** `code/scripts/_4_merging/place_frames_on_nerve_ttl.py` (new), `code/scripts/_4_merging/__init__.py`, `configs/merging_pipeline_frame_placement_dag.yaml` (new)
+**Dry run (2.4), 99 blocks of 11 sessions:** 59 pass, 37 warn (34 residual SD in [5, 8) ms, 5 residual-slope alerts, some blocks both), 3 fail; the run raised listing the 3 failures (D4):
+- ST16-02 block-order-12: 0 usable edges (10 of 14 LED edges have no partly lit frame, 4 too few clean frames).
+- ST16-05 block-order-15: residual SD 16.93 ms over 2 usable edges (on mean -12.0 ms, off mean +12.0 ms).
+- ST18-01 block-order-16: residual SD 8.67 ms over 2 usable edges (20 LED edges against 10 TTL edges, 11 low contrast).
+
+Median residual SD 4.70 ms; median on / off residual means +3.97 / -4.08 ms (on minus off 8.3 ms). Usable edges per block min 0, median 8, max 25.
+Against the existing merge lag (TTL branch reproduced, no block used its fallback): the new frame-0 time minus the old one has median +7.4 ms
+(range -8.7 to +26.0 ms) and, at the last frame, median +36.0 ms (range +4.5 to +61.7 ms), the drift of the nominal period over a block.
+`3_merged/` unchanged (listing of all 2646 files with size and mtime identical; SHA-256 of one `blocks_merged` CSV per session identical).
+Sidecars: `3_merged_frame_placement/<session>/frame_placement/<session>_semicontrolled_<block>_frame_placement.csv` (one row per block, failed blocks included).
+
+**Files Modified:** `code/scripts/_4_merging/place_frames_on_nerve_ttl.py` (new), `code/scripts/_4_merging/__init__.py`, `configs/merging_pipeline_frame_placement_dag.yaml` (new), `code/src/merging/frame_placement.py` (coarse-placement helpers `led_state_on_sample_grid`, `coarse_offset_from_lag`), `code/tests/test_frame_placement.py`, `code/tests/test_place_frames_on_nerve_ttl.py` (new)
 **Dependencies:** Phase 1
 
 ### Phase 3: New merge output writer and resampling

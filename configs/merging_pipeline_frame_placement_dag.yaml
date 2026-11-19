@@ -1,0 +1,60 @@
+# Frame placement on the nerve TTL: places every camera frame on the nerve clock
+# from LED-versus-TTL edge residuals (one fitted offset per block, shared frame
+# period, sub-frame LED edges from partly lit frames). Outputs go to a separate
+# root (merged_root_dirname); the existing 3_merged output is never written.
+# 'depends_on' specifies which tasks must be completed before this one can run.
+# Set 'enabled: false' to skip a task and all tasks that depend on it.
+
+parameters:
+  # Set to true to run different sessions in parallel, false to run them one by one.
+  parallel_execution: false
+  # Same session list as merging_pipeline_neuron_to_kinect_auto_dag.yaml.
+  kinect_configs: [valid_configs_ST13-01, valid_configs_ST13-02,
+      valid_configs_ST13-03, valid_configs_ST14-01, valid_configs_ST14-02,
+      valid_configs_ST14-04, valid_configs_ST16-02, valid_configs_ST16-03,
+      valid_configs_ST16-05, valid_configs_ST18-01, valid_configs_ST18-04]
+  # Output root, beside 3_merged under the project data root.
+  merged_root_dirname: 3_merged_frame_placement
+  # P: shared camera frame period. Measured 338.3 ppm above the nominal 33.3333 ms;
+  # inverse-variance mean over 55 blocks (prototype measurements).
+  camera_frame_period_ms: 33.3446
+  # E: exposure window used to place an edge inside a partly lit frame.
+  # Prototype regression slope 32.7 ms, 95% interval [29.4, 36.4].
+  exposure_ms: 33.33
+  # Display gamma removed before the ROI mean of the green channel.
+  gamma: 2.2
+  # Open interval of an accepted lit fraction f of a transition frame.
+  lit_fraction_bounds: [0.1, 0.9]
+  # Minimum per-edge contrast (on_local - off_local, normalised units).
+  min_edge_contrast: 0.3
+  # K in the glitch rule r > 1 + K (isolated over-bright frame; listed, never removed).
+  glitch_factor: 1.0
+  # Frames inspected on each side of a transition pair for its local levels,
+  # and the minimum number of clean frames required on each side.
+  local_level_frames: 6
+  min_local_level_frames: 3
+  # Maximum |TTL - LED| distance for a pair after coarse placement.
+  pairing_window_ms: 100
+  # Acceptance: a block fails with fewer usable edges than this (0 always fails)
+  # or with residual SD >= max_residual_sd_ms; SD >= warn_residual_sd_ms is a warning.
+  min_usable_edges: 1
+  warn_residual_sd_ms: 5
+  max_residual_sd_ms: 8
+  # A residual-vs-time slope beyond this many standard errors is listed as a
+  # warning (an error in the shared period shows as drift).
+  slope_alert_n_se: 2
+  # Coarse placement (pairing only) with the existing TTL cross-correlation:
+  # same downsampling and lag-ratio limit as the existing merge; a higher ratio
+  # fails the block (no contact-area fallback, no zero-lag default).
+  coarse_correlation_downsampling: 0.1
+  max_coarse_lag_ratio: 0.30
+
+tasks:
+  # Fits the frame offset per block and writes one sidecar CSV per block in
+  # <merged_root_dirname>/<session>/frame_placement/. All blocks are evaluated,
+  # then the run raises listing every failed block.
+  place_frames_on_nerve_ttl:
+    enabled: true
+    options:
+      force_processing: false
+    depends_on: []

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from scipy import signal
 
 _SRC = Path(__file__).resolve().parent.parent / "src"
 if str(_SRC) not in sys.path:
@@ -18,10 +19,12 @@ from merging.frame_placement import (  # noqa: E402
     ON_EDGE,
     FramePlacementParams,
     classify_transitions,
+    coarse_offset_from_lag,
     conduction_lag_samples,
     evaluate_acceptance,
     fit_block_offset,
     fit_offset,
+    led_state_on_sample_grid,
     linearised_roi_mean,
     list_glitch_frames,
     normalise_led,
@@ -362,3 +365,35 @@ def test_params_validation():
 def test_conduction_lag_rounds_to_nearest_sample():
     assert conduction_lag_samples(0.0126, 1000) == 13
     assert int(1000 * 0.0126) == 12
+
+
+# ---------------------------------------------------------------------------
+# Coarse placement helpers
+# ---------------------------------------------------------------------------
+
+
+def test_led_state_on_sample_grid_holds_each_frame_from_its_first_row():
+    grid = led_state_on_sample_grid(np.array([0, 1, 1, 0]), frame_period_ms=2.5, sample_period_ms=1.0)
+    # first rows round(k*2.5) = 0, 2, 5, 8 (banker's rounding of 2.5 and 7.5); 10 rows in total
+    assert grid.tolist() == [0, 0, 1, 1, 1, 1, 1, 1, 0, 0]
+
+
+def test_led_state_on_sample_grid_rejects_non_binary_state():
+    with pytest.raises(ValueError):
+        led_state_on_sample_grid(np.array([0, 2, 1]), 33.3, 1.0)
+
+
+def test_coarse_offset_from_lag_places_frame_zero_mid_exposure():
+    assert coarse_offset_from_lag(0, 0.0, 1.0, 33.3446) == pytest.approx(16.6723)
+    # positive lag: grid row r matches nerve sample r - lag, so frame 0 is earlier
+    assert coarse_offset_from_lag(40, 5.0, 1.0, 30.0) == pytest.approx(5.0 - 40.0 + 15.0)
+
+
+def test_coarse_offset_from_correlation_lag_is_within_half_a_frame(block):
+    grid = led_state_on_sample_grid(block["led_on"], PARAMS.frame_period_ms, 1.0)
+    ttl = block["ttl"]
+    g, t = grid - grid.mean(), ttl - ttl.mean()
+    corr = signal.correlate(g, t, mode="full", method="fft")
+    lag = int(signal.correlation_lags(g.size, t.size, mode="full")[np.argmax(corr)])
+    coarse = coarse_offset_from_lag(lag, block["time_ms"][0], 1.0, PARAMS.frame_period_ms)
+    assert abs(coarse - block["a"]) < PARAMS.frame_period_ms / 2
