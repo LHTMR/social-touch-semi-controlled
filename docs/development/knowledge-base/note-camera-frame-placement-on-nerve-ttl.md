@@ -16,16 +16,31 @@ between the two clocks is a blinking LED (camera) and a TTL line (nerve).
   device timestamp is the mid-exposure point, `k4a.h`, SDK 1.4). `k` must be the contiguous
   0-based frame index; a gap raises.
 - **Sub-frame edges.** A frame is a 33 ms integral, so a frame-held `led_on` flag knows an
-  edge to one frame. The one partly lit frame at a transition has lit fraction `f`; an
-  on-edge is at `T_k + (0.5 - f)*E`, an off-edge at `T_k + (f - 0.5)*E`. Residuals drop
-  from about 15 ms (frame-held) to 3 to 5 ms. The on-edge residuals sit about 8 ms above the
-  off-edge ones (cause unknown, risk R6); both polarities are pooled so the gap cancels in
-  `a`, and both means are reported per block.
-- **P is shared, E is nominal.** `P = 33.3446 ms` (338.3 ppm above nominal, 55 blocks,
-  inverse variance) and `E = 33.33 ms` are config values with provenance in the YAML and
+  edge to one frame. The one partly lit frame at a transition has lit fraction `f`; with the
+  corrected share `f_true = f**g` (see below), an on-edge is at `T_k + (0.5 - f_true)*E`,
+  an off-edge at `T_k + (f_true - 0.5)*E`. Residuals drop from about 15 ms (frame-held) to
+  about 1.4 ms (median SD). Both polarities are pooled in `a` and both residual means are
+  reported per block.
+- **P is shared; E and g are calibrated.** `P = 33.3446 ms` (338.3 ppm above nominal, 55
+  blocks, inverse variance), `E = 28.4 ms` and `g = 1.595` are config values with provenance in the YAML and
   in every sidecar row. 1 ppm of error in `P` is 1 microsecond per second, so a 10 min
   block drifts 30 ms for 50 ppm; the residual-vs-time slope is reported and a slope beyond
   2 standard errors is a warning.
+
+## Brightness is not lit time
+
+The brightness of a partly lit frame, normalised between its local off and on levels, is
+not the share of the exposure during which the LED was on. Read linearly with the nominal
+frame length (`E` = 33.33 ms), it placed on-edges about 8 ms later than off-edges relative
+to the TTL and gave a median residual SD of 4.7 ms. A calibration fitted from nerve TTL
+pulse durations (281 pulses with both edges partly lit over 87 blocks: the TTL pulse
+duration must equal the duration between the two LED edges) gives `f_true = f**g` with
+`g` = 1.595 (95% CI 1.568 to 1.624) and `E` = 28.4 ms (27.6 to 29.2), one `g` for both
+polarities. With it the on/off gap vanishes (median on and off residual means 0.0 ms) and
+the median residual SD is 1.4 ms. `E` shorter than `P` means an edge can fall between two
+exposures (no partly lit frame); such edges stay excluded. The smaller residuals resolve a
+residual-vs-time slope of about +0.03 ms/s in most blocks, consistent with `P` (measured
+with the uncorrected model) being about 30 ppm short.
 
 ## Why the frame period is not fitted per block
 
@@ -47,10 +62,10 @@ two frames (class `double`) are excluded.
 
 ## Acceptance
 
-Fail only on 0 usable edges or residual SD >= 8 ms; warn from 5 ms. The first draft
-(n >= 3, SD < 5 ms) would have failed about 36 of 99 blocks on SD alone (34 in the 5 to
-8 ms band, 2 above 8 ms) because the on-minus-off gap inflates the pooled SD (median
-4.7 ms). Changing a
+Fail only on 0 usable edges or residual SD >= 8 ms; warn from 5 ms. With the uncorrected
+lit fraction, the first draft (n >= 3, SD < 5 ms) would have failed about 36 of 99 blocks on
+SD alone because the on-minus-off gap inflated the pooled SD (median 4.7 ms); with the
+correction 97 of 99 blocks are under 5 ms. Changing a
 threshold is a data decision, not an implementation one. All blocks are evaluated before
 failures are reported.
 

@@ -22,6 +22,7 @@ from merging.frame_placement import (  # noqa: E402
     classify_transitions,
     coarse_offset_from_lag,
     conduction_lag_samples,
+    corrected_lit_fraction,
     evaluate_acceptance,
     fit_block_offset,
     fit_offset,
@@ -33,6 +34,7 @@ from merging.frame_placement import (  # noqa: E402
     pair_edges,
     place_frames_on_sample_rows,
     robust_levels,
+    subframe_edge_offset_ms,
     ttl_edges,
     validate_frame_index,
 )
@@ -40,7 +42,8 @@ from merging.frame_placement import (  # noqa: E402
 # Values mirror the stage configuration (configs/merging_pipeline_frame_placement_dag.yaml).
 PARAMS = FramePlacementParams(
     frame_period_ms=33.3446,
-    exposure_ms=33.33,
+    exposure_ms=28.4,
+    lit_fraction_exponent=1.595,
     lit_fraction_bounds=(0.1, 0.9),
     min_edge_contrast=0.3,
     glitch_factor=1.0,
@@ -59,16 +62,27 @@ PARAMS = FramePlacementParams(
 # ---------------------------------------------------------------------------
 
 
-def _simulate_block(a_ms, period_ms, exposure_ms, n_frames, edge_times_ms, off_val=10.0, on_val=50.0):
+def _simulate_block(
+    a_ms,
+    period_ms,
+    exposure_ms,
+    n_frames,
+    edge_times_ms,
+    off_val=10.0,
+    on_val=50.0,
+    exponent=PARAMS.lit_fraction_exponent,
+):
     """Frames exposed over [T_k - E/2, T_k + E/2], T_k = a + k*P; LED on between
-    consecutive (on, off) edge times. TTL sampled at 1 kHz on integer ms."""
+    consecutive (on, off) edge times. The brightness of a frame lit for a share s
+    of its exposure follows the inverse lit-fraction correction, s ** (1/g).
+    TTL sampled at 1 kHz on integer ms."""
     t_frames = a_ms + np.arange(n_frames) * period_ms
     lo, hi = t_frames - exposure_ms / 2, t_frames + exposure_ms / 2
     on_starts, on_ends = edge_times_ms[0::2], edge_times_ms[1::2]
     lit = np.zeros(n_frames)
     for s, e in zip(on_starts, on_ends):
         lit += np.clip(np.minimum(hi, e) - np.maximum(lo, s), 0, None) / exposure_ms
-    x = off_val + (on_val - off_val) * lit
+    x = off_val + (on_val - off_val) * lit ** (1.0 / exponent)
     led_on = (lit >= 0.5).astype(int)
     time_ms = np.arange(0.0, float(np.ceil(t_frames[-1] + period_ms)))
     ttl = np.zeros_like(time_ms)
@@ -113,6 +127,7 @@ def test_recovers_offset_noise_free_both_polarities_unbiased(block):
     # Noise-free residuals are float round-off, so only the failure list is checked.
     assert not evaluate_acceptance(fit, PARAMS).failures
     assert fit.period_ms == PARAMS.frame_period_ms and fit.exposure_ms == PARAMS.exposure_ms
+    assert fit.lit_fraction_exponent == PARAMS.lit_fraction_exponent
 
 
 def test_led_edge_times_match_true_edges(block):
@@ -211,7 +226,9 @@ def test_classification_single_on_edge_position():
     e = _on_edge_case(0.0, 0.4)
     assert (e.edge_class, e.reason, e.polarity, e.frame_k) == ("single", "", ON_EDGE, 9)
     assert e.lit_fraction == pytest.approx(0.4) and e.contrast == pytest.approx(1.0)
-    assert e.subframe_offset_ms == pytest.approx(9 * PARAMS.frame_period_ms + (0.5 - 0.4) * PARAMS.exposure_ms)
+    share = 0.4**PARAMS.lit_fraction_exponent
+    assert e.corrected_lit_fraction == pytest.approx(share)
+    assert e.subframe_offset_ms == pytest.approx(9 * PARAMS.frame_period_ms + (0.5 - share) * PARAMS.exposure_ms)
 
 
 def test_classification_single_off_edge_position():
@@ -219,7 +236,52 @@ def test_classification_single_off_edge_position():
     led_on = np.array([1] * 9 + [0] * 9)
     (e,) = classify_transitions(r, led_on, np.array([], dtype=int), PARAMS)
     assert (e.edge_class, e.polarity, e.frame_k) == ("single", OFF_EDGE, 8)
-    assert e.subframe_offset_ms == pytest.approx(8 * PARAMS.frame_period_ms + (0.25 - 0.5) * PARAMS.exposure_ms)
+    share = 0.25**PARAMS.lit_fraction_exponent
+    assert e.subframe_offset_ms == pytest.approx(8 * PARAMS.frame_period_ms + (share - 0.5) * PARAMS.exposure_ms)
+
+
+# ---------------------------------------------------------------------------
+# Lit-fraction correction: known edge time -> brightness -> recovered edge time
+# ---------------------------------------------------------------------------
+
+EDGE_TIME_TOL_MS = 1e-6  # noise-free: float round-off only
+
+
+def _measured_lit_fraction(edge_rel_ms, polarity, params=PARAMS):
+    """Brightness-derived lit fraction of a frame with T_k = 0 and an LED edge at
+    ``edge_rel_ms``: the lit share of the exposure through the inverse correction
+    ``f_meas = share ** (1/g)`` (on-edge lit at the end, off-edge at the start)."""
+    half = params.exposure_ms / 2
+    lit_ms = half - edge_rel_ms if polarity == ON_EDGE else edge_rel_ms + half
+    return (lit_ms / params.exposure_ms) ** (1.0 / params.lit_fraction_exponent)
+
+
+@pytest.mark.parametrize("polarity", [ON_EDGE, OFF_EDGE])
+@pytest.mark.parametrize("edge_rel_ms", np.linspace(-12.0, 12.0, 9))
+def test_corrected_lit_fraction_recovers_edge_time(polarity, edge_rel_ms):
+    f_meas = _measured_lit_fraction(edge_rel_ms, polarity)
+    share = corrected_lit_fraction(f_meas, PARAMS.lit_fraction_exponent)
+    recovered = subframe_edge_offset_ms(share, polarity, PARAMS.exposure_ms)
+    assert recovered == pytest.approx(edge_rel_ms, abs=EDGE_TIME_TOL_MS)
+
+
+@pytest.mark.parametrize("polarity", [ON_EDGE, OFF_EDGE])
+@pytest.mark.parametrize("edge_rel_ms", [-8.0, -3.0, 0.0, 4.0, 8.0])
+def test_classified_edge_time_from_brightness(polarity, edge_rel_ms):
+    f_meas = _measured_lit_fraction(edge_rel_ms, polarity)
+    if polarity == ON_EDGE:  # partly lit frame 9, the first frame flagged on
+        r, led_on, k = [0.0] * 9 + [f_meas] + [1.0] * 8, [0] * 9 + [1] * 9, 9
+    else:  # partly lit frame 8, the last frame flagged on
+        r, led_on, k = [1.0] * 8 + [f_meas] + [0.0] * 9, [1] * 9 + [0] * 9, 8
+    (e,) = classify_transitions(np.array(r), np.array(led_on), np.array([], dtype=int), PARAMS)
+    assert (e.edge_class, e.polarity, e.frame_k) == ("single", polarity, k)
+    assert e.subframe_offset_ms == pytest.approx(k * PARAMS.frame_period_ms + edge_rel_ms, abs=EDGE_TIME_TOL_MS)
+    # Without the correction (g = 1) the same brightness misplaces a mid-frame edge by several ms.
+    (u,) = classify_transitions(
+        np.array(r), np.array(led_on), np.array([], dtype=int), replace(PARAMS, lit_fraction_exponent=1.0)
+    )
+    if edge_rel_ms == 0.0:
+        assert abs(u.subframe_offset_ms - e.subframe_offset_ms) > 3.0
 
 
 @pytest.mark.parametrize(
@@ -358,6 +420,8 @@ def test_params_validation():
         replace(PARAMS, lit_fraction_bounds=(0.9, 0.1))
     with pytest.raises(ValueError):
         replace(PARAMS, warn_residual_sd_ms=9.0)
+    with pytest.raises(ValueError):
+        replace(PARAMS, lit_fraction_exponent=0.0)
 
 
 # ---------------------------------------------------------------------------

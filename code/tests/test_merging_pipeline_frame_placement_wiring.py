@@ -152,5 +152,5 @@ def test_frame_placement_dag_parameters_load() -> None:
 
     parameters = yaml.safe_load((CONFIGS_DIR / "merging_pipeline_frame_placement_dag.yaml").read_text())["parameters"]
     for key in ("merged_root_dirname", "neural_quality_xlsx", "nerve_metadata_csv", "forward_filled_columns",
-                "camera_frame_period_ms", "exposure_ms", "max_residual_sd_ms", "warn_residual_sd_ms"):
+                "camera_frame_period_ms", "exposure_ms", "lit_fraction_exponent", "max_residual_sd_ms", "warn_residual_sd_ms"):
         assert key in parameters, key

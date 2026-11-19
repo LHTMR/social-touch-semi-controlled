@@ -27,6 +27,11 @@ the LED was on. Hence
 * off-edge: the LED switched off at ``T_k + (f - 0.5) * E``
   (lit for the first ``f*E`` of the window).
 
+The measured lit fraction (from brightness) is not proportional to the lit
+share of the exposure. Before the conversion to time it is corrected with
+``f = f_meas ** g`` (one exponent ``g`` for both polarities), the calibration
+fitted from nerve TTL pulse durations; ``g`` and ``E`` come from configuration.
+
 The offset fit is ordinary least squares for a single intercept over both
 polarities: ``a = mean(ttl_i - (k_i*P + s_i))`` where ``s_i`` is the sub-frame
 term above. Pooling the polarities cancels a constant on/off asymmetry in
@@ -55,6 +60,7 @@ __all__ = [
     "classify_transitions",
     "coarse_offset_from_lag",
     "conduction_lag_samples",
+    "corrected_lit_fraction",
     "evaluate_acceptance",
     "fit_block_offset",
     "fit_offset",
@@ -66,6 +72,7 @@ __all__ = [
     "pair_edges",
     "place_frames_on_sample_rows",
     "robust_levels",
+    "subframe_edge_offset_ms",
     "ttl_edges",
     "validate_frame_index",
 ]
@@ -110,6 +117,8 @@ class FramePlacementParams:
     Attributes:
         frame_period_ms: shared camera frame period ``P``.
         exposure_ms: exposure window ``E`` used for sub-frame placement.
+        lit_fraction_exponent: ``g`` in the lit-fraction correction
+            ``f = f_meas ** g`` applied before the conversion to time.
         lit_fraction_bounds: open interval ``(low, high)`` of an accepted lit
             fraction.
         min_edge_contrast: minimum ``on_local - off_local`` (normalised units).
@@ -128,6 +137,7 @@ class FramePlacementParams:
 
     frame_period_ms: float
     exposure_ms: float
+    lit_fraction_exponent: float
     lit_fraction_bounds: tuple[float, float]
     min_edge_contrast: float
     glitch_factor: float
@@ -145,6 +155,8 @@ class FramePlacementParams:
             raise ValueError(f"lit_fraction_bounds must satisfy 0 <= low < high <= 1, got {self.lit_fraction_bounds}")
         if self.frame_period_ms <= 0 or self.exposure_ms <= 0:
             raise ValueError("frame_period_ms and exposure_ms must be positive")
+        if self.lit_fraction_exponent <= 0:
+            raise ValueError("lit_fraction_exponent must be positive")
         if not 1 <= self.min_local_level_frames <= self.local_level_frames:
             raise ValueError("need 1 <= min_local_level_frames <= local_level_frames")
         if self.warn_residual_sd_ms > self.max_residual_sd_ms:
@@ -165,7 +177,9 @@ class TransitionEdge:
         contrast: ``on_local - off_local``, NaN if unknown.
         lit_fraction_prev, lit_fraction_next: ``f`` of frames ``j-1`` and ``j``.
         frame_k: the partly lit frame of a ``single`` edge, else -1.
-        lit_fraction: ``f`` of ``frame_k``, else NaN.
+        lit_fraction: measured ``f`` of ``frame_k``, else NaN.
+        corrected_lit_fraction: ``lit_fraction ** g``, the lit share of the
+            exposure used for the edge time, else NaN.
         subframe_offset_ms: edge time minus ``a`` (``k*P + s``) for a
             ``single`` edge, else NaN.
         pairing_time_rel_ms: edge time minus ``a`` used for pairing: the
@@ -184,6 +198,7 @@ class TransitionEdge:
     lit_fraction_next: float
     frame_k: int
     lit_fraction: float
+    corrected_lit_fraction: float
     subframe_offset_ms: float
     pairing_time_rel_ms: float
 
@@ -221,6 +236,7 @@ class BlockFit:
     residual_slope_se_ms_per_s: float
     period_ms: float
     exposure_ms: float
+    lit_fraction_exponent: float
     residuals_ms: tuple[float, ...]
     glitch_frames: tuple[int, ...]
     glitch_values: tuple[float, ...]
@@ -363,9 +379,29 @@ def _excluded_edge(
         lit_fraction_next=levels.get("lit_fraction_next", nan),
         frame_k=-1,
         lit_fraction=nan,
+        corrected_lit_fraction=nan,
         subframe_offset_ms=nan,
         pairing_time_rel_ms=(j - 0.5) * period,
     )
+
+
+def corrected_lit_fraction(lit_fraction: float, exponent: float) -> float:
+    """Lit share of the exposure from the measured lit fraction, ``f_meas ** g``.
+
+    Same exponent for on- and off-edges. An accepted partly lit frame has
+    ``f_meas`` in ``(0, 1)``, so the result stays in ``(0, 1)``.
+    """
+    return float(lit_fraction) ** float(exponent)
+
+
+def subframe_edge_offset_ms(lit_share: float, polarity: int, exposure_ms: float) -> float:
+    """Edge time minus the frame time ``T_k`` for a frame lit during ``lit_share`` of ``E``.
+
+    On-edge: lit for the last ``lit_share*E`` of the window -> ``(0.5 - lit_share) * E``.
+    Off-edge: lit for the first ``lit_share*E`` of the window -> ``(lit_share - 0.5) * E``.
+    """
+    sign = 1.0 if polarity == ON_EDGE else -1.0
+    return sign * (0.5 - lit_share) * exposure_ms
 
 
 def _classify_one(
@@ -409,10 +445,8 @@ def _classify_one(
         return _excluded_edge(j, polarity, REASON_DOUBLE, period, CLASS_DOUBLE, **levels)
 
     k, f = (j - 1, f_prev) if partial[0] else (j, f_next)
-    # On-edge: lit for the last f*E of the window  -> edge at T_k + (0.5 - f) * E.
-    # Off-edge: lit for the first f*E of the window -> edge at T_k + (f - 0.5) * E.
-    sign = 1.0 if polarity == ON_EDGE else -1.0
-    edge_rel = k * period + sign * (0.5 - f) * params.exposure_ms
+    f_true = corrected_lit_fraction(f, params.lit_fraction_exponent)
+    edge_rel = k * period + subframe_edge_offset_ms(f_true, polarity, params.exposure_ms)
     return TransitionEdge(
         transition_frame=j,
         polarity=polarity,
@@ -425,6 +459,7 @@ def _classify_one(
         lit_fraction_next=f_next,
         frame_k=int(k),
         lit_fraction=f,
+        corrected_lit_fraction=f_true,
         subframe_offset_ms=edge_rel,
         pairing_time_rel_ms=edge_rel,
     )
@@ -622,6 +657,7 @@ def fit_offset(
         residual_slope_se_ms_per_s=slope_se,
         period_ms=params.frame_period_ms,
         exposure_ms=params.exposure_ms,
+        lit_fraction_exponent=params.lit_fraction_exponent,
         residuals_ms=tuple(float(v) for v in residuals),
         glitch_frames=tuple(int(g) for g in glitch_frames),
         glitch_values=tuple(float(v) for v in glitch_values),

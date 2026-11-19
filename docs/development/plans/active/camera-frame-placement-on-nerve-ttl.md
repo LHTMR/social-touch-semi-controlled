@@ -57,7 +57,7 @@ Output goes to a new folder; existing merged data is untouched.
 - **Frame time T_k:** nerve-clock time of the middle of the exposure of frame k, `T_k = a + k*P`. Convention: Azure Kinect device
   timestamp = mid-point of exposure (`k4a.h`, SDK 1.4). `k` is the frame index (0-based, contiguous; a gap raises).
 - **P:** shared frame period, 33.3446 ms (config value with provenance, see below). **E:** exposure window length used for edge
-  placement, 33.33 ms (config; prototype regression slope 32.7 ms, 95% interval 29.4-36.4).
+  placement, 28.4 ms since Phase 5 (config; calibration fitted from nerve TTL pulse durations, 95% CI 27.6-29.2; was 33.33 ms).
 - **Normalised LED signal r:** ROI mean of gamma-linearised green (gamma 2.2) per frame, then
   `(x - off_level) / (on_level - off_level)` with block robust levels: `off_level` = median of frames with `led_on == 0`, `on_level` = median
   of frames with `led_on == 1`. Never min/max (see risk R1).
@@ -68,7 +68,7 @@ Output goes to a new folder; existing merged data is untouched.
 - **Lit fraction f:** `(r_k - off_local) / (on_local - off_local)` of the transition frame k, accepted only if `0.1 < f < 0.9` for exactly one
   of the two frames of the pair ("single"). Zero such frames = class `none`; two = `double`; both are excluded.
 - **Edge contrast:** `on_local - off_local` in normalised units; edge excluded if below 0.3 (logged per edge with its value).
-- **LED edge time (nerve clock):** on-edge `T_k + (0.5 - f)*E`; off-edge `T_k + (f - 0.5)*E`. **TTL edge time:** time of the first nerve
+- **LED edge time (nerve clock):** on-edge `T_k + (0.5 - f)*E`; off-edge `T_k + (f - 0.5)*E`, with `f` replaced by `f**g` (`lit_fraction_exponent` g = 1.595) since Phase 5. **TTL edge time:** time of the first nerve
   sample in the new `TTL_Aut` state; an edge adjacent to a NaN sample is not an edge.
 - **Paired edge:** a TTL edge and the nearest same-polarity LED edge within 100 ms after coarse placement; no LED edge used twice (asserted).
 - **Residual:** TTL edge time minus (`a + k*P` + sub-frame term) after the fit. **Usable edge:** paired, class "single", contrast >= 0.3, no glitch, no NaN.
@@ -207,6 +207,21 @@ Frames outside the nerve recording are dropped: 37 blocks lose frames, 47626 aft
 
 **Files Modified:** `code/scripts/merging_pipeline_neuron_to_kinect_auto.py`, `code/tests/test_merging_pipeline_frame_placement_wiring.py` (new), `configs/merging_pipeline_frame_placement_dag.yaml`, `docs/changelogs/camera-frame-placement-on-nerve-ttl.md` (new), `docs/development/knowledge-base/note-camera-frame-placement-on-nerve-ttl.md` (new) + index row, `configs/README.md`
 **Dependencies:** Phase 3
+
+### Phase 5: Brightness-to-time correction
+**Started:** 2026-11-19 19:00
+**Completed:** 2026-11-19 19:06
+**Goal:** convert the lit fraction of a partly lit frame to time with a calibration fitted from nerve TTL pulse durations, then rerun the merge for all blocks.
+
+- [x] 5.1 Correct the measured lit fraction before converting it to time: `f_true = f_meas ** g` (same g for on and off edges; on: lit part is the end of the exposure, off: lit part is the start)
+- [x] 5.2 Config values with provenance: g = 1.595 (95% CI 1.568-1.624) and exposure E = 28.4 ms (95% CI 27.6-29.2), replacing E = 33.33 ms; fitted from 281 pulses with both edges partly lit over 87 blocks. Any edge window that uses E uses the same value
+- [x] 5.3 Unit tests on synthetic data: known edge time -> brightness through the inverse correction -> recovered edge time within tolerance
+- [x] 5.4 Save the first run's per-block summary (status, residual SD, on/off residual means) to `3_merged_frame_placement/_run1_summary.csv`, then rerun the merge for all blocks into `3_merged_frame_placement/`
+
+**Run 2 (all 99 blocks, 3.1 min, every sidecar refitted):** 50 pass, 47 warn, 2 fail (run 1: 59 / 37 / 3). Median residual SD 1.43 ms (run 1: 4.70); median on / off residual means 0.00 / 0.00 ms (run 1: +3.97 / -4.08). 97 merged CSVs written. Failures: ST16-02 b12 still 0 usable edges; ST16-05 b15 SD 23.9 ms over 2 edges (run 1: 16.9); ST18-01 b16 now passes (SD 2.1 ms over 2 edges). All 47 warnings are residual-vs-time slopes beyond 2 SE (no SD warning): median slope +0.036 ms/s, inverse-variance mean +0.032 ms/s, positive in 83% of blocks, i.e. the shared P looks about 32 ppm short once the sub-frame times are corrected; P left unchanged (user decision). `a` moved by a median -0.10 ms (5th-95th percentile -1.67 to +1.09). `3_merged/` unchanged (2646 files, size and mtime identical; SHA-256 of one merged CSV per session identical).
+
+**Files Modified:** `code/src/merging/frame_placement.py` (`corrected_lit_fraction`, `subframe_edge_offset_ms`, `lit_fraction_exponent`), `code/tests/test_frame_placement.py`, `code/tests/test_place_frames_on_nerve_ttl.py`, `code/tests/test_merging_pipeline_frame_placement_wiring.py`, `code/scripts/_4_merging/place_frames_on_nerve_ttl.py`, `configs/merging_pipeline_frame_placement_dag.yaml`, changelog and knowledge-base note
+**Dependencies:** Phase 4
 
 ---
 

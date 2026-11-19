@@ -45,7 +45,8 @@ from _4_merging.place_frames_on_nerve_ttl import (
 # Values mirror configs/merging_pipeline_frame_placement_dag.yaml.
 PARAMETERS = {
     "camera_frame_period_ms": 33.3446,
-    "exposure_ms": 33.33,
+    "exposure_ms": 28.4,
+    "lit_fraction_exponent": 1.595,
     "gamma": 2.2,
     "lit_fraction_bounds": [0.1, 0.9],
     "min_edge_contrast": 0.3,
@@ -85,7 +86,8 @@ def _write_block(tmp_path: Path, label: str, a_ms: float, seed: int, ttl_jitter_
     lit = np.zeros(n_frames)
     for s, e in zip(edges[0::2], edges[1::2]):
         lit += np.clip(np.minimum(hi, e) - np.maximum(lo, s), 0, None) / exposure
-    level = OFF_LINEAR + (ON_LINEAR - OFF_LINEAR) * lit
+    # Brightness of a partly lit frame through the inverse lit-fraction correction.
+    level = OFF_LINEAR + (ON_LINEAR - OFF_LINEAR) * lit ** (1.0 / CONFIG.params.lit_fraction_exponent)
     green = np.round(255.0 * level ** (1.0 / CONFIG.gamma)).astype(np.uint8)
 
     block_dir = tmp_path / label

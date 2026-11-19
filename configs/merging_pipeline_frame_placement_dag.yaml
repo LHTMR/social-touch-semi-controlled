@@ -25,9 +25,18 @@ parameters:
   # P: shared camera frame period. Measured 338.3 ppm above the nominal 33.3333 ms;
   # inverse-variance mean over 55 blocks (prototype measurements).
   camera_frame_period_ms: 33.3446
-  # E: exposure window used to place an edge inside a partly lit frame.
-  # Prototype regression slope 32.7 ms, 95% interval [29.4, 36.4].
-  exposure_ms: 33.33
+  # E: exposure window used to place an edge inside a partly lit frame (the same
+  # value wherever an edge window is used). Calibration fitted from nerve TTL pulse
+  # durations: 281 pulses with both edges partly lit over 87 blocks, E = 28.4 ms
+  # (95% CI 27.6-29.2, block bootstrap), fitted jointly with lit_fraction_exponent.
+  # Replaces 33.33 ms (nominal frame length, used with an uncorrected lit fraction).
+  exposure_ms: 28.4
+  # g: the measured lit fraction f_meas of a partly lit frame is corrected to the lit
+  # share of the exposure f = f_meas ** g before it is converted to time (same g for
+  # on- and off-edges; on-edge: lit part at the end of the exposure, off-edge: at
+  # the start). Same calibration as exposure_ms: g = 1.595 (95% CI 1.568-1.624).
+  # Distinct from gamma below (display gamma of the green channel).
+  lit_fraction_exponent: 1.595
   # Display gamma removed before the ROI mean of the green channel.
   gamma: 2.2
   # Open interval of an accepted lit fraction f of a transition frame.

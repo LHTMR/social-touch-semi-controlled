@@ -99,6 +99,7 @@ METADATA_DISTANCE_COLUMN = "electrode_endorgan_distance (cm)"
 _PARAM_KEYS = {
     "frame_period_ms": "camera_frame_period_ms",
     "exposure_ms": "exposure_ms",
+    "lit_fraction_exponent": "lit_fraction_exponent",
     "lit_fraction_bounds": "lit_fraction_bounds",
     "min_edge_contrast": "min_edge_contrast",
     "glitch_factor": "glitch_factor",
@@ -117,6 +118,7 @@ _TASK_KEYS = ("gamma", "coarse_correlation_downsampling", "max_coarse_lag_ratio"
 _PROVENANCE_COLUMNS = (
     "period_ms",
     "exposure_ms",
+    "lit_fraction_exponent",
     "gamma",
     "lit_fraction_low",
     "lit_fraction_high",
@@ -181,6 +183,7 @@ class FramePlacementTaskConfig:
         return {
             "period_ms": p.frame_period_ms,
             "exposure_ms": p.exposure_ms,
+            "lit_fraction_exponent": p.lit_fraction_exponent,
             "gamma": self.gamma,
             "lit_fraction_low": p.lit_fraction_bounds[0],
             "lit_fraction_high": p.lit_fraction_bounds[1],
