@@ -13,7 +13,14 @@ parameters:
       valid_configs_ST13-03, valid_configs_ST14-01, valid_configs_ST14-02,
       valid_configs_ST14-04, valid_configs_ST16-02, valid_configs_ST16-03,
       valid_configs_ST16-05, valid_configs_ST18-01, valid_configs_ST18-04]
-  # Output root, beside 3_merged under the project data root.
+  # Path to the experimenter-maintained xlsx file that annotates unusable trials
+  # (same file as merging_pipeline_neuron_to_kinect_auto_dag.yaml). Relative paths
+  # are resolved from the project data root.
+  neural_quality_xlsx: "F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect
+    MNG/03_metadata/semicontrolled_data-collection_quality-check.xlsx"
+  # Output root, beside 3_merged under the project data root. Read once per block
+  # by resolve_filenames; every output of this DAG (sidecar, merged, filtered)
+  # goes below it. Absent from the existing DAG, which keeps 3_merged.
   merged_root_dirname: 3_merged_frame_placement
   # P: shared camera frame period. Measured 338.3 ppm above the nominal 33.3333 ms;
   # inverse-variance mean over 55 blocks (prototype measurements).
@@ -62,9 +69,27 @@ tasks:
   # Fits the frame offset per block and writes one sidecar CSV per block in
   # <merged_root_dirname>/<session>/frame_placement/ and, for every block that
   # does not fail, its merged CSV in <merged_root_dirname>/<session>/blocks_merged/.
-  # All blocks are evaluated, then the run raises listing every failed block.
+  # A block that fails acceptance is logged with its reason and gets no merged CSV;
+  # the remaining blocks and sessions continue.
   place_frames_on_nerve_ttl:
     enabled: true
     options:
       force_processing: false
     depends_on: []
+
+  # Unchanged tasks of the existing DAG, run on the new root.
+  filter_by_neural_quality:
+    enabled: true
+    options:
+      force_processing: false
+      # When true, discard all trials from the first Not2Use trial onward (truncate).
+      discard_from_first_not2use: true
+    depends_on: [place_frames_on_nerve_ttl]
+
+  # Reduces the Space-1 per-vertex contact depth field to the frames that survive
+  # into the filtered merged CSV (keyed on frame_index).
+  filter_contact_depth_field_by_neural_quality:
+    enabled: true
+    options:
+      force_processing: false
+    depends_on: [filter_by_neural_quality]

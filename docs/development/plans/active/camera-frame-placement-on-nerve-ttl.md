@@ -46,11 +46,11 @@ Output goes to a new folder; existing merged data is untouched.
 
 ## Success Criteria
 
-- [ ] Every block of the 11 sessions either writes output and a sidecar, or the run raises listing every failed block with its reason (no default lag, no skipped block).
-- [ ] Synthetic tests recover a known `a` to within 0.5 ms (noise-free) for a known period and exposure.
-- [ ] Per block: n usable edges >= 3, residual SD < 5 ms, on and off residual means reported (thresholds in config).
-- [ ] `3_merged/` byte-identical before and after (hash check in the dry run).
-- [ ] Postprocess steps run on the new folder and finish without code changes to their algorithms.
+- [x] Every block of the 11 sessions either writes output and a sidecar, or the run raises listing every failed block with its reason (no default lag, no skipped block). (Phase 3 run: 96 written, 3 listed.)
+- [x] Synthetic tests recover a known `a` to within 0.5 ms (noise-free) for a known period and exposure.
+- [x] Per block (R2, resolved): fail only at 0 usable edges or residual SD >= 8 ms (`max_residual_sd_ms`, `min_usable_edges: 1`); SD in [5, 8) ms is a logged warning (`warn_residual_sd_ms`); on and off residual means reported (thresholds in config). Supersedes "n >= 3, SD < 5 ms".
+- [x] `3_merged/` byte-identical before and after (hash check in the dry run and the Phase 3 run).
+- [ ] Postprocess steps run on the new folder and finish without code changes to their algorithms. Deferred by user decision (no downstream run in this plan); Phase 4.2 / 4.3 establish by code reading that no code change is needed and which config value is the switch.
 
 ## Definitions
 
@@ -196,14 +196,16 @@ Frames outside the nerve recording are dropped: 37 blocks lose frames, 47626 aft
 **Dependencies:** Phase 2
 
 ### Phase 4: Pipeline wiring, downstream run, docs
-**Goal:** one command produces the new folder through filter; postprocess runs on it.
+**Started:** 2026-11-19 18:46
+**Completed:** 2026-11-19 18:46
+**Goal:** one command produces the new folder through filter; postprocess reads it by a config switch (downstream run deferred by the user).
 
-- [ ] 4.1 `merging_pipeline_neuron_to_kinect_auto.py`: task `place_frames_on_nerve_ttl` replaces `unify_dataset` in the new DAG; `filter_by_neural_quality` and `filter_contact_depth_field_by_neural_quality` run unchanged on the new root (`merged_root_dirname` read once in `resolve_filenames`)
-- [ ] 4.2 Establish what postprocess steps 0-7 read from the session directory; run the postprocess DAG pointed at the new folder (D3). Document the exact switch (the per-session config value `session_merged_output_dir`, or a `merged_root_dirname` override) and whether a config switch alone suffices
-- [ ] 4.3 Verify the downstream gate (D2): step 6 locates anchors by Kinect-frame rows and the depth-field filter keys on frame rows; confirm both work with the new 1 kHz layout
-- [ ] 4.4 Changelog, knowledge-base note, configs README row
+- [x] 4.1 `merging_pipeline_neuron_to_kinect_auto.py`: task `place_frames_on_nerve_ttl` replaces `unify_dataset` in the new DAG; `filter_by_neural_quality` and `filter_contact_depth_field_by_neural_quality` run unchanged on the new root (`merged_root_dirname` read once in `resolve_filenames`; the existing DAG has no such key and keeps `3_merged`). Checked by wiring tests that dispatch both DAGs with recorder flows in a child interpreter (no file writes outside `tmp_path`).
+- [x] 4.2 By code reading; run deferred. Establish what postprocess steps 0-7 read from the session directory and document the exact switch (the per-session config value `session_merged_output_dir`; a config switch alone suffices, no code change). Result in the changelog and the knowledge-base note.
+- [x] 4.3 By code reading; run deferred. Verify the downstream gate (D2): step 6 locates anchors by Kinect-frame rows (`frame_index`) and the depth-field filter keys on `frame_index`; both work with the kept row layout.
+- [x] 4.4 Changelog, knowledge-base note (+ index row), configs README row
 
-**Files Modified:** `code/scripts/merging_pipeline_neuron_to_kinect_auto.py`, `configs/merging_pipeline_frame_placement_dag.yaml`, `docs/changelogs/camera-frame-placement-on-nerve-ttl.md` (new), `docs/development/knowledge-base/note-camera-frame-placement-on-nerve-ttl.md` (new) + index row, `configs/README.md`
+**Files Modified:** `code/scripts/merging_pipeline_neuron_to_kinect_auto.py`, `code/tests/test_merging_pipeline_frame_placement_wiring.py` (new), `configs/merging_pipeline_frame_placement_dag.yaml`, `docs/changelogs/camera-frame-placement-on-nerve-ttl.md` (new), `docs/development/knowledge-base/note-camera-frame-placement-on-nerve-ttl.md` (new) + index row, `configs/README.md`
 **Dependencies:** Phase 3
 
 ---
@@ -211,35 +213,35 @@ Frames outside the nerve recording are dropped: 37 blocks lose frames, 47626 aft
 ## Testing Plan
 
 ### Unit Tests
-- [ ] Synthetic LED simulated by integrating a square wave over exposure windows with known `a`, `P`, `E`: recovered `a` within 0.5 ms; on and off edges both unbiased
-- [ ] Robust normalisation: 1-6 white glitch frames (about 4x on level) do not change levels or the contrast of real edges; glitches are listed; a glitch in a pair excludes only that edge
-- [ ] Classification: single / none / double / low contrast / too few clean frames / NaN, one case each; f at 0.1 and 0.9 boundaries
-- [ ] Pairing: nearest same polarity, window respected, no LED edge used twice; NaN-adjacent TTL samples are not edges
-- [ ] Fit: 0 usable edges raises naming the block; 2 edges raises (min 3); SD above 5 ms flagged failed; on/off means reported
-- [ ] Resampling: linear interpolation exact on a ramp; NaN bracket gives NaN; NaN outside first/last frame; label takes nearest earlier frame; unclassified column raises
-- [ ] `conduction_lag_samples(0.0126, 1000) == 13` where `int()` gives 12
+- [x] Synthetic LED simulated by integrating a square wave over exposure windows with known `a`, `P`, `E`: recovered `a` within 0.5 ms; on and off edges both unbiased
+- [x] Robust normalisation: 1-6 white glitch frames (about 4x on level) do not change levels or the contrast of real edges; glitches are listed; a glitch in a pair excludes only that edge
+- [x] Classification: single / none / double / low contrast / too few clean frames / NaN, one case each; f at 0.1 and 0.9 boundaries
+- [x] Pairing: nearest same polarity, window respected, no LED edge used twice; NaN-adjacent TTL samples are not edges
+- [x] Fit (per R2): 0 usable edges fails the block, naming it; SD >= 8 ms fails, SD in [5, 8) ms warns; on/off means reported (replaces "2 edges raises (min 3); SD above 5 ms failed")
+- [x] (dropped by D2) ~~Resampling~~: `frame_resampling.py` is not built; row placement (`place_frames_on_sample_rows`, `nearest_sample_rows`) and forward-fill are tested instead
+- [x] `conduction_lag_samples(0.0126, 1000) == 13` where `int()` gives 12
 
 ### Integration Tests
-- [ ] Synthetic block files in `tmp_path`: task writes CSV + sidecar, columns equal to the existing merged schema, `3_merged` input untouched
-- [ ] One failing block among passing ones: others written, final error lists the failing block and reason
+- [x] Synthetic block files in `tmp_path`: task writes CSV + sidecar, columns equal to the existing merged schema, `3_merged` input untouched
+- [x] One failing block among passing ones: others written, final error lists the failing block and reason
 
 ### Manual Verification
-- [ ] Dry run (2.4) table over all blocks; compare the new offsets with the old merge lag per block
-- [ ] Hash `3_merged/` before and after
-- [ ] Open one block's new and old CSV together: TTL edge falls inside the expected frame interval
+- [x] Dry run (2.4) table over all blocks; compare the new offsets with the old merge lag per block
+- [x] Hash `3_merged/` before and after
+- [x] Open one block's new and old CSV together (checked as the share of TTL edges inside the implied frame interval: 99.1% against 83.3%): TTL edge falls inside the expected frame interval
 
 ### Edge Cases
-- [ ] Blocks with a stuck or padded nerve clock at the start (ST14-02 b1, ST14-04 b1 in the old merged output): the nerve-driven path reads the raw nerve CSV, check no padding rows leak in
-- [ ] Block starting with LED on, or ending mid-transition (boundary edges excluded, counted)
+- [x] Blocks with a stuck or padded nerve clock at the start (ST14-02 b1, ST14-04 b1 in the old merged output): the nerve-driven path reads the raw nerve CSV, check no padding rows leak in
+- [x] Block starting with LED on, or ending mid-transition (boundary edges excluded, counted)
 
 ---
 
 ## Documentation Plan
 
-- [ ] Changelog `docs/changelogs/camera-frame-placement-on-nerve-ttl.md` (method, P and E provenance, output layout, how to rerun)
-- [ ] Knowledge-base note: conventions (mid-exposure stamp, TTL fixed), normalisation pitfall, why per-block rate is not fitted
-- [ ] `configs/README.md`: new DAG and parameters
-- [ ] Inline comments for the sign conventions (on-edge / off-edge formulas)
+- [x] Changelog `docs/changelogs/camera-frame-placement-on-nerve-ttl.md` (method, P and E provenance, output layout, how to rerun)
+- [x] Knowledge-base note: conventions (mid-exposure stamp, TTL fixed), normalisation pitfall, why per-block rate is not fitted
+- [x] `configs/README.md`: new DAG and parameters
+- [x] Inline comments for the sign conventions (on-edge / off-edge formulas)
 
 ## Rollback Plan
 

@@ -26,6 +26,7 @@ They map directly to the top-level workflow scripts in `code/scripts/`:
 | `preprocess_workflow_kinect_visualisation_dag.yaml` | `preprocess_workflow_kinect_visualisation.py` |
 | `postprocess_workflow_kinect_auto_dag.yaml` | `postprocess_workflow_kinect_auto.py` |
 | `merging_pipeline_neuron_to_kinect_auto_dag.yaml` | `merging_pipeline_neuron_to_kinect_auto.py` |
+| `merging_pipeline_frame_placement_dag.yaml` | `merging_pipeline_neuron_to_kinect_auto.py` (same script; `place_frames_on_nerve_ttl` replaces `unify_dataset`, outputs under `merged_root_dirname` = `3_merged_frame_placement`; parameters: shared frame period and exposure, LED edge thresholds, acceptance limits, merged-CSV layout) |
 
 ## `_dag_templates/`
 
