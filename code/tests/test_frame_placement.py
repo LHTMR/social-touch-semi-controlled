@@ -1,0 +1,364 @@
+"""Unit tests for merging.frame_placement (synthetic data only)."""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+_SRC = Path(__file__).resolve().parent.parent / "src"
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+
+from merging.frame_placement import (  # noqa: E402
+    OFF_EDGE,
+    ON_EDGE,
+    FramePlacementParams,
+    classify_transitions,
+    conduction_lag_samples,
+    evaluate_acceptance,
+    fit_block_offset,
+    fit_offset,
+    linearised_roi_mean,
+    list_glitch_frames,
+    normalise_led,
+    pair_edges,
+    robust_levels,
+    ttl_edges,
+    validate_frame_index,
+)
+
+# Values mirror the stage configuration (configs/merging_pipeline_frame_placement_dag.yaml).
+PARAMS = FramePlacementParams(
+    frame_period_ms=33.3446,
+    exposure_ms=33.33,
+    lit_fraction_bounds=(0.1, 0.9),
+    min_edge_contrast=0.3,
+    glitch_factor=1.0,
+    local_level_frames=6,
+    min_local_level_frames=3,
+    pairing_window_ms=100.0,
+    min_usable_edges=1,
+    warn_residual_sd_ms=5.0,
+    max_residual_sd_ms=8.0,
+    slope_alert_n_se=2.0,
+)
+
+
+# ---------------------------------------------------------------------------
+# Synthetic block: LED square wave integrated over exposure windows
+# ---------------------------------------------------------------------------
+
+
+def _simulate_block(a_ms, period_ms, exposure_ms, n_frames, edge_times_ms, off_val=10.0, on_val=50.0):
+    """Frames exposed over [T_k - E/2, T_k + E/2], T_k = a + k*P; LED on between
+    consecutive (on, off) edge times. TTL sampled at 1 kHz on integer ms."""
+    t_frames = a_ms + np.arange(n_frames) * period_ms
+    lo, hi = t_frames - exposure_ms / 2, t_frames + exposure_ms / 2
+    on_starts, on_ends = edge_times_ms[0::2], edge_times_ms[1::2]
+    lit = np.zeros(n_frames)
+    for s, e in zip(on_starts, on_ends):
+        lit += np.clip(np.minimum(hi, e) - np.maximum(lo, s), 0, None) / exposure_ms
+    x = off_val + (on_val - off_val) * lit
+    led_on = (lit >= 0.5).astype(int)
+    time_ms = np.arange(0.0, float(np.ceil(t_frames[-1] + period_ms)))
+    ttl = np.zeros_like(time_ms)
+    for s, e in zip(on_starts, on_ends):
+        ttl[(time_ms >= s) & (time_ms < e)] = 1.0
+    return x, led_on, ttl, time_ms
+
+
+@pytest.fixture(scope="module")
+def block():
+    rng = np.random.default_rng(20261119)
+    durations = rng.integers(400, 1500, size=24).astype(float)
+    edges = 700.0 + np.cumsum(durations)  # integer ms: TTL edge times are exact
+    a = 123.456
+    n_frames = int((edges[-1] + 900.0 - a) / PARAMS.frame_period_ms)
+    x, led_on, ttl, time_ms = _simulate_block(a, PARAMS.frame_period_ms, PARAMS.exposure_ms, n_frames, edges)
+    return {"a": a, "x": x, "led_on": led_on, "ttl": ttl, "time_ms": time_ms, "edges": edges}
+
+
+def _run_block(x, led_on, ttl, time_ms, coarse_offset_ms, params=PARAMS):
+    off, on = robust_levels(x, led_on)
+    r = normalise_led(x, off, on)
+    glitches = list_glitch_frames(r, params.glitch_factor)
+    led_edges = classify_transitions(r, led_on, glitches, params)
+    tt, tp = ttl_edges(ttl, time_ms)
+    fit, pairs = fit_block_offset(led_edges, tt, tp, coarse_offset_ms, params, glitches, r[glitches])
+    return {"levels": (off, on), "r": r, "glitches": glitches, "led_edges": led_edges, "fit": fit, "pairs": pairs}
+
+
+# ---------------------------------------------------------------------------
+# End-to-end recovery
+# ---------------------------------------------------------------------------
+
+
+def test_recovers_offset_noise_free_both_polarities_unbiased(block):
+    out = _run_block(block["x"], block["led_on"], block["ttl"], block["time_ms"], block["a"] + 40.0)
+    fit = out["fit"]
+    assert fit.n_on >= 3 and fit.n_off >= 3
+    assert abs(fit.offset_ms - block["a"]) < 0.5
+    assert abs(fit.on_residual_mean_ms) < 0.5
+    assert abs(fit.off_residual_mean_ms) < 0.5
+    # Noise-free residuals are float round-off, so only the failure list is checked.
+    assert not evaluate_acceptance(fit, PARAMS).failures
+    assert fit.period_ms == PARAMS.frame_period_ms and fit.exposure_ms == PARAMS.exposure_ms
+
+
+def test_led_edge_times_match_true_edges(block):
+    out = _run_block(block["x"], block["led_on"], block["ttl"], block["time_ms"], block["a"])
+    for e in out["led_edges"]:
+        if e.usable:
+            true_edge = block["edges"][np.argmin(np.abs(block["edges"] - (block["a"] + e.subframe_offset_ms)))]
+            assert abs(block["a"] + e.subframe_offset_ms - true_edge) < 0.5
+
+
+# ---------------------------------------------------------------------------
+# 1.1 Levels, normalisation, glitches
+# ---------------------------------------------------------------------------
+
+
+def test_linearised_roi_mean_and_scale_invariance():
+    g = np.array([[[1.0, 3.0]], [[2.0, 2.0]]])
+    assert np.allclose(linearised_roi_mean(g, 2.0), [5.0, 4.0])
+    led_on = np.array([0, 1])
+    x1 = linearised_roi_mean(np.stack([np.full((2, 2), 20.0), np.full((2, 2), 200.0)]), 2.2)
+    x2 = linearised_roi_mean(np.stack([np.full((2, 2), 20.0), np.full((2, 2), 200.0)]) / 255.0, 2.2)
+    r1, r2 = normalise_led(x1, *robust_levels(x1, led_on)), normalise_led(x2, *robust_levels(x2, led_on))
+    assert np.allclose(r1, r2)
+
+
+def test_robust_levels_are_medians_and_validate():
+    x = np.array([1.0, 2.0, 3.0, 10.0, 11.0, 100.0, np.nan])
+    led_on = np.array([0, 0, 0, 1, 1, 1, 1])
+    assert robust_levels(x, led_on) == (2.0, 11.0)
+    with pytest.raises(ValueError):
+        robust_levels(x, np.zeros(7, dtype=int))
+    with pytest.raises(ValueError):
+        robust_levels(np.array([5.0, 1.0]), np.array([0, 1]))
+    with pytest.raises(ValueError):
+        robust_levels(x, np.array([0, 0, 0, 1, 1, 2, 1]))
+
+
+def test_glitches_do_not_change_levels_or_real_edges_and_exclude_only_their_edge(block):
+    x, led_on = block["x"].copy(), block["led_on"]
+    clean = _run_block(x, led_on, block["ttl"], block["time_ms"], block["a"])
+    usable = [e for e in clean["led_edges"] if e.usable]
+    target = usable[len(usable) // 2]
+    plateau = np.flatnonzero(np.abs(clean["r"] - np.round(clean["r"])) < 1e-12)
+    near_edge = np.zeros(x.size, dtype=bool)
+    for e in clean["led_edges"]:
+        near_edge[max(e.transition_frame - 8, 0) : e.transition_frame + 8] = True
+    candidates = plateau[~near_edge[plateau]]
+    glitch_idx = np.sort(
+        np.concatenate([candidates[:: max(len(candidates) // 5, 1)][:5], [target.transition_frame + 1]])
+    )
+    assert np.all(np.diff(glitch_idx) > 1)
+    on_level = clean["levels"][1]
+    x[glitch_idx] = 4.0 * on_level
+
+    dirty = _run_block(x, led_on, block["ttl"], block["time_ms"], block["a"])
+    assert dirty["levels"] == clean["levels"]
+    assert np.array_equal(dirty["glitches"], glitch_idx)
+    assert len(dirty["fit"].glitch_frames) == 6 and all(v > 2.0 for v in dirty["fit"].glitch_values)
+    for e_clean, e_dirty in zip(clean["led_edges"], dirty["led_edges"]):
+        if e_clean.transition_frame == target.transition_frame:
+            assert e_dirty.reason == "glitch" and not e_dirty.usable
+        else:
+            assert e_dirty.reason == e_clean.reason
+            assert e_dirty.contrast == pytest.approx(e_clean.contrast, nan_ok=True)
+    assert abs(dirty["fit"].offset_ms - block["a"]) < 0.5
+
+
+def test_list_glitch_frames_isolation_and_nan():
+    r = np.array([3.0, 0.0, 1.0, 2.5, 1.0, 2.5, 2.6, 0.0, np.nan, 3.0, 0.0])
+    # 0: edge frame, one neighbour below -> glitch; 3: isolated -> glitch;
+    # 5, 6: adjacent pair -> not isolated; 9: NaN neighbour -> not listed.
+    assert list(list_glitch_frames(r, 1.0)) == [0, 3]
+
+
+def test_validate_frame_index():
+    validate_frame_index([0, 1, 2])
+    for bad in ([1, 2, 3], [0, 2, 3], [0, 1, 1], []):
+        with pytest.raises(ValueError):
+            validate_frame_index(bad)
+
+
+# ---------------------------------------------------------------------------
+# 1.2 Classification cases
+# ---------------------------------------------------------------------------
+
+
+def _on_edge_case(prev, nxt, low=0.0, high=1.0, n_before=8, n_after=8):
+    r = np.array([low] * n_before + [prev, nxt] + [high] * n_after, dtype=float)
+    led_on = np.array([0] * (n_before + 1) + [1] * (n_after + 1))
+    edges = classify_transitions(r, led_on, np.array([], dtype=int), PARAMS)
+    assert len(edges) == 1 and edges[0].transition_frame == n_before + 1
+    return edges[0]
+
+
+def test_classification_single_on_edge_position():
+    e = _on_edge_case(0.0, 0.4)
+    assert (e.edge_class, e.reason, e.polarity, e.frame_k) == ("single", "", ON_EDGE, 9)
+    assert e.lit_fraction == pytest.approx(0.4) and e.contrast == pytest.approx(1.0)
+    assert e.subframe_offset_ms == pytest.approx(9 * PARAMS.frame_period_ms + (0.5 - 0.4) * PARAMS.exposure_ms)
+
+
+def test_classification_single_off_edge_position():
+    r = np.array([1.0] * 8 + [0.25, 0.0] + [0.0] * 8)
+    led_on = np.array([1] * 9 + [0] * 9)
+    (e,) = classify_transitions(r, led_on, np.array([], dtype=int), PARAMS)
+    assert (e.edge_class, e.polarity, e.frame_k) == ("single", OFF_EDGE, 8)
+    assert e.subframe_offset_ms == pytest.approx(8 * PARAMS.frame_period_ms + (0.25 - 0.5) * PARAMS.exposure_ms)
+
+
+@pytest.mark.parametrize(
+    "prev, nxt, kwargs, edge_class, reason",
+    [
+        (0.0, 1.0, {}, "none", "no_partly_lit_frame"),
+        (0.3, 0.7, {}, "double", "two_partly_lit_frames"),
+        (0.0, 0.1, {}, "none", "no_partly_lit_frame"),  # f == low bound is not partly lit
+        (0.0, 0.9, {}, "none", "no_partly_lit_frame"),  # f == high bound is not partly lit
+        (0.0, 0.15, {"high": 0.2}, "undetermined", "low_contrast"),
+        (0.0, 0.4, {"n_after": 2}, "undetermined", "too_few_clean_frames"),
+        (np.nan, 0.4, {}, "undetermined", "nan"),
+    ],
+)
+def test_classification_exclusions(prev, nxt, kwargs, edge_class, reason):
+    e = _on_edge_case(prev, nxt, **kwargs)
+    assert (e.edge_class, e.reason, e.usable) == (edge_class, reason, False)
+    assert e.frame_k == -1 and np.isnan(e.subframe_offset_ms)
+    assert e.pairing_time_rel_ms == pytest.approx((e.transition_frame - 0.5) * PARAMS.frame_period_ms)
+
+
+def test_classification_just_inside_bounds_is_single():
+    assert _on_edge_case(0.0, 0.1 + 1e-6).edge_class == "single"
+    assert _on_edge_case(0.0, 0.9 - 1e-6).edge_class == "single"
+
+
+def test_low_contrast_records_value():
+    e = _on_edge_case(0.0, 0.15, high=0.2)
+    assert e.contrast == pytest.approx(0.2)
+
+
+# ---------------------------------------------------------------------------
+# 1.3 TTL edges and pairing
+# ---------------------------------------------------------------------------
+
+
+def test_ttl_edges_times_polarity_and_nan():
+    t = np.arange(8.0)
+    times, pol = ttl_edges(np.array([0, 0, 1, 1, 0, 0, 1, 1], dtype=float), t)
+    assert list(times) == [2.0, 4.0, 6.0] and list(pol) == [ON_EDGE, OFF_EDGE, ON_EDGE]
+    times, pol = ttl_edges(np.array([0, np.nan, 1, 1, np.nan, 0, 0, 1]), t)
+    assert list(times) == [7.0] and list(pol) == [ON_EDGE]
+    with pytest.raises(ValueError):
+        ttl_edges(np.array([0.0, 0.5, 1.0]), np.arange(3.0))
+
+
+def test_pair_edges_nearest_same_polarity_and_window():
+    ttl_t, ttl_p = np.array([100.0, 1000.0, 2000.0]), np.array([1, -1, 1])
+    led_t, led_p = np.array([90.0, 1010.0, 1030.0, 2100.5]), np.array([1, 1, -1, 1])
+    pairs = pair_edges(ttl_t, ttl_p, led_t, led_p, 100.0)
+    assert [(p.ttl_index, p.led_index) for p in pairs] == [(0, 0), (1, 2)]
+    assert pairs[1].distance_ms == pytest.approx(-30.0)
+    # window is inclusive
+    assert len(pair_edges(np.array([0.0]), np.array([1]), np.array([100.0]), np.array([1]), 100.0)) == 1
+
+
+def test_pair_edges_no_led_edge_used_twice():
+    pairs = pair_edges(np.array([100.0, 115.0]), np.array([1, 1]), np.array([110.0]), np.array([1]), 100.0)
+    assert [(p.ttl_index, p.led_index) for p in pairs] == [(1, 0)]
+
+
+def test_fit_block_offset_repairs_from_coarse_error(block):
+    out = _run_block(block["x"], block["led_on"], block["ttl"], block["time_ms"], block["a"] - 80.0)
+    assert abs(out["fit"].offset_ms - block["a"]) < 0.5
+    assert len({p.led_index for p in out["pairs"]}) == len(out["pairs"])
+
+
+# ---------------------------------------------------------------------------
+# 1.4 Fit and acceptance
+# ---------------------------------------------------------------------------
+
+_T = np.array([1000.0, 2000.0, 3000.0, 4000.0])
+_POL = np.array([1, -1, -1, 1])
+_Z = np.array([1.0, -1.0, -1.0, 1.0])  # zero mean, uncorrelated with time
+
+
+def _fit_with_sd(target_sd, a=50.0):
+    led_rel = _T - a
+    eps = _Z * target_sd / np.std(_Z, ddof=1)
+    return fit_offset(_T + eps, led_rel, _POL, PARAMS)
+
+
+def test_fit_offset_mean_and_polarity_means():
+    fit = _fit_with_sd(2.0)
+    assert fit.offset_ms == pytest.approx(50.0)
+    assert fit.residual_sd_ms == pytest.approx(2.0)
+    d = 2.0 / np.std(_Z, ddof=1)
+    assert fit.on_residual_mean_ms == pytest.approx(d) and fit.off_residual_mean_ms == pytest.approx(-d)
+    assert fit.on_minus_off_ms == pytest.approx(2 * d)
+    assert fit.residual_slope_ms_per_s == pytest.approx(0.0, abs=0.01)
+    assert (fit.n_edges, fit.n_on, fit.n_off) == (4, 2, 2)
+
+
+def test_no_usable_edge_fails():
+    fit = fit_offset(np.array([]), np.array([]), np.array([], dtype=int), PARAMS)
+    assert fit.n_edges == 0 and np.isnan(fit.offset_ms)
+    acc = evaluate_acceptance(fit, PARAMS)
+    assert acc.failed and "usable edges 0" in acc.failures[0]
+
+
+def test_acceptance_sd_thresholds():
+    assert evaluate_acceptance(_fit_with_sd(1.0), PARAMS).status == "pass"
+    warn = evaluate_acceptance(_fit_with_sd(6.0), PARAMS)
+    assert warn.status == "warn" and not warn.failures
+    assert evaluate_acceptance(_fit_with_sd(PARAMS.warn_residual_sd_ms + 0.01), PARAMS).status == "warn"
+    assert evaluate_acceptance(_fit_with_sd(9.0), PARAMS).failed
+    assert evaluate_acceptance(_fit_with_sd(PARAMS.max_residual_sd_ms + 0.01), PARAMS).failed
+
+
+def test_acceptance_thresholds_come_from_params():
+    strict = replace(PARAMS, warn_residual_sd_ms=0.5, max_residual_sd_ms=1.5, min_usable_edges=5)
+    acc = evaluate_acceptance(_fit_with_sd(2.0), strict)
+    assert acc.failed and len(acc.failures) == 2
+
+
+def test_single_edge_passes_with_warning():
+    fit = fit_offset(np.array([500.0]), np.array([400.0]), np.array([1]), PARAMS)
+    assert fit.offset_ms == pytest.approx(100.0) and np.isnan(fit.residual_sd_ms)
+    acc = evaluate_acceptance(fit, PARAMS)
+    assert acc.status == "warn" and not acc.failures
+
+
+def test_residual_slope_and_drift_warning():
+    t = np.arange(1, 21) * 30000.0  # 20 edges over 10 min
+    drift = 0.4 * t / 1000.0  # 0.4 ms/s
+    jitter = np.tile([0.3, -0.3], 10)
+    fit = fit_offset(t + drift + jitter, t, np.tile([1, -1], 10), PARAMS)
+    assert fit.residual_slope_ms_per_s == pytest.approx(0.4, rel=0.05)
+    assert fit.residual_slope_se_ms_per_s > 0
+    acc = evaluate_acceptance(fit, PARAMS)
+    assert any("slope" in w for w in acc.warnings)
+
+
+def test_params_validation():
+    with pytest.raises(ValueError):
+        replace(PARAMS, lit_fraction_bounds=(0.9, 0.1))
+    with pytest.raises(ValueError):
+        replace(PARAMS, warn_residual_sd_ms=9.0)
+
+
+# ---------------------------------------------------------------------------
+# Conduction lag
+# ---------------------------------------------------------------------------
+
+
+def test_conduction_lag_rounds_to_nearest_sample():
+    assert conduction_lag_samples(0.0126, 1000) == 13
+    assert int(1000 * 0.0126) == 12
