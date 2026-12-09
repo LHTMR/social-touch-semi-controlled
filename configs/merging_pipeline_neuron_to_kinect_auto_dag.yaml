@@ -22,8 +22,7 @@ parameters:
       valid_configs_ST16-05, valid_configs_ST18-01, valid_configs_ST18-04]
   # Path to the experimenter-maintained xlsx file that annotates unusable trials.
   # Relative paths are resolved from the project data root.
-  neural_quality_xlsx: "F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect
-    MNG/03_metadata/semicontrolled_data-collection_quality-check.xlsx"
+  neural_quality_xlsx: "../../03_metadata/semicontrolled_data-collection_quality-check.xlsx"
   # Merge method of the 'unify_dataset' task: frame_placement | legacy (see the header).
   merge_method: frame_placement
   # Output root of merge_method frame_placement, beside 3_merged under the project
