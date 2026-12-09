@@ -40,8 +40,8 @@ def _sidecar(session_dir: Path, label: str, status: str, failures: str = "") -> 
 
 def test_with_merged_root_replaces_the_root_and_keeps_the_session_folder() -> None:
     config = _config()
-    moved = config.with_merged_root("3_merged_frame_placement")
-    assert moved.session_merged_output_dir == Path("root") / "3_merged_frame_placement" / SESSION
+    moved = config.with_merged_root("3_other_root")
+    assert moved.session_merged_output_dir == Path("root") / "3_other_root" / SESSION
     assert config.session_merged_output_dir == Path("root") / "3_merged" / SESSION
     assert moved.block_id == config.block_id and moved.source_video == config.source_video
 

@@ -5,7 +5,8 @@
 # Frame placement on the nerve TTL: places every camera frame on the nerve clock
 # from LED-versus-TTL edge residuals (one fitted offset per block, shared frame
 # period, sub-frame LED edges from partly lit frames). Outputs go to a separate
-# root (merged_root_dirname); the existing 3_merged output is never written.
+# root (merged_root_dirname = 3_merged); the legacy merge in 3_merged_legacy is
+# only read, for its column header (schema_reference_root_dirname).
 # 'depends_on' specifies which tasks must be completed before this one can run.
 # Set 'enabled: false' to skip a task and all tasks that depend on it.
 
@@ -21,10 +22,13 @@ parameters:
   # (same file as merging_pipeline_neuron_to_kinect_auto_dag.yaml). Relative paths
   # are resolved from the project data root.
   neural_quality_xlsx: "../../03_metadata/semicontrolled_data-collection_quality-check.xlsx"
-  # Output root, beside 3_merged under the project data root. Read once per block
-  # by resolve_filenames; every output of this DAG (sidecar, merged, filtered)
-  # goes below it. Absent from the existing DAG, which keeps 3_merged.
-  merged_root_dirname: 3_merged_frame_placement
+  # Output root under the project data root (the default merged dataset). Read once
+  # per block by resolve_filenames; every output of this DAG (sidecar, merged,
+  # filtered) goes below it.
+  merged_root_dirname: 3_merged
+  # Root whose <session>/blocks_merged/ CSVs give the column header (header-only read)
+  # of the merged CSV: the legacy merge output. Required; there is no fallback.
+  schema_reference_root_dirname: 3_merged_legacy
   # P: shared camera frame period, 33.3457 ms (+/- 0.00004), 343.7 ppm above the nominal
   # 33.3333 ms. Inverse-variance pooled period refitted under the current edge model
   # (exposure_ms and lit_fraction_exponent below). Replaces 33.3446 ms, which came from

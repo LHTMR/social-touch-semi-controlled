@@ -55,9 +55,10 @@ def resolve_merge_method(dag_handler: DagConfigHandler) -> str:
     Merge method of the DAG parameter `merge_method` (default: frame_placement).
 
     frame_placement: `place_frames_on_nerve_ttl` places each camera frame on the nerve
-    TTL; outputs go under the DAG's `merged_root_dirname`.
-    legacy: `align_and_merge_neural_and_kinect` (whole-recording lag), outputs in the
-    configured `session_merged_output_dir` (3_merged/<session>).
+    TTL; outputs go under the DAG's `merged_root_dirname` (3_merged).
+    legacy: `align_and_merge_neural_and_kinect` (whole-recording lag); outputs go
+    under the DAG's `legacy_merged_root_dirname` (3_merged_legacy), never under
+    `merged_root_dirname`.
     """
     method = dag_handler.get_parameter("merge_method", MERGE_METHOD_FRAME_PLACEMENT)
     if method not in MERGE_METHODS:
@@ -65,18 +66,50 @@ def resolve_merge_method(dag_handler: DagConfigHandler) -> str:
     return method
 
 
-def resolve_merged_root_dirname(dag_handler: DagConfigHandler) -> Optional[str]:
+def _required_root(dag_handler: DagConfigHandler, key: str, needed_for: str) -> str:
+    """DAG parameter naming a root folder; a missing or empty value is an error."""
+    root = dag_handler.get_parameter(key)
+    if not root:
+        raise ValueError(f"{key} is required when {needed_for}")
+    return root
+
+
+def resolve_legacy_merged_root_dirname(dag_handler: DagConfigHandler) -> str:
     """
-    Merged root every output of the run goes under, or None for the configured
-    `session_merged_output_dir`. The legacy method never moves its outputs, so the
-    old merge output cannot be overwritten by a frame placement setting.
+    Root of the legacy (whole-recording-lag) merge output, `legacy_merged_root_dirname`.
+
+    Raises when it is missing or equal to `merged_root_dirname`: the legacy merge
+    must never write into the root of the frame placement dataset.
+    """
+    legacy_root = _required_root(dag_handler, "legacy_merged_root_dirname", "merge_method is legacy")
+    if legacy_root == dag_handler.get_parameter("merged_root_dirname"):
+        raise ValueError(
+            f"legacy_merged_root_dirname {legacy_root!r} equals merged_root_dirname: "
+            "the legacy merge would overwrite the frame placement dataset"
+        )
+    return legacy_root
+
+
+def resolve_merged_root_dirname(dag_handler: DagConfigHandler) -> str:
+    """
+    Merged root every output of the run goes under: `merged_root_dirname` for
+    frame_placement, `legacy_merged_root_dirname` for legacy (guarded to differ
+    from `merged_root_dirname`).
     """
     if resolve_merge_method(dag_handler) == MERGE_METHOD_LEGACY:
-        return None
-    root = dag_handler.get_parameter("merged_root_dirname")
-    if not root:
-        raise ValueError("merged_root_dirname is required when merge_method is frame_placement")
+        return resolve_legacy_merged_root_dirname(dag_handler)
+    root = _required_root(dag_handler, "merged_root_dirname", "merge_method is frame_placement")
+    if root == dag_handler.get_parameter("legacy_merged_root_dirname"):
+        resolve_legacy_merged_root_dirname(dag_handler)  # raises the equal-roots error
     return root
+
+
+def resolve_schema_reference_root_dirname(dag_handler: DagConfigHandler) -> str:
+    """
+    Root holding the column-header reference merged CSVs, `schema_reference_root_dirname`
+    (the legacy merge output, 3_merged_legacy). No fallback when it is missing.
+    """
+    return _required_root(dag_handler, "schema_reference_root_dirname", "frame placement writes a merged CSV")
 
 
 def resolve_session_merged_dir(
@@ -86,8 +119,8 @@ def resolve_session_merged_dir(
     Session output directory of the merging stage.
 
     Without `merged_root_dirname` this is the configured `session_merged_output_dir`
-    (the existing `3_merged/<session>`). With it, the same session folder under a
-    sibling root of the project data root (e.g. `3_merged_frame_placement`).
+    (`3_merged/<session>`). With it, the same session folder under another merged
+    root of the project data root (e.g. `3_merged_legacy`).
     """
     session_dir = config.session_merged_output_dir
     if merged_root_dirname is None:
@@ -96,7 +129,9 @@ def resolve_session_merged_dir(
 
 
 def resolve_filenames(
-    config: KinectConfig, merged_root_dirname: Optional[str] = None
+    config: KinectConfig,
+    merged_root_dirname: Optional[str] = None,
+    schema_reference_root_dirname: Optional[str] = None,
 ) -> Dict[str, Path]:
     """
     Centralizes all file naming conventions. 
@@ -104,8 +139,9 @@ def resolve_filenames(
 
     `merged_root_dirname` (DAG parameter, read once by the caller) moves every
     merging output (merged, filtered, depth field, frame-placement sidecar) to
-    that root; None keeps the configured `session_merged_output_dir`. Inputs and
-    the reference merged CSV (`schema_reference_path`) stay where they are.
+    that root; None keeps the configured `session_merged_output_dir`. Inputs stay
+    where they are. The header-only column reference (`schema_reference_path`) is read
+    from `schema_reference_root_dirname` (None keeps the configured session dir).
     """
     session_merged_dir = resolve_session_merged_dir(config, merged_root_dirname)
     block_label = f"{config.session_id}_semicontrolled_{config.block_id}"
@@ -158,8 +194,11 @@ def resolve_filenames(
         "frame_placement_sidecar_path": (
             session_merged_dir / "frame_placement" / f"{block_label}_frame_placement.csv"
         ),
-        # Header-only column reference for the new merged CSV: the existing merge.
-        "schema_reference_path": config.session_merged_output_dir / "blocks_merged" / output_name,
+        # Header-only column reference for the new merged CSV: the legacy merge.
+        "schema_reference_path": (
+            resolve_session_merged_dir(config, schema_reference_root_dirname)
+            / "blocks_merged" / output_name
+        ),
         "kinect_path": kinect_path,
         "output_path": session_merged_dir / "blocks_merged" / output_name,
         "filtered_csv_path": filtered_dir / output_name,
@@ -326,7 +365,12 @@ def run_single_session_pipeline(
     block_name = config.source_video.stem
     logger.info(f"🚀 Starting pipeline for block: {block_name}")
     
-    paths = resolve_filenames(config, resolve_merged_root_dirname(dag_handler))
+    is_legacy = resolve_merge_method(dag_handler) == MERGE_METHOD_LEGACY
+    paths = resolve_filenames(
+        config,
+        resolve_merged_root_dirname(dag_handler),
+        None if is_legacy else resolve_schema_reference_root_dirname(dag_handler),
+    )
     output_file_path = paths["output_path"]
 
     # --- Stage 5: Data Integration (Block Unification) + Neural Quality Filter ---

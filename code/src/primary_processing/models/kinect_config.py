@@ -63,7 +63,7 @@ class KinectConfig:
     def with_merged_root(self, merged_root_dirname: Optional[str]) -> "KinectConfig":
         """
         Copy of this config whose ``session_merged_output_dir`` sits under another
-        merged root of the project data root (e.g. ``3_merged_frame_placement``
+        merged root of the project data root (e.g. ``3_merged_legacy``
         instead of ``3_merged``); the session folder name is kept.
 
         ``None`` returns this config unchanged. This is the single place that

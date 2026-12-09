@@ -25,7 +25,7 @@ They map directly to the top-level workflow scripts in `code/scripts/`:
 | `preprocess_workflow_kinect_manual_dag.yaml` | `preprocess_workflow_kinect_manual.py` |
 | `preprocess_workflow_kinect_visualisation_dag.yaml` | `preprocess_workflow_kinect_visualisation.py` |
 | `postprocess_workflow_kinect_auto_dag.yaml` | `postprocess_workflow_kinect_auto.py` (`merged_root_dirname` redirects every per-block `session_merged_output_dir`; `exclude_failed_frame_placement` and `excluded_blocks` leave blocks out); last task `apply_manual_alignment` applies the per-block decisions of the alignment review window and refuses while any block is not `review_completed`) |
-| `merging_pipeline_neuron_to_kinect_auto_dag.yaml` | `merging_pipeline_neuron_to_kinect_auto.py` (`unify_dataset` merges with frame placement by default, `merge_method: frame_placement`, outputs under `merged_root_dirname` = `3_merged_frame_placement`; `merge_method: legacy` runs the earlier whole-recording-lag merge into `3_merged`) |
+| `merging_pipeline_neuron_to_kinect_auto_dag.yaml` | `merging_pipeline_neuron_to_kinect_auto.py` (`unify_dataset` merges with frame placement by default, `merge_method: frame_placement`, outputs under `merged_root_dirname` = `3_merged`; `merge_method: legacy` runs the earlier whole-recording-lag merge into `legacy_merged_root_dirname` = `3_merged_legacy`, and the run raises if the two roots are equal; `schema_reference_root_dirname` = `3_merged_legacy` supplies the header-only column reference of the frame placement merged CSV) |
 | `merging_pipeline_frame_placement_dag.yaml` | superseded by the main merging DAG above (same script, same frame placement parameters); kept so earlier commands still run |
 
 ## `_dag_templates/`
