@@ -41,8 +41,8 @@ visible.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -52,17 +52,24 @@ __all__ = [
     "USABLE",
     "BlockAcceptance",
     "BlockFit",
+    "BlockPlacement",
     "EdgePair",
     "FramePlacementParams",
     "FrameRowPlacement",
     "TransitionEdge",
+    "EDGE_SOURCE_BOUNDARY",
+    "EDGE_SOURCE_SUBFRAME",
     "advance_by_samples",
+    "boundary_edge_uncertainty_ms",
+    "boundary_eligible",
     "classify_transitions",
     "coarse_offset_from_lag",
     "conduction_lag_samples",
     "corrected_lit_fraction",
     "evaluate_acceptance",
     "fit_block_offset",
+    "fit_block_placement",
+    "frame_gap_midpoint_ms",
     "fit_offset",
     "led_state_on_sample_grid",
     "linearised_roi_mean",
@@ -95,6 +102,9 @@ REASON_TOO_FEW_CLEAN = "too_few_clean_frames"
 REASON_LOW_CONTRAST = "low_contrast"
 REASON_NONE = "no_partly_lit_frame"
 REASON_DOUBLE = "two_partly_lit_frames"
+
+EDGE_SOURCE_SUBFRAME = "subframe"
+EDGE_SOURCE_BOUNDARY = "boundary"
 
 STATUS_PASS = "pass"
 STATUS_WARN = "warn"
@@ -133,6 +143,12 @@ class FramePlacementParams:
         max_residual_sd_ms: residual SD at or above this fails the block.
         slope_alert_n_se: a residual-vs-time slope whose magnitude exceeds this
             many standard errors is listed as a warning.
+        boundary_fallback: allow the frame-boundary fallback (see
+            :func:`fit_block_placement`).
+        boundary_fallback_below_subframe_edges: the fallback runs when the
+            block has fewer usable sub-frame edges than this.
+        boundary_min_stable_frames: a boundary edge needs at least this many
+            contiguous frames of the same LED state on each side.
     """
 
     frame_period_ms: float
@@ -148,6 +164,9 @@ class FramePlacementParams:
     warn_residual_sd_ms: float
     max_residual_sd_ms: float
     slope_alert_n_se: float
+    boundary_fallback: bool
+    boundary_fallback_below_subframe_edges: int
+    boundary_min_stable_frames: int
 
     def __post_init__(self) -> None:
         low, high = self.lit_fraction_bounds
@@ -161,6 +180,10 @@ class FramePlacementParams:
             raise ValueError("need 1 <= min_local_level_frames <= local_level_frames")
         if self.warn_residual_sd_ms > self.max_residual_sd_ms:
             raise ValueError("warn_residual_sd_ms must not exceed max_residual_sd_ms")
+        if self.boundary_fallback_below_subframe_edges < 1 or self.boundary_min_stable_frames < 1:
+            raise ValueError("boundary_fallback_below_subframe_edges and boundary_min_stable_frames must be >= 1")
+        if self.exposure_ms >= self.frame_period_ms:
+            raise ValueError("exposure_ms must be shorter than frame_period_ms (there is no gap between exposures)")
 
 
 @dataclass(frozen=True)
@@ -201,6 +224,8 @@ class TransitionEdge:
     corrected_lit_fraction: float
     subframe_offset_ms: float
     pairing_time_rel_ms: float
+    stable_frames_before: int = 0
+    stable_frames_after: int = 0
 
     @property
     def usable(self) -> bool:
@@ -488,7 +513,18 @@ def classify_transitions(
     is_glitch = np.zeros(r.size, dtype=bool)
     is_glitch[np.asarray(glitch_frames, dtype=int)] = True
     flips = np.flatnonzero(np.diff(state) != 0) + 1
-    return [_classify_one(r, state, is_glitch, int(j), params) for j in flips]
+    bounds = np.concatenate(([0], flips, [state.size]))
+    edges = []
+    for n, j in enumerate(flips):
+        edge = _classify_one(r, state, is_glitch, int(j), params)
+        edges.append(
+            replace(
+                edge,
+                stable_frames_before=int(bounds[n + 1] - bounds[n]),
+                stable_frames_after=int(bounds[n + 2] - bounds[n + 1]),
+            )
+        )
+    return edges
 
 
 # ---------------------------------------------------------------------------
@@ -672,16 +708,34 @@ def _fit_at_offset(
     params: FramePlacementParams,
     glitch_frames: Sequence[int],
     glitch_values: Sequence[float],
+    eligible: Callable[[TransitionEdge], bool] | None = None,
+    rel_time_ms: Callable[[TransitionEdge], float] | None = None,
 ) -> tuple[BlockFit, list[EdgePair]]:
-    """Pair every LED edge placed at ``offset_ms``, then fit the usable pairs."""
+    """Pair every LED edge placed at ``offset_ms``, then fit the eligible pairs.
+
+    By default an edge is eligible when usable and enters at its sub-frame
+    time; the boundary fallback passes its own two functions.
+    """
+    if eligible is None:
+        eligible = _is_usable
+    if rel_time_ms is None:
+        rel_time_ms = _subframe_time
     led_times = np.array([e.pairing_time_rel_ms for e in led_edges], dtype=float) + offset_ms
     led_pol = np.array([e.polarity for e in led_edges], dtype=int)
     pairs = pair_edges(ttl_times_ms, ttl_polarity, led_times, led_pol, params.pairing_window_ms)
-    pairs = [p for p in pairs if led_edges[p.led_index].usable]
+    pairs = [p for p in pairs if eligible(led_edges[p.led_index])]
     ttl_sel = ttl_times_ms[[p.ttl_index for p in pairs]]
-    led_rel = np.array([led_edges[p.led_index].subframe_offset_ms for p in pairs], dtype=float)
+    led_rel = np.array([rel_time_ms(led_edges[p.led_index]) for p in pairs], dtype=float)
     pol = np.array([led_edges[p.led_index].polarity for p in pairs], dtype=int)
     return fit_offset(ttl_sel, led_rel, pol, params, glitch_frames, glitch_values), pairs
+
+
+def _is_usable(edge: TransitionEdge) -> bool:
+    return edge.usable
+
+
+def _subframe_time(edge: TransitionEdge) -> float:
+    return edge.subframe_offset_ms
 
 
 def fit_block_offset(
@@ -707,6 +761,121 @@ def fit_block_offset(
     if fit.n_edges == 0:
         return fit, pairs
     return _fit_at_offset(led_edges, tt, tp, fit.offset_ms, params, glitch_frames, glitch_values)
+
+
+# ---------------------------------------------------------------------------
+# Frame-boundary fallback
+# ---------------------------------------------------------------------------
+
+
+def frame_gap_midpoint_ms(transition_frame: int, params: FramePlacementParams) -> float:
+    """Edge time minus ``a`` for an LED flip that fell in the gap between two exposures.
+
+    Frame ``k`` is exposed over ``[T_k - E/2, T_k + E/2]`` with ``T_k = a + k*P``.
+    A flip between frames ``j-1`` and ``j`` lies in the gap from the end of the
+    exposure of ``j-1`` to the start of that of ``j``; the midpoint of that gap
+    is the edge time (relative to ``a``).
+    """
+    j, period, exposure = transition_frame, params.frame_period_ms, params.exposure_ms
+    gap_start = (j - 1) * period + 0.5 * exposure
+    gap_end = j * period - 0.5 * exposure
+    return 0.5 * (gap_start + gap_end)
+
+
+def boundary_edge_uncertainty_ms(params: FramePlacementParams) -> float:
+    """Half-width of the time a boundary edge can have: half the gap plus the lit-fraction margin.
+
+    The gap is ``P - E``. An edge classified as having no partly lit frame may
+    still lie inside an exposure by as much as the lowest accepted lit
+    fraction, whose share of the exposure is ``low ** g`` (same correction as a
+    sub-frame edge).
+    """
+    low = params.lit_fraction_bounds[0]
+    return 0.5 * (params.frame_period_ms - params.exposure_ms) + params.exposure_ms * low**params.lit_fraction_exponent
+
+
+def boundary_eligible(edge: TransitionEdge, params: FramePlacementParams) -> bool:
+    """True for a flip that may be timed at a frame boundary.
+
+    The flip has no partly lit frame (class ``none``, both frames outside the
+    accepted lit fractions with a clean contrast) and each side holds at least
+    ``boundary_min_stable_frames`` contiguous frames of one LED state. A flip
+    in a burst of short pulses fails the second condition: the frame grid
+    quantises such a pulse, so its edges carry errors far above the gap.
+    """
+    return (
+        edge.edge_class == CLASS_NONE
+        and edge.reason == REASON_NONE
+        and min(edge.stable_frames_before, edge.stable_frames_after) >= params.boundary_min_stable_frames
+    )
+
+
+@dataclass(frozen=True)
+class BlockPlacement:
+    """Fit of one block together with where its edge times came from.
+
+    Attributes:
+        fit, pairs: the final fit and the pairs behind it.
+        edge_source: ``subframe`` or ``boundary``.
+        n_subframe_edges: usable sub-frame edges paired with a TTL edge.
+        n_boundary_edges: boundary edges in the fit (0 unless the fallback ran).
+        n_boundary_eligible: boundary-eligible flips in the block.
+        boundary_half_width_ms: edge-time uncertainty of a boundary edge.
+    """
+
+    fit: BlockFit
+    pairs: list[EdgePair]
+    edge_source: str
+    n_subframe_edges: int
+    n_boundary_edges: int
+    n_boundary_eligible: int
+    boundary_half_width_ms: float
+
+
+def fit_block_placement(
+    led_edges: Sequence[TransitionEdge],
+    ttl_times_ms: np.ndarray,
+    ttl_polarity: np.ndarray,
+    coarse_offset_ms: float,
+    params: FramePlacementParams,
+    glitch_frames: Sequence[int] = (),
+    glitch_values: Sequence[float] = (),
+) -> BlockPlacement:
+    """Sub-frame fit; when it has too few edges, the frame-boundary fallback.
+
+    The sub-frame fit is :func:`fit_block_offset`, unchanged. Only when it has
+    fewer than ``boundary_fallback_below_subframe_edges`` edges (and the
+    fallback is enabled) is the block refitted on boundary edges alone, never
+    mixed with sub-frame edges; the boundary fit replaces the sub-frame fit
+    only if it uses more edges. A block with enough sub-frame edges returns
+    exactly the :func:`fit_block_offset` result.
+    """
+    tt = np.asarray(ttl_times_ms, dtype=float)
+    tp = np.asarray(ttl_polarity, dtype=int)
+    fit, pairs = fit_block_offset(led_edges, tt, tp, coarse_offset_ms, params, glitch_frames, glitch_values)
+    eligible = [boundary_eligible(e, params) for e in led_edges]
+    half_width = boundary_edge_uncertainty_ms(params)
+    subframe = BlockPlacement(fit, pairs, EDGE_SOURCE_SUBFRAME, fit.n_edges, 0, sum(eligible), half_width)
+    if not params.boundary_fallback or fit.n_edges >= params.boundary_fallback_below_subframe_edges:
+        return subframe
+
+    def is_boundary(edge: TransitionEdge) -> bool:
+        return boundary_eligible(edge, params)
+
+    def gap_time(edge: TransitionEdge) -> float:
+        return frame_gap_midpoint_ms(edge.transition_frame, params)
+
+    bfit, bpairs = _fit_at_offset(
+        led_edges, tt, tp, coarse_offset_ms, params, glitch_frames, glitch_values, is_boundary, gap_time
+    )
+    if bfit.n_edges == 0:
+        return subframe
+    bfit, bpairs = _fit_at_offset(
+        led_edges, tt, tp, bfit.offset_ms, params, glitch_frames, glitch_values, is_boundary, gap_time
+    )
+    if bfit.n_edges <= fit.n_edges:
+        return subframe
+    return BlockPlacement(bfit, bpairs, EDGE_SOURCE_BOUNDARY, fit.n_edges, bfit.n_edges, sum(eligible), half_width)
 
 
 def evaluate_acceptance(fit: BlockFit, params: FramePlacementParams) -> BlockAcceptance:

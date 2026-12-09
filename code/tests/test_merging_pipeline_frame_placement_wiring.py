@@ -60,15 +60,28 @@ m.filter_contact_depth_field_by_neural_quality_flow = lambda **kw: calls.append(
     ("filter_contact_depth_field_by_neural_quality", str(kw["output_path"])))
 
 out = {}
-for name in ("merging_pipeline_neuron_to_kinect_auto_dag.yaml", "merging_pipeline_frame_placement_dag.yaml"):
+runs = (
+    ("main_default", "merging_pipeline_neuron_to_kinect_auto_dag.yaml", None),
+    ("main_legacy", "merging_pipeline_neuron_to_kinect_auto_dag.yaml", "legacy"),
+    ("main_invalid", "merging_pipeline_neuron_to_kinect_auto_dag.yaml", "bogus"),
+    ("dedicated", "merging_pipeline_frame_placement_dag.yaml", None),
+)
+for key, name, method in runs:
     dag = DagConfigHandler(configs / name)
     dag.parameters["neural_quality_xlsx"] = str(xlsx)
+    if method is not None:
+        dag.parameters["merge_method"] = method
     calls.clear()
-    result = m.run_single_session_pipeline(config, dag)
-    out[name] = {
+    try:
+        result = m.run_single_session_pipeline(config, dag)
+    except ValueError as exc:
+        out[key] = {"raised": str(exc)}
+        continue
+    out[key] = {
         "status": result.status, "error": result.error,
         "result_dir": str(result.session_merged_output_dir), "calls": list(calls),
         "root_param": dag.get_parameter("merged_root_dirname"),
+        "merge_method_param": dag.get_parameter("merge_method"),
     }
 out["default_paths"] = {k: str(v) for k, v in m.resolve_filenames(config).items()}
 out["new_paths"] = {k: str(v) for k, v in m.resolve_filenames(config, "3_merged_frame_placement").items()}
@@ -100,14 +113,41 @@ def _norm(path: str) -> str:
     return path.replace("\\", "/")
 
 
-def test_existing_dag_keeps_default_root_and_tasks(probe: dict) -> None:
-    run = probe["merging_pipeline_neuron_to_kinect_auto_dag.yaml"]
+def test_main_dag_defaults_to_frame_placement(probe: dict) -> None:
+    run = probe["main_default"]
     assert run["status"] == "success", run["error"]
-    assert run["root_param"] is None
+    assert run["merge_method_param"] == "frame_placement"
+    assert run["root_param"] == "3_merged_frame_placement"
+    assert [c[0] for c in run["calls"]] == [
+        "place_frames_on_nerve_ttl", "filter_by_neural_quality", "filter_contact_depth_field_by_neural_quality"]
+    assert all("/3_merged_frame_placement/" in _norm(c[1]) for c in run["calls"])
+    assert "/frame_placement/" in _norm(run["calls"][0][2])
+    assert _norm(run["result_dir"]).endswith("/3_merged_frame_placement/2022-06-17_ST16-05")
+
+
+def test_main_dag_legacy_switch_keeps_the_old_merge_and_root(probe: dict) -> None:
+    run = probe["main_legacy"]
+    assert run["status"] == "success", run["error"]
+    # merged_root_dirname stays set in the DAG but the legacy method ignores it.
+    assert run["root_param"] == "3_merged_frame_placement"
     assert [c[0] for c in run["calls"]] == [
         "unify_dataset", "filter_by_neural_quality", "filter_contact_depth_field_by_neural_quality"]
     assert all("/3_merged/" in _norm(c[1]) and "3_merged_frame_placement" not in c[1] for c in run["calls"])
     assert _norm(run["result_dir"]).endswith("/3_merged/2022-06-17_ST16-05")
+
+
+def test_unknown_merge_method_is_refused(probe: dict) -> None:
+    assert "merge_method" in probe["main_invalid"]["raised"]
+
+
+def test_dedicated_dag_and_main_dag_share_frame_placement_parameters() -> None:
+    import yaml
+
+    main = yaml.safe_load((CONFIGS_DIR / "merging_pipeline_neuron_to_kinect_auto_dag.yaml").read_text())["parameters"]
+    dedicated = yaml.safe_load((CONFIGS_DIR / "merging_pipeline_frame_placement_dag.yaml").read_text())["parameters"]
+    own = {"parallel_execution", "kinect_configs", "neural_quality_xlsx", "merge_method"}
+    for key in set(dedicated) - own:
+        assert main[key] == dedicated[key], key
 
 
 def test_default_paths_are_the_configured_session_dir(probe: dict) -> None:
@@ -136,7 +176,7 @@ def test_new_root_moves_every_output_and_keeps_inputs(probe: dict) -> None:
 
 
 def test_frame_placement_dag_replaces_unify_dataset(probe: dict) -> None:
-    run = probe["merging_pipeline_frame_placement_dag.yaml"]
+    run = probe["dedicated"]
     assert run["status"] == "success", run["error"]
     assert run["root_param"] == "3_merged_frame_placement"
     assert [c[0] for c in run["calls"]] == [

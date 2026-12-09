@@ -44,7 +44,7 @@ from _4_merging.place_frames_on_nerve_ttl import (
 
 # Values mirror configs/merging_pipeline_frame_placement_dag.yaml.
 PARAMETERS = {
-    "camera_frame_period_ms": 33.3446,
+    "camera_frame_period_ms": 33.3457,
     "exposure_ms": 28.4,
     "lit_fraction_exponent": 1.595,
     "gamma": 2.2,
@@ -58,6 +58,9 @@ PARAMETERS = {
     "warn_residual_sd_ms": 5,
     "max_residual_sd_ms": 8,
     "slope_alert_n_se": 2,
+    "boundary_fallback": True,
+    "boundary_fallback_below_subframe_edges": 1,
+    "boundary_min_stable_frames": 3,
     "coarse_correlation_downsampling": 0.1,
     "max_coarse_lag_ratio": 0.30,
 }
@@ -166,7 +169,10 @@ def test_passing_blocks_recover_offset_and_write_sidecars(blocks):
         assert abs(sidecar.loc[0, "a_ms"] - a_true) < 1.0
         assert sidecar.loc[0, "n_edges_used"] >= 10
         assert sidecar.loc[0, "residual_sd_ms"] < 1.0
-        assert sidecar.loc[0, "period_ms"] == pytest.approx(33.3446)
+        assert sidecar.loc[0, "period_ms"] == pytest.approx(33.3457)
+        # enough sub-frame edges: the boundary fallback stays out of the record
+        assert sidecar.loc[0, "edge_source"] == "subframe" and sidecar.loc[0, "n_boundary_edges"] == 0
+        assert sidecar.loc[0, "n_subframe_edges"] == sidecar.loc[0, "n_edges_used"]
     assert [r["block"] for r in records] == ["b1", "b2", "b3"]
 
 

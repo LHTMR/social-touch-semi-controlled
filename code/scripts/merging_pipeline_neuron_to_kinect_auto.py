@@ -45,6 +45,40 @@ class PipelineResult:
 
 # --- Helper Functions ---
 
+MERGE_METHOD_FRAME_PLACEMENT = "frame_placement"
+MERGE_METHOD_LEGACY = "legacy"
+MERGE_METHODS = (MERGE_METHOD_FRAME_PLACEMENT, MERGE_METHOD_LEGACY)
+
+
+def resolve_merge_method(dag_handler: DagConfigHandler) -> str:
+    """
+    Merge method of the DAG parameter `merge_method` (default: frame_placement).
+
+    frame_placement: `place_frames_on_nerve_ttl` places each camera frame on the nerve
+    TTL; outputs go under the DAG's `merged_root_dirname`.
+    legacy: `align_and_merge_neural_and_kinect` (whole-recording lag), outputs in the
+    configured `session_merged_output_dir` (3_merged/<session>).
+    """
+    method = dag_handler.get_parameter("merge_method", MERGE_METHOD_FRAME_PLACEMENT)
+    if method not in MERGE_METHODS:
+        raise ValueError(f"merge_method {method!r} not in {MERGE_METHODS}")
+    return method
+
+
+def resolve_merged_root_dirname(dag_handler: DagConfigHandler) -> Optional[str]:
+    """
+    Merged root every output of the run goes under, or None for the configured
+    `session_merged_output_dir`. The legacy method never moves its outputs, so the
+    old merge output cannot be overwritten by a frame placement setting.
+    """
+    if resolve_merge_method(dag_handler) == MERGE_METHOD_LEGACY:
+        return None
+    root = dag_handler.get_parameter("merged_root_dirname")
+    if not root:
+        raise ValueError("merged_root_dirname is required when merge_method is frame_placement")
+    return root
+
+
 def resolve_session_merged_dir(
     config: KinectConfig, merged_root_dirname: Optional[str] = None
 ) -> Path:
@@ -211,6 +245,21 @@ def place_frames_on_nerve_ttl_flow(
     return paths["output_path"]
 
 
+def run_frame_placement_task(
+    paths: Dict[str, Path],
+    dag_handler: DagConfigHandler,
+    *,
+    force_processing: bool = False,
+) -> Path:
+    """Checks the frame placement inputs exist, then fits and writes one block."""
+    for key in ("kinect_path", "nerve_block_order_path", "roi_clip_path"):
+        if not paths[key].exists():
+            raise FileNotFoundError(f"Input not found ({key}): {paths[key]}")
+    return place_frames_on_nerve_ttl_flow(
+        paths, dag_handler, force_processing=force_processing
+    )
+
+
 def task_can_run(dag_handler: DagConfigHandler, task_name: str) -> bool:
     """True when the DAG defines the task and it is enabled with its dependencies done.
 
@@ -277,48 +326,43 @@ def run_single_session_pipeline(
     block_name = config.source_video.stem
     logger.info(f"🚀 Starting pipeline for block: {block_name}")
     
-    paths = resolve_filenames(config, dag_handler.get_parameter('merged_root_dirname'))
+    paths = resolve_filenames(config, resolve_merged_root_dirname(dag_handler))
     output_file_path = paths["output_path"]
 
     # --- Stage 5: Data Integration (Block Unification) + Neural Quality Filter ---
     try:
+        # The merge step: `unify_dataset` runs the method chosen by `merge_method`.
         task_name = 'unify_dataset'
         if task_can_run(dag_handler, task_name):
             logger.info(f"[{block_name}] ==> Running task: {task_name}")
-
-            # Validation
-            if not paths["kinect_path"].exists():
-                raise FileNotFoundError(f"Kinect data not found: {paths['kinect_path']}")
-            if not paths["nerve_path"].exists():
-                raise FileNotFoundError(f"Nerve data not found: {paths['nerve_path']}")
-
-            # Execution
             options = dag_handler.get_task_options(task_name)
             force = options.get('force_processing', False)
 
-            unify_dataset(
-                kinect_data_path=paths["kinect_path"],
-                nerve_data_path=paths["nerve_path"],
-                output_file_path=output_file_path,
-                force_processing=force
-            )
+            if resolve_merge_method(dag_handler) == MERGE_METHOD_LEGACY:
+                # Validation
+                if not paths["kinect_path"].exists():
+                    raise FileNotFoundError(f"Kinect data not found: {paths['kinect_path']}")
+                if not paths["nerve_path"].exists():
+                    raise FileNotFoundError(f"Nerve data not found: {paths['nerve_path']}")
+
+                unify_dataset(
+                    kinect_data_path=paths["kinect_path"],
+                    nerve_data_path=paths["nerve_path"],
+                    output_file_path=output_file_path,
+                    force_processing=force
+                )
+            else:
+                run_frame_placement_task(paths, dag_handler, force_processing=force)
 
             dag_handler.mark_completed(task_name)
 
-        # --- Place frames on the nerve TTL (replaces unify_dataset in its DAG) ---
+        # --- Place frames on the nerve TTL (task of the dedicated frame placement DAG) ---
         task_name = 'place_frames_on_nerve_ttl'
         if task_can_run(dag_handler, task_name):
             logger.info(f"[{block_name}] ==> Running task: {task_name}")
-
-            for key in ("kinect_path", "nerve_block_order_path", "roi_clip_path"):
-                if not paths[key].exists():
-                    raise FileNotFoundError(f"Input not found ({key}): {paths[key]}")
-
             options = dag_handler.get_task_options(task_name)
-            place_frames_on_nerve_ttl_flow(
-                paths,
-                dag_handler,
-                force_processing=options.get('force_processing', False),
+            run_frame_placement_task(
+                paths, dag_handler, force_processing=options.get('force_processing', False)
             )
 
             dag_handler.mark_completed(task_name)

@@ -15,16 +15,22 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from merging.frame_placement import (  # noqa: E402
+    EDGE_SOURCE_BOUNDARY,
+    EDGE_SOURCE_SUBFRAME,
     OFF_EDGE,
     ON_EDGE,
     FramePlacementParams,
     advance_by_samples,
+    boundary_edge_uncertainty_ms,
+    boundary_eligible,
     classify_transitions,
     coarse_offset_from_lag,
     conduction_lag_samples,
     corrected_lit_fraction,
     evaluate_acceptance,
     fit_block_offset,
+    fit_block_placement,
+    frame_gap_midpoint_ms,
     fit_offset,
     led_state_on_sample_grid,
     linearised_roi_mean,
@@ -41,7 +47,7 @@ from merging.frame_placement import (  # noqa: E402
 
 # Values mirror the stage configuration (configs/merging_pipeline_frame_placement_dag.yaml).
 PARAMS = FramePlacementParams(
-    frame_period_ms=33.3446,
+    frame_period_ms=33.3457,
     exposure_ms=28.4,
     lit_fraction_exponent=1.595,
     lit_fraction_bounds=(0.1, 0.9),
@@ -54,6 +60,9 @@ PARAMS = FramePlacementParams(
     warn_residual_sd_ms=5.0,
     max_residual_sd_ms=8.0,
     slope_alert_n_se=2.0,
+    boundary_fallback=True,
+    boundary_fallback_below_subframe_edges=1,
+    boundary_min_stable_frames=3,
 )
 
 
@@ -451,7 +460,7 @@ def test_led_state_on_sample_grid_rejects_non_binary_state():
 
 
 def test_coarse_offset_from_lag_places_frame_zero_mid_exposure():
-    assert coarse_offset_from_lag(0, 0.0, 1.0, 33.3446) == pytest.approx(16.6723)
+    assert coarse_offset_from_lag(0, 0.0, 1.0, 33.3457) == pytest.approx(16.67285)
     # positive lag: grid row r matches nerve sample r - lag, so frame 0 is earlier
     assert coarse_offset_from_lag(40, 5.0, 1.0, 30.0) == pytest.approx(5.0 - 40.0 + 15.0)
 
@@ -536,3 +545,103 @@ def test_advance_by_samples_matches_the_conduction_step_shift():
 def test_advance_by_samples_rejects_a_negative_shift():
     with pytest.raises(ValueError):
         advance_by_samples(np.zeros(3), -1, 0)
+
+
+# ---------------------------------------------------------------------------
+# Frame-boundary fallback
+# ---------------------------------------------------------------------------
+
+
+def _gap_block(a, pulses_frames, n_frames):
+    """Block whose LED switches all fall at the midpoint of the gap between exposures.
+
+    ``pulses_frames`` lists (first lit frame, first unlit frame); the LED edge is
+    the boundary between frames j-1 and j, ``a + (j - 0.5) * P``. TTL on integer ms.
+    """
+    period = PARAMS.frame_period_ms
+    edges = np.array([a + (j - 0.5) * period for pair in pulses_frames for j in pair])
+    x, led_on, ttl, time_ms = _simulate_block(a, period, PARAMS.exposure_ms, n_frames, edges)
+    return x, led_on, ttl, time_ms
+
+
+def _place(x, led_on, ttl, time_ms, coarse, params=PARAMS):
+    off, on = robust_levels(x, led_on)
+    r = normalise_led(x, off, on)
+    glitches = list_glitch_frames(r, params.glitch_factor)
+    edges = classify_transitions(r, led_on, glitches, params)
+    tt, tp = ttl_edges(ttl, time_ms)
+    return edges, fit_block_placement(edges, tt, tp, coarse, params, glitches, r[glitches]), (tt, tp, r, glitches)
+
+
+# Long pulses (>= 3 stable frames each side) and, first, a burst of 2-frame pulses.
+_BURST = [(30, 32), (34, 36), (38, 40)]
+_LONG = [(80, 140), (190, 260), (300, 360), (420, 500)]
+
+
+def test_gap_midpoint_is_mean_of_gap_bounds_and_follows_the_exposure_model():
+    j = 57
+    period = PARAMS.frame_period_ms
+    assert frame_gap_midpoint_ms(j, PARAMS) == pytest.approx((j - 0.5) * period)
+    shorter = replace(PARAMS, exposure_ms=20.0)
+    gap_start, gap_end = (j - 1) * period + 10.0, j * period - 10.0
+    assert frame_gap_midpoint_ms(j, shorter) == pytest.approx(0.5 * (gap_start + gap_end))
+    # Half the gap plus the exposure share of the lowest accepted lit fraction.
+    expected = 0.5 * (period - 28.4) + 28.4 * 0.1**1.595
+    assert boundary_edge_uncertainty_ms(PARAMS) == pytest.approx(expected)
+    assert 3.0 < boundary_edge_uncertainty_ms(PARAMS) < 4.0
+
+
+def test_params_refuse_an_exposure_that_leaves_no_gap():
+    with pytest.raises(ValueError):
+        replace(PARAMS, exposure_ms=PARAMS.frame_period_ms)
+    with pytest.raises(ValueError):
+        replace(PARAMS, boundary_min_stable_frames=0)
+
+
+def test_fallback_runs_without_subframe_edges_and_recovers_the_offset():
+    a = 210.0
+    x, led_on, ttl, time_ms = _gap_block(a, _LONG, 560)
+    edges, placement, _ = _place(x, led_on, ttl, time_ms, a + 25.0)
+    assert all(e.edge_class == "none" for e in edges)
+    assert placement.edge_source == EDGE_SOURCE_BOUNDARY
+    assert placement.n_subframe_edges == 0 and placement.n_boundary_edges == 2 * len(_LONG)
+    assert abs(placement.fit.offset_ms - a) < 1.0  # TTL sampled at 1 ms
+    assert not evaluate_acceptance(placement.fit, PARAMS).failures
+
+
+def test_fallback_can_be_switched_off():
+    a = 210.0
+    x, led_on, ttl, time_ms = _gap_block(a, _LONG, 560)
+    off = replace(PARAMS, boundary_fallback=False)
+    _, placement, _ = _place(x, led_on, ttl, time_ms, a, off)
+    assert placement.edge_source == EDGE_SOURCE_SUBFRAME and placement.fit.n_edges == 0
+    assert evaluate_acceptance(placement.fit, off).failed
+
+
+def test_stable_frames_rule_drops_burst_edges_and_is_configurable():
+    a = 210.0
+    x, led_on, ttl, time_ms = _gap_block(a, _BURST + _LONG, 560)
+    edges, placement, _ = _place(x, led_on, ttl, time_ms, a)
+    burst = [e for e in edges if e.transition_frame <= 40]
+    assert len(burst) == 6 and all(min(e.stable_frames_before, e.stable_frames_after) == 2 for e in burst)
+    assert not any(boundary_eligible(e, PARAMS) for e in burst)
+    assert placement.n_boundary_eligible == 2 * len(_LONG) == placement.n_boundary_edges
+    loose = replace(PARAMS, boundary_min_stable_frames=2)
+    classified = [e for e in burst if e.edge_class == "none"]
+    assert classified and all(boundary_eligible(e, loose) for e in classified)
+    _, placement_loose, _ = _place(x, led_on, ttl, time_ms, a, loose)
+    assert placement_loose.n_boundary_edges > placement.n_boundary_edges
+
+
+def test_block_with_subframe_edges_is_unchanged_by_the_fallback(block):
+    out = _run_block(block["x"], block["led_on"], block["ttl"], block["time_ms"], block["a"] + 40.0)
+    off, on = robust_levels(block["x"], block["led_on"])
+    r = normalise_led(block["x"], off, on)
+    glitches = list_glitch_frames(r, PARAMS.glitch_factor)
+    tt, tp = ttl_edges(block["ttl"], block["time_ms"])
+    placement = fit_block_placement(out["led_edges"], tt, tp, block["a"] + 40.0, PARAMS, glitches, r[glitches])
+    assert placement.edge_source == EDGE_SOURCE_SUBFRAME and placement.n_boundary_edges == 0
+    assert placement.fit == out["fit"] and placement.pairs == out["pairs"]
+    # A raised trigger threshold above the edge count would let the fallback run, so
+    # the default threshold (1) is what keeps passing blocks untouched.
+    assert placement.n_subframe_edges >= PARAMS.boundary_fallback_below_subframe_edges

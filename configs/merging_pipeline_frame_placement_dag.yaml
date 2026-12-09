@@ -1,3 +1,7 @@
+# SUPERSEDED by merging_pipeline_neuron_to_kinect_auto_dag.yaml, which now merges with
+# frame placement by default (merge_method: frame_placement) and holds the same
+# parameters. This file is kept only so earlier commands keep working; a test checks
+# that its frame placement parameters equal those of the main DAG. Edit the main DAG.
 # Frame placement on the nerve TTL: places every camera frame on the nerve clock
 # from LED-versus-TTL edge residuals (one fitted offset per block, shared frame
 # period, sub-frame LED edges from partly lit frames). Outputs go to a separate
@@ -22,9 +26,11 @@ parameters:
   # by resolve_filenames; every output of this DAG (sidecar, merged, filtered)
   # goes below it. Absent from the existing DAG, which keeps 3_merged.
   merged_root_dirname: 3_merged_frame_placement
-  # P: shared camera frame period. Measured 338.3 ppm above the nominal 33.3333 ms;
-  # inverse-variance mean over 55 blocks (prototype measurements).
-  camera_frame_period_ms: 33.3446
+  # P: shared camera frame period, 33.3457 ms (+/- 0.00004), 343.7 ppm above the nominal
+  # 33.3333 ms. Inverse-variance pooled period refitted under the current edge model
+  # (exposure_ms and lit_fraction_exponent below). Replaces 33.3446 ms, which came from
+  # the older edge model (exposure = full frame, no lit-fraction correction).
+  camera_frame_period_ms: 33.3457
   # E: exposure window used to place an edge inside a partly lit frame (the same
   # value wherever an edge window is used). Calibration fitted from nerve TTL pulse
   # durations: 281 pulses with both edges partly lit over 87 blocks, E = 28.4 ms
@@ -59,6 +65,27 @@ parameters:
   # A residual-vs-time slope beyond this many standard errors is listed as a
   # warning (an error in the shared period shows as drift).
   slope_alert_n_se: 2
+  # Frame-boundary fallback, for a block whose LED switches all fall in the blind gap
+  # between two exposures (so no frame is partly lit and no edge can be placed
+  # sub-frame). When the block has fewer usable sub-frame edges than
+  # boundary_fallback_below_subframe_edges, the offset is fitted instead on boundary
+  # edges: transitions classified 'no partly lit frame' whose both sides hold at least
+  # boundary_min_stable_frames contiguous frames of the same LED state. Such an edge is
+  # timed at the midpoint of the gap between the exposure end of frame j-1 and the
+  # exposure start of frame j, from camera_frame_period_ms and exposure_ms; its
+  # uncertainty is half the gap (P - E) / 2 plus the exposure share of the lit-fraction
+  # margin. A block with enough sub-frame edges is never touched. The fit is judged by
+  # the same residual SD limits as a sub-frame fit and the sidecar records
+  # edge_source = boundary. Stable-frame rule: in 16-02 block 12 the four classifiable
+  # edges of the opening burst (pulses of 2 to 3 frames) leave residuals of 6 to 15 ms,
+  # the six edges after it at most 5 ms (SD 7.7 ms with all ten, 3.1 ms without the
+  # burst). The cause is not established (frame-grid quantisation of a short pulse is plausible); every burst edge has a
+  # stable run of at most 2 frames on one side, every other edge 45 or more, so any value
+  # from 3 to 45 gives the same set. 3 equals min_local_level_frames, the clean frames
+  # a sub-frame edge already needs.
+  boundary_fallback: true
+  boundary_fallback_below_subframe_edges: 1
+  boundary_min_stable_frames: 3
   # Coarse placement (pairing only) with the existing TTL cross-correlation:
   # same downsampling and lag-ratio limit as the existing merge; a higher ratio
   # fails the block (no contact-area fallback, no zero-lag default).

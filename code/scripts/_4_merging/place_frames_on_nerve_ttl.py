@@ -41,6 +41,7 @@ from merging.frame_placement import (
     REASON_TOO_FEW_CLEAN,
     STATUS_FAIL,
     STATUS_WARN,
+    EDGE_SOURCE_BOUNDARY,
     FramePlacementParams,
     FrameRowPlacement,
     TransitionEdge,
@@ -49,7 +50,7 @@ from merging.frame_placement import (
     coarse_offset_from_lag,
     conduction_lag_samples,
     evaluate_acceptance,
-    fit_block_offset,
+    fit_block_placement,
     led_state_on_sample_grid,
     linearised_roi_mean,
     list_glitch_frames,
@@ -110,6 +111,9 @@ _PARAM_KEYS = {
     "warn_residual_sd_ms": "warn_residual_sd_ms",
     "max_residual_sd_ms": "max_residual_sd_ms",
     "slope_alert_n_se": "slope_alert_n_se",
+    "boundary_fallback": "boundary_fallback",
+    "boundary_fallback_below_subframe_edges": "boundary_fallback_below_subframe_edges",
+    "boundary_min_stable_frames": "boundary_min_stable_frames",
 }
 _TASK_KEYS = ("gamma", "coarse_correlation_downsampling", "max_coarse_lag_ratio")
 
@@ -131,10 +135,13 @@ _PROVENANCE_COLUMNS = (
     "warn_residual_sd_ms",
     "max_residual_sd_ms",
     "slope_alert_n_se",
+    "boundary_fallback",
+    "boundary_fallback_below_subframe_edges",
+    "boundary_min_stable_frames",
     "coarse_correlation_downsampling",
     "max_coarse_lag_ratio",
 )
-_TEXT_COLUMNS = ("failures", "warnings", "glitch_frames")
+_TEXT_COLUMNS = ("failures", "warnings", "glitch_frames", "notes")
 
 
 class FramePlacementError(RuntimeError):
@@ -170,6 +177,7 @@ class FramePlacementTaskConfig:
             raise KeyError(f"frame placement configuration is missing: {', '.join(missing)}")
         values = {name: parameters[key] for name, key in _PARAM_KEYS.items()}
         values["lit_fraction_bounds"] = tuple(float(v) for v in values["lit_fraction_bounds"])
+        values["boundary_fallback"] = bool(values["boundary_fallback"])
         return cls(
             params=FramePlacementParams(**values),
             gamma=float(parameters["gamma"]),
@@ -196,6 +204,9 @@ class FramePlacementTaskConfig:
             "warn_residual_sd_ms": p.warn_residual_sd_ms,
             "max_residual_sd_ms": p.max_residual_sd_ms,
             "slope_alert_n_se": p.slope_alert_n_se,
+            "boundary_fallback": int(p.boundary_fallback),
+            "boundary_fallback_below_subframe_edges": p.boundary_fallback_below_subframe_edges,
+            "boundary_min_stable_frames": p.boundary_min_stable_frames,
             "coarse_correlation_downsampling": self.coarse_correlation_downsampling,
             "max_coarse_lag_ratio": self.max_coarse_lag_ratio,
         }
@@ -354,12 +365,27 @@ def fit_block_record(
     led_edges = classify_transitions(r, led_on, glitches, params)
     coarse = coarse_frame_offset_ms(led_on, time_ms, ttl, config)
     ttl_t, ttl_p = ttl_edges(ttl, time_ms)
-    fit, _ = fit_block_offset(led_edges, ttl_t, ttl_p, coarse["coarse_offset_ms"], params, glitches, r[glitches])
+    placement = fit_block_placement(
+        led_edges, ttl_t, ttl_p, coarse["coarse_offset_ms"], params, glitches, r[glitches]
+    )
+    fit = placement.fit
     verdict = evaluate_acceptance(fit, params)
+    notes = (
+        f"frame-boundary fallback: {placement.n_boundary_edges} boundary edges (no sub-frame edge), "
+        f"edge time uncertainty +-{placement.boundary_half_width_ms:.1f} ms"
+        if placement.edge_source == EDGE_SOURCE_BOUNDARY
+        else ""
+    )
     return {
         "status": verdict.status,
         "failures": "; ".join(verdict.failures),
         "warnings": "; ".join(verdict.warnings),
+        "notes": notes,
+        "edge_source": placement.edge_source,
+        "n_subframe_edges": placement.n_subframe_edges,
+        "n_boundary_edges": placement.n_boundary_edges,
+        "n_boundary_eligible": placement.n_boundary_eligible,
+        "boundary_half_width_ms": placement.boundary_half_width_ms,
         "a_ms": fit.offset_ms,
         "n_edges_used": fit.n_edges,
         "n_on_used": fit.n_on,

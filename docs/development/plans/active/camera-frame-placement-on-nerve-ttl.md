@@ -23,8 +23,8 @@ Output goes to a new folder; existing merged data is untouched.
   falls back to contact area, then to `lag = 0` silently (`success=False` only in the report).
 - LED state is a whole-frame flag (`led_blinking_analyzer.py`: `green_levels` = max green over LED pixels, `led_on` by GMM,
   time from nominal fps), so each edge is known only to one frame (33 ms).
-- Prototype measurements (55 fitted blocks): the camera period is 338.3 ppm longer than nominal (33.3446 ms vs
-  33.3333 ms, inverse-variance mean), so a nominal-period placement drifts about 0.4 ms/s; frame-held residuals have SD
+- Prototype measurements: the camera period is longer than nominal (33.3446 ms, 338.3 ppm, over 55 blocks with the prototype's older
+  edge model; refitted under the current edge model, 33.3457 ms, 343.7 ppm, see Phase 6), so a nominal-period placement drifts about 0.4 ms/s; frame-held residuals have SD
   about 15 ms against about 3-5 ms with sub-frame edges; on-edges and off-edges of the frame-held method differ by about 20 ms.
 - `adjust_nerve_conduction_velocity.py:53` truncates the conduction lag with `int()` (up to 1 sample bias).
 
@@ -56,7 +56,7 @@ Output goes to a new folder; existing merged data is untouched.
 
 - **Frame time T_k:** nerve-clock time of the middle of the exposure of frame k, `T_k = a + k*P`. Convention: Azure Kinect device
   timestamp = mid-point of exposure (`k4a.h`, SDK 1.4). `k` is the frame index (0-based, contiguous; a gap raises).
-- **P:** shared frame period, 33.3446 ms (config value with provenance, see below). **E:** exposure window length used for edge
+- **P:** shared frame period, 33.3457 ms since Phase 6 (was 33.3446 ms; config value with provenance, see below). **E:** exposure window length used for edge
   placement, 28.4 ms since Phase 5 (config; calibration fitted from nerve TTL pulse durations, 95% CI 27.6-29.2; was 33.33 ms).
 - **Normalised LED signal r:** ROI mean of gamma-linearised green (gamma 2.2) per frame, then
   `(x - off_level) / (on_level - off_level)` with block robust levels: `off_level` = median of frames with `led_on == 0`, `on_level` = median
@@ -118,7 +118,7 @@ Config block (no literals in code; values and provenance in YAML comments):
 ```yaml
 parameters:
   merged_root_dirname: 3_merged_frame_placement
-  camera_frame_period_ms: 33.3446   # measured 338.3 ppm above nominal 33.3333; inverse-variance mean over 55 blocks (prototype measurements)
+  camera_frame_period_ms: 33.3457   # 343.7 ppm above nominal 33.3333; inverse-variance pooled period refitted under the current edge model (was 33.3446 from the older edge model)
   exposure_ms: 33.33                # E; prototype regression slope 32.7 ms [29.4, 36.4]
   gamma: 2.2
   lit_fraction_bounds: [0.1, 0.9]
@@ -189,7 +189,7 @@ Tasks 3.1 and 3.2 (interpolation / holding of camera columns) and `frame_resampl
 - [x] 3.4 Existing row layout on the nerve clock: `place_frames_on_sample_rows` puts frame k on the nerve row nearest `a + k*P` (`nearest_sample_rows`, actual sample times); rows are the nerve samples from the first placed frame up to the row of `a + n*P` (exclusive), never padded; frames outside the nerve recording are dropped and counted. Camera columns sit on frame rows only, `led_on` and `contact_detected` forward-filled as integers (config `forward_filled_columns`), as in the existing merge. `time_nerve` = nerve clock (s), `time` = seconds from the first row, `time_kinect` = camera time on frame rows (D2: not interpolated). `Nerve_TTL` unshifted; `Nerve_spike` / `Nerve_freq` read from the pre-adjustment nerve CSV and moved earlier by the rounded conduction lag from the unit metadata (config `nerve_metadata_csv`, same file and formula as `adjust_nerve_conduction_velocity.py`)
 - [x] 3.5 Column check against the existing merged CSV of the same block (header only): names and order equal, else the block fails (listed); failed blocks write no merged CSV
 
-**Run (all 99 blocks, 2.3 min, sidecars reused):** 96 merged CSVs written to `3_merged_frame_placement/<session>/blocks_merged/`; the same 3 blocks as the dry run fail (ST16-02 b12 0 usable edges, ST16-05 b15 SD 16.9 ms, ST18-01 b16 SD 8.7 ms) and get no merged CSV. All 96 headers equal the existing merged CSVs. Frame rows within 0.51 ms of `a + k*P` (nearest-sample quantisation). Conduction: in the 53 blocks where rounding equals truncation, `Nerve_spike` equals the adjusted nerve CSV exactly; in the other 43 it equals it shifted by one sample. TTL edges inside the frame interval implied by the new `led_on` placement (`[T_{j-1} - E/2, T_j + E/2]`): mean 99.1% of paired edges per block (median 100%), against 83.3% for the existing merge. `3_merged/` unchanged (2646 files, size and mtime identical; SHA-256 of one merged CSV per session identical).
+**Run (all 99 blocks, 2.3 min, sidecars reused):** 96 merged CSVs written to `3_merged_frame_placement/<session>/blocks_merged/`; the same 3 blocks as the dry run fail (ST16-02 b12 0 usable edges, ST16-05 b15 SD 16.9 ms, ST18-01 b16 SD 8.7 ms) and get no merged CSV. All 96 headers equal the existing merged CSVs. Frame rows within 0.51 ms of `a + k*P` (nearest-sample quantisation). Conduction: in the 53 blocks where rounding equals truncation, `Nerve_spike` equals the adjusted nerve CSV exactly; in the other 43 it equals it shifted by one sample. TTL edges inside the frame interval implied by the new `led_on` placement (`[T_{j-1} - E/2, T_j + E/2]`): mean 98.9% of paired edges per block, against 81.3% for the existing merge (run 2, with the lit-fraction correction; the first run with the uncorrected fraction gave 99.1% against 83.3%). `3_merged/` unchanged (2646 files, size and mtime identical; SHA-256 of one merged CSV per session identical).
 Frames outside the nerve recording are dropped: 37 blocks lose frames, 47626 after the nerve end (the existing merge kept them with NaN nerve columns; up to 72.8 s per block) and 157 before the nerve start (ST14-02 b1: 11, ST14-04 b1: 146; the existing merge zero-padded the nerve columns there). The output starts at the first placed frame; no padding row leaks in.
 
 **Files Modified:** `code/src/merging/frame_placement.py` (`nearest_sample_rows`, `place_frames_on_sample_rows`, `FrameRowPlacement`, `advance_by_samples`), `code/tests/test_frame_placement.py`, `code/scripts/_4_merging/place_frames_on_nerve_ttl.py` (`MergedOutputConfig`, `MergedBlockFiles`, `assemble_merged_block`, `write_merged_block`, `check_merged_columns`, `read_conduction_lag_s`), `code/scripts/_4_merging/__init__.py`, `code/tests/test_place_frames_on_nerve_ttl.py`, `configs/merging_pipeline_frame_placement_dag.yaml`
@@ -218,10 +218,53 @@ Frames outside the nerve recording are dropped: 37 blocks lose frames, 47626 aft
 - [x] 5.3 Unit tests on synthetic data: known edge time -> brightness through the inverse correction -> recovered edge time within tolerance
 - [x] 5.4 Save the first run's per-block summary (status, residual SD, on/off residual means) to `3_merged_frame_placement/_run1_summary.csv`, then rerun the merge for all blocks into `3_merged_frame_placement/`
 
-**Run 2 (all 99 blocks, 3.1 min, every sidecar refitted):** 50 pass, 47 warn, 2 fail (run 1: 59 / 37 / 3). Median residual SD 1.43 ms (run 1: 4.70); median on / off residual means 0.00 / 0.00 ms (run 1: +3.97 / -4.08). 97 merged CSVs written. Failures: ST16-02 b12 still 0 usable edges; ST16-05 b15 SD 23.9 ms over 2 edges (run 1: 16.9); ST18-01 b16 now passes (SD 2.1 ms over 2 edges). All 47 warnings are residual-vs-time slopes beyond 2 SE (no SD warning): median slope +0.036 ms/s, inverse-variance mean +0.032 ms/s, positive in 83% of blocks, i.e. the shared P looks about 32 ppm short once the sub-frame times are corrected; P left unchanged (user decision). `a` moved by a median -0.10 ms (5th-95th percentile -1.67 to +1.09). `3_merged/` unchanged (2646 files, size and mtime identical; SHA-256 of one merged CSV per session identical).
+**Run 2 (all 99 blocks, 3.1 min, every sidecar refitted):** 50 pass, 47 warn, 2 fail (run 1: 59 / 37 / 3). Median residual SD 1.43 ms (run 1: 4.70); median on / off residual means 0.00 / 0.00 ms (run 1: +3.97 / -4.08). 97 merged CSVs written. Failures: ST16-02 b12 still 0 usable edges; ST16-05 b15 SD 23.9 ms over 2 edges (run 1: 16.9); ST18-01 b16 now passes (SD 2.1 ms over 2 edges). All 47 warnings are residual-vs-time slopes beyond 2 SE (no SD warning): median slope +0.036 ms/s, inverse-variance mean +0.032 ms/s, positive in 83% of blocks, i.e. the shared P looks about 32 ppm short once the sub-frame times are corrected; P changed in Phase 6 (user decision). `a` moved by a median -0.10 ms (5th-95th percentile -1.67 to +1.09). `3_merged/` unchanged (2646 files, size and mtime identical; SHA-256 of one merged CSV per session identical).
 
 **Files Modified:** `code/src/merging/frame_placement.py` (`corrected_lit_fraction`, `subframe_edge_offset_ms`, `lit_fraction_exponent`), `code/tests/test_frame_placement.py`, `code/tests/test_place_frames_on_nerve_ttl.py`, `code/tests/test_merging_pipeline_frame_placement_wiring.py`, `code/scripts/_4_merging/place_frames_on_nerve_ttl.py`, `configs/merging_pipeline_frame_placement_dag.yaml`, changelog and knowledge-base note
 **Dependencies:** Phase 4
+
+### Phase 6: Shared period refitted under the current edge model
+
+The shared period 33.3446 ms came from the prototype's older edge model (exposure equal to the full frame, no lit-fraction correction) and was not refitted when `E` = 28.4 ms and `g` = 1.595 were added. Phase 6 changes only `P`; the edge model, the per-block offset fit and the global (not per-session) brightness values stay as they are.
+
+- [x] 6.1 Set `camera_frame_period_ms` to 33.3457 in the DAG config (pooled period refitted under the current edge model, +/- 0.00004; 343.7 ppm above nominal); update the tests that assert the period
+- [x] 6.2 Back up the per-block sidecars of the 33.3446 ms run to `3_merged_frame_placement/_backup_P33.3446_sidecars/<session>/`, then rerun the DAG (all 99 blocks, 11 sessions, including the two filter tasks; every sidecar refitted because its recorded period differs from the YAML)
+
+Evidence: on held-out edges (91 blocks, about 890 nerve TTL edges) the share inside the predicted exposure window goes from 98.4% to 98.8% and the root-mean-square error from 1.90 to 1.63 ms; the refitted value is better in 70 of 91 blocks. A separate frame period per video was tested and rejected: it overfits blocks with few edges (9 blocks above 8 ms). The old merge used 33.3333 ms per frame, which explains its drift of about 20 ms late in videos.
+
+**Run 3 (all 99 blocks, about 6 min):** 82 pass, 15 warn, 2 fail (run 2: 50 / 47 / 2). Failures unchanged: ST16-02 b12 (0 usable edges) and ST16-05 b15 (SD 22.9 ms over 2 edges, was 23.9). Warnings: 14 slopes beyond 2 SE (run 2: 47) and 1 SD warning (ST14-01 b8, 5.29 ms). Residual slope median +0.003 ms/s (run 2: +0.036), positive in 56% of blocks (run 2: 83%). Median residual SD 1.17 ms (run 2: 1.43). `a` moved by a median -1.03 ms (range -2.08 to -0.06), the last frame of a block by a median +1.6 ms (range +0.6 to +3.1). TTL edges inside the predicted frame interval: 99.0% (1458 of 1472) before and after. 97 merged CSVs written. The four ST13-01 sidecars (blocks 1 to 4) backed up before the run were still in an older column layout and are left out of the before/after comparison.
+
+**Files Modified:** `configs/merging_pipeline_frame_placement_dag.yaml`, `code/tests/test_frame_placement.py`, `code/tests/test_place_frames_on_nerve_ttl.py`, changelog and knowledge-base note
+**Dependencies:** Phase 5
+
+---
+
+### Phase 7: Main pipeline on frame placement, postprocess on the new folder
+**Goal:** the main merge workflow produces the new folder by default; postprocess reads it; 14-04 tested end to end.
+
+- [x] 7.1 `merge_method: frame_placement | legacy` in `merging_pipeline_neuron_to_kinect_auto_dag.yaml` (default frame_placement; the legacy method keeps `3_merged` and ignores `merged_root_dirname`). The separate frame placement DAG is kept as a superseded alias; a test checks equal parameters.
+- [x] 7.2 Postprocess redirect: `merged_root_dirname` in the postprocess DAG, applied by `KinectConfig.with_merged_root`; the 99 git-ignored per-block configs are not edited.
+- [x] 7.3 Exclusion of blocks whose sidecar status is `fail` (`exclude_failed_frame_placement`) and a manual `excluded_blocks` list; currently ST16-02 block 12 and ST16-05 block 15.
+- [x] 7.4 Tests: `test_postprocess_block_selection.py` (new), wiring test updated; whole suite 1335 passed, 7 skipped in the activated `social-touch` environment.
+- [x] 7.5 Session 14-04 run (steps 0-7, no error) and comparison with `3_merged`: see the changelog. The receptive field centring found no cluster in either output.
+- [x] 7.6 All 11 sessions run end to end (merge, filters, steps 0-7): 99 blocks, none excluded, no error; see the changelog.
+
+**Files Modified:** `code/scripts/_4_merging/block_selection.py` (new), `code/scripts/merging_pipeline_neuron_to_kinect_auto.py`, `code/scripts/postprocess_workflow_kinect_auto.py`, `code/src/primary_processing/models/kinect_config.py`, `code/tests/test_postprocess_block_selection.py` (new), `code/tests/test_merging_pipeline_frame_placement_wiring.py`, `code/tests/test_postprocess_contact_interpolation_stage.py`, `configs/merging_pipeline_neuron_to_kinect_auto_dag.yaml`, `configs/postprocess_workflow_kinect_auto_dag.yaml`, `configs/merging_pipeline_frame_placement_dag.yaml`, `configs/README.md`, changelog
+**Dependencies:** Phase 6
+
+---
+
+### Phase 8: Frame-boundary fallback
+**Goal:** a block with no partly lit frame (LED switches in the gap between exposures) can be placed from boundary-timed edges, so ST16-02 block 12 passes.
+
+- [x] 8.1 `boundary_fallback`, `boundary_fallback_below_subframe_edges` (1), `boundary_min_stable_frames` (3) in the main merge DAG and its alias; `fit_block_placement` runs the unchanged sub-frame fit first and falls back only below the threshold; boundary edges are timed at the midpoint of the exposure gap from P and E.
+- [x] 8.2 Edge-quality rule: at least 3 contiguous stable frames on each side (removes the four burst edges; SD 7.67 ms to 3.11 ms on ST16-02 block 12).
+- [x] 8.3 Sidecar columns `edge_source`, `n_subframe_edges`, `n_boundary_edges`, `n_boundary_eligible`, `boundary_half_width_ms`, `notes`; acceptance unchanged.
+- [x] 8.4 Tests: gap midpoint and uncertainty, fallback trigger and recovery, switch off, stable-frames rule, unchanged block with sub-frame edges (suite 1341 passed, 7 skipped).
+- [x] 8.5 ST16-02 rerun (merge and both filters): block 12 pass; the other 14 blocks byte-identical. Postprocess steps 0-7 on ST16-02: see the changelog.
+
+**Files Modified:** `code/src/merging/frame_placement.py`, `code/scripts/_4_merging/place_frames_on_nerve_ttl.py`, `code/tests/test_frame_placement.py`, `code/tests/test_place_frames_on_nerve_ttl.py`, `configs/merging_pipeline_neuron_to_kinect_auto_dag.yaml`, `configs/merging_pipeline_frame_placement_dag.yaml`, changelog and knowledge-base note
+**Dependencies:** Phase 7
 
 ---
 
@@ -243,13 +286,31 @@ Frames outside the nerve recording are dropped: 37 blocks lose frames, 47626 aft
 ### Manual Verification
 - [x] Dry run (2.4) table over all blocks; compare the new offsets with the old merge lag per block
 - [x] Hash `3_merged/` before and after
-- [x] Open one block's new and old CSV together (checked as the share of TTL edges inside the implied frame interval: 99.1% against 83.3%): TTL edge falls inside the expected frame interval
+- [x] Open one block's new and old CSV together (checked as the share of TTL edges inside the implied frame interval: 98.9% against 81.3%): TTL edge falls inside the expected frame interval
 
 ### Edge Cases
 - [x] Blocks with a stuck or padded nerve clock at the start (ST14-02 b1, ST14-04 b1 in the old merged output): the nerve-driven path reads the raw nerve CSV, check no padding rows leak in
 - [x] Block starting with LED on, or ending mid-transition (boundary edges excluded, counted)
 
 ---
+
+### Phase 9 (done): contact edge projection
+
+Per-point projection of the first and last contact frame of each touch into the edge gaps (see the
+changelog), reviewed and approved by the user. Wired as the postprocess task `project_contact_edges` (step 6b,
+on by default, options in the DAG YAML), rewriting `blocks_contact_interpolated/` in place and idempotent
+through the report key `edge_projection`. Applied to the 99 blocks of `3_merged_frame_placement` with a backup
+in `_backup_pre_edge_projection/`; step 7 re-run for all 11 sessions. The scalar zero-ramp variant was removed.
+Decisions: `in_valid_touch` of an edge row with projected contact = the touch's label; `contact_detected` = 1 on every edge row (report rules_version 2); parquet schema 4 and
+session schema 3 are read next to 3 and 2; the mesh OBJ for the area is optional (ST18-01 has none).
+
+- [ ] **Open investigation (to be continued): source of `<session>_forearm_mesh_bpa.obj`.** The edge-row contact
+  area step reads `<session>_forearm_mesh_bpa.obj` from the session merged folder
+  (`code/scripts/postprocess_workflow_kinect_auto.py:438`); no code in this repository writes that file. Ten
+  sessions (ST13-01, 13-02, 13-03, 14-01, 14-02, 14-04, 16-02, 16-03, 16-05, 18-04) have a copy whose vertices
+  match the current rf-centred forearm cloud exactly. ST18-01 has no copy (the edge-row contact area is empty
+  there). ST15-01 has no rf-centred forearm cloud at all. Options still to decide: add a pipeline step that
+  builds the mesh from each session's current cloud, build it only for ST18-01, or leave as is.
 
 ## Documentation Plan
 
@@ -284,7 +345,7 @@ Taken before implementation; they override the flagged defaults below where they
 - **D3:** the wiring lets the downstream steps run on the new folder. Verification: run frame placement and the new merge for all blocks of all neurons, writing only to the new folder. No downstream postprocess run in this plan.
 - **R2 acceptance:** a block fails (listed, run raises) only if it has 0 usable edges or residual SD >= 8 ms (`max_residual_sd_ms: 8`); residual SD between 5 and 8 ms is a logged warning (`warn_residual_sd_ms: 5`). On and off residual means are reported per block. This supersedes the "n >= 3, SD < 5 ms" criterion (`min_usable_edges: 1`).
 - **D4:** all blocks are evaluated, then the run raises listing every failure.
-- **Shared period and normalisation:** P = 33.3446 ms; robust LED normalisation (median clean-off / clean-on levels; glitch frames listed in the sidecar) as specified in Definitions.
+- **Shared period and normalisation:** P = 33.3457 ms; robust LED normalisation (median clean-off / clean-on levels; glitch frames listed in the sidecar) as specified in Definitions.
 - **Scope:** minimal and reviewable: small pure functions, unit tests on synthetic data, no refactor of the existing merge.
 
 ## Decisions Flagged for Review
@@ -315,7 +376,14 @@ Taken before implementation; they override the flagged defaults below where they
 <!-- auto-generated by /plan-implement — do not edit manually -->
 - code/scripts/_4_merging/__init__.py
 - code/scripts/_4_merging/place_frames_on_nerve_ttl.py
+- code/scripts/_4_merging/block_selection.py
 - code/scripts/merging_pipeline_neuron_to_kinect_auto.py
+- code/scripts/postprocess_workflow_kinect_auto.py
+- code/src/primary_processing/models/kinect_config.py
+- code/tests/test_postprocess_block_selection.py
+- code/tests/test_postprocess_contact_interpolation_stage.py
+- configs/merging_pipeline_neuron_to_kinect_auto_dag.yaml
+- configs/postprocess_workflow_kinect_auto_dag.yaml
 - code/src/merging/frame_placement.py
 - code/tests/test_frame_placement.py
 - code/tests/test_merging_pipeline_frame_placement_wiring.py
