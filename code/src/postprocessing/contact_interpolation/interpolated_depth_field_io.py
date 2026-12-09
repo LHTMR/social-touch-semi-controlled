@@ -1,7 +1,7 @@
 """Writer/reader pairs of the interpolated contact depth fields of the pipeline stage.
 
 Two artifacts, both parquet (``note-artifact-serialization-formats.md``: long
-form, ragged per row, self-describing, consumed by the analysis repository):
+form, ragged per row, self-describing, consumed by downstream analyses):
 
 1. **Per block**, ``<block>_contact_depth_field_interpolated_pca-xyz.parquet`` in
    ``3_merged/<session>/blocks_contact_interpolated/``, schema
@@ -75,10 +75,19 @@ import pyarrow.parquet as pq
 
 BLOCK_SCHEMA = "contact_depth_field_interpolated"
 BLOCK_SCHEMA_VERSION = "3"
-SUPPORTED_BLOCK_SCHEMA_VERSIONS = frozenset({BLOCK_SCHEMA_VERSION})
+# Version 4 is version 3 plus the column ``is_edge_projected``: the stage
+# ``project_contact_edges`` rewrites a block's table as version 4 when it adds the
+# projected rows at the touch edges. Both versions are read; the session table of
+# version 4 blocks is session version 3 (a session never mixes the two).
+EDGE_BLOCK_SCHEMA_VERSION = "4"
+EDGE_FLAG_COLUMN = "is_edge_projected"
+SUPPORTED_BLOCK_SCHEMA_VERSIONS = frozenset({BLOCK_SCHEMA_VERSION, EDGE_BLOCK_SCHEMA_VERSION})
 SESSION_SCHEMA = "contact_depth_field_interpolated_session"
 SESSION_SCHEMA_VERSION = "2"
-SUPPORTED_SESSION_SCHEMA_VERSIONS = frozenset({SESSION_SCHEMA_VERSION})
+EDGE_SESSION_SCHEMA_VERSION = "3"
+SESSION_VERSION_OF_BLOCK = {BLOCK_SCHEMA_VERSION: SESSION_SCHEMA_VERSION,
+                            EDGE_BLOCK_SCHEMA_VERSION: EDGE_SESSION_SCHEMA_VERSION}
+SUPPORTED_SESSION_SCHEMA_VERSIONS = frozenset({SESSION_SCHEMA_VERSION, EDGE_SESSION_SCHEMA_VERSION})
 # Earlier versions of the stage's own outputs (Decision 54 added touch_id and the
 # within-touch gap rule). They are refused with a message to recompute, never read.
 # Block version 1 is the standalone depth-field tool's schema, not an older stage output.
@@ -118,6 +127,8 @@ BLOCK_COLUMN_DTYPES: Dict[str, np.dtype] = {
     "is_measured": np.dtype(bool),
     "touch_id": np.dtype(np.int32),
 }
+BLOCK_COLUMN_DTYPES_V4: Dict[str, np.dtype] = {**BLOCK_COLUMN_DTYPES,
+                                                EDGE_FLAG_COLUMN: np.dtype(bool)}
 _BLOCK_ARROW_SCHEMA = pa.schema([
     pa.field(ROW_COL, pa.int32()),
     pa.field("time_nerve", pa.float64()),
@@ -135,11 +146,20 @@ _BLOCK_ARROW_SCHEMA = pa.schema([
 STREAM_CHUNK_ROWS = 2_000_000
 # pyarrow's default maximum row-group length, which a whole-table write uses.
 _ROW_GROUP_ROWS = 1024 * 1024
+_BLOCK_ARROW_SCHEMA_V4 = _BLOCK_ARROW_SCHEMA.append(pa.field(EDGE_FLAG_COLUMN, pa.bool_()))
+_SESSION_TAIL = [pa.field(SOURCE_BLOCK_FILE_COL, pa.string()), pa.field(BLOCK_ORDER_ID_COL, pa.string())]
 SESSION_COLUMNS = tuple(BLOCK_COLUMN_DTYPES) + (SOURCE_BLOCK_FILE_COL, BLOCK_ORDER_ID_COL)
-_SESSION_ARROW_SCHEMA = pa.schema(list(_BLOCK_ARROW_SCHEMA) + [
-    pa.field(SOURCE_BLOCK_FILE_COL, pa.string()),
-    pa.field(BLOCK_ORDER_ID_COL, pa.string()),
-])
+SESSION_COLUMNS_V3 = tuple(BLOCK_COLUMN_DTYPES_V4) + (SOURCE_BLOCK_FILE_COL, BLOCK_ORDER_ID_COL)
+_SESSION_ARROW_SCHEMA = pa.schema(list(_BLOCK_ARROW_SCHEMA) + _SESSION_TAIL)
+_SESSION_ARROW_SCHEMA_V3 = pa.schema(list(_BLOCK_ARROW_SCHEMA_V4) + _SESSION_TAIL)
+
+
+def _block_dtypes(version: str) -> Dict[str, np.dtype]:
+    return BLOCK_COLUMN_DTYPES_V4 if version == EDGE_BLOCK_SCHEMA_VERSION else BLOCK_COLUMN_DTYPES
+
+
+def _block_arrow_schema(version: str) -> pa.Schema:
+    return _BLOCK_ARROW_SCHEMA_V4 if version == EDGE_BLOCK_SCHEMA_VERSION else _BLOCK_ARROW_SCHEMA
 
 
 # ---------------------------------------------------------------- metadata
@@ -237,8 +257,9 @@ def _require_columns(frame: pd.DataFrame, dtypes: Mapping[str, np.dtype], source
                              f"expected {dtype}")
 
 
-def _validate_block_table(table: pd.DataFrame, source: str) -> None:
-    _require_columns(table, BLOCK_COLUMN_DTYPES, source)
+def _validate_block_table(table: pd.DataFrame, source: str,
+                          version: str = BLOCK_SCHEMA_VERSION) -> None:
+    _require_columns(table, _block_dtypes(version), source)
     rows = table[ROW_COL].to_numpy()
     if len(rows) and ((rows < 0).any() or (np.diff(rows) < 0).any()):
         raise ValueError(f"{source}: '{ROW_COL}' must be non-negative and sorted")
@@ -269,12 +290,13 @@ def write_block_depth_field(table: pd.DataFrame, metadata: Mapping[str, str], pa
     reader's checks.
     """
     path = Path(path)
-    _validate_block_table(table, path.name)
     for key, value in metadata.items():
         if not isinstance(key, str) or not isinstance(value, str):
             raise ValueError(f"{path.name}: metadata {key!r}: {value!r} is not str -> str")
     _validate_block_metadata(metadata, path.name)
-    arrow = pa.Table.from_pandas(table, schema=_BLOCK_ARROW_SCHEMA, preserve_index=False)
+    version = metadata["schema_version"]
+    _validate_block_table(table, path.name, version)
+    arrow = pa.Table.from_pandas(table, schema=_block_arrow_schema(version), preserve_index=False)
     _write_atomically(arrow.replace_schema_metadata(dict(metadata)), path)
 
 
@@ -406,7 +428,7 @@ def read_block_depth_field(path: Path) -> Tuple[pd.DataFrame, Dict[str, str]]:
     path = Path(path)
     metadata = read_block_depth_field_metadata(path)
     table = pq.read_table(path).to_pandas()
-    _validate_block_table(table, path.name)
+    _validate_block_table(table, path.name, metadata["schema_version"])
     return table, metadata
 
 
@@ -467,20 +489,22 @@ def iter_block_row_groups(path: Path, columns: Sequence[str], *,
     """
     path = Path(path)
     columns = list(columns)
-    unknown = [c for c in columns if c not in BLOCK_COLUMN_DTYPES]
+    metadata = read_block_depth_field_metadata(path)
+    dtypes = _block_dtypes(metadata["schema_version"])
+    unknown = [c for c in columns if c not in dtypes]
     if unknown or ROW_COL not in columns or len(set(columns)) != len(columns):
         raise ValueError(f"columns {columns} must be distinct block columns including "
-                         f"'{ROW_COL}' ({list(BLOCK_COLUMN_DTYPES)})")
+                         f"'{ROW_COL}' ({list(dtypes)})")
     if wanted_rows is not None:
         wanted_rows = np.asarray(wanted_rows, dtype=np.int64)
         if (np.diff(wanted_rows) <= 0).any():
             raise ValueError("wanted_rows must be strictly increasing")
-    read_block_depth_field_metadata(path)
+    arrow_schema = _block_arrow_schema(metadata["schema_version"])
     last_row = -1
     with pq.ParquetFile(path) as file:
-        if not file.schema_arrow.remove_metadata().equals(_BLOCK_ARROW_SCHEMA):
+        if not file.schema_arrow.remove_metadata().equals(arrow_schema):
             raise ValueError(f"{path.name}: schema {file.schema_arrow.remove_metadata()} is not "
-                             f"{_BLOCK_ARROW_SCHEMA}")
+                             f"{arrow_schema}")
         ranges = (_row_group_row_ranges(file, path.name) if wanted_rows is not None else None)
         for group in range(file.num_row_groups):
             if ranges is not None:
@@ -492,9 +516,9 @@ def iter_block_row_groups(path: Path, columns: Sequence[str], *,
             arrays = {c: table.column(c).to_numpy() for c in columns}
             del table
             for column, values in arrays.items():
-                if values.dtype != BLOCK_COLUMN_DTYPES[column]:
+                if values.dtype != dtypes[column]:
                     raise ValueError(f"{path.name}: column '{column}' has dtype {values.dtype}, "
-                                     f"expected {BLOCK_COLUMN_DTYPES[column]}")
+                                     f"expected {dtypes[column]}")
                 if values.dtype.kind == "f" and not np.isfinite(values).all():
                     raise ValueError(f"{path.name}: column '{column}' holds a non-finite value")
             if "vertex_id" in arrays and (arrays["vertex_id"] < 0).any():
@@ -512,7 +536,7 @@ def iter_block_row_groups(path: Path, columns: Sequence[str], *,
 
 # ----------------------------------------------------------------- session
 
-def _iter_block_batches(path: Path, batch_rows: int):
+def _iter_block_batches(path: Path, batch_rows: int, version: str = BLOCK_SCHEMA_VERSION):
     """The rows of a block table as record batches of at most ``batch_rows`` rows.
 
     Each batch passes the checks :func:`read_block_depth_field` applies to the
@@ -520,13 +544,14 @@ def _iter_block_batches(path: Path, batch_rows: int):
     must be sorted across batches as well as within them.
     """
     last_row = -1
+    arrow_schema = _block_arrow_schema(version)
     with pq.ParquetFile(path) as file:
-        if not file.schema_arrow.remove_metadata().equals(_BLOCK_ARROW_SCHEMA):
+        if not file.schema_arrow.remove_metadata().equals(arrow_schema):
             raise ValueError(f"{path.name}: schema {file.schema_arrow.remove_metadata()} is not "
-                             f"{_BLOCK_ARROW_SCHEMA}")
+                             f"{arrow_schema}")
         for batch in file.iter_batches(batch_size=batch_rows):
             frame = batch.to_pandas()
-            _validate_block_table(frame, path.name)
+            _validate_block_table(frame, path.name, version)
             rows = frame[ROW_COL].to_numpy()
             if len(rows) and int(rows[0]) < last_row:
                 raise ValueError(f"{path.name}: '{ROW_COL}' must be non-negative and sorted")
@@ -587,16 +612,23 @@ def write_session_depth_field(
         "gap_counts": json.loads(meta["gap_counts"]),
         "n_rows": int(pq.ParquetFile(parquet).metadata.num_rows),
     } for parquet, block_id, meta in zip(block_parquets, block_order_ids, block_meta)]
-    metadata = {**carried, "schema": SESSION_SCHEMA, "schema_version": SESSION_SCHEMA_VERSION,
+    versions = {meta["schema_version"] for meta in block_meta}
+    if len(versions) != 1:
+        raise ValueError(f"{path.name}: the blocks mix schema versions {sorted(versions)}; run "
+                         "project_contact_edges on every block of the session or on none")
+    block_version = versions.pop()
+    metadata = {**carried, "schema": SESSION_SCHEMA,
+                "schema_version": SESSION_VERSION_OF_BLOCK[block_version],
                 "produced_by": SESSION_PRODUCED_BY, "blocks": json.dumps(blocks)}
-    schema = _SESSION_ARROW_SCHEMA.with_metadata(metadata)
+    schema = (_SESSION_ARROW_SCHEMA_V3 if block_version == EDGE_BLOCK_SCHEMA_VERSION
+              else _SESSION_ARROW_SCHEMA).with_metadata(metadata)
 
     temp = path.with_name(path.name + ".partial")
     try:
         with pq.ParquetWriter(temp, schema, compression="zstd") as writer:
             for parquet, block_id, entry in zip(block_parquets, block_order_ids, blocks):
                 n = 0
-                for batch in _iter_block_batches(Path(parquet), batch_rows):
+                for batch in _iter_block_batches(Path(parquet), batch_rows, block_version):
                     k = batch.num_rows
                     arrow = pa.Table.from_batches([batch]).replace_schema_metadata(None)
                     repeat = pa.array(np.zeros(k, dtype=np.int32))
@@ -632,10 +664,13 @@ def read_session_depth_field(path: Path) -> Tuple[pd.DataFrame, Dict[str, str]]:
                          f"{sorted(SUPPORTED_SESSION_SCHEMA_VERSIONS)}; refusing to decode it on a guess")
     _require_carried_values(metadata, path.name)
     table = arrow.to_pandas()
-    if list(table.columns) != list(SESSION_COLUMNS):
+    edge = metadata["schema_version"] == EDGE_SESSION_SCHEMA_VERSION
+    expected_columns = SESSION_COLUMNS_V3 if edge else SESSION_COLUMNS
+    if list(table.columns) != list(expected_columns):
         raise ValueError(f"{path.name}: columns {list(table.columns)} are not exactly "
-                         f"{list(SESSION_COLUMNS)}")
-    _require_columns(table[list(BLOCK_COLUMN_DTYPES)], BLOCK_COLUMN_DTYPES, path.name)
+                         f"{list(expected_columns)}")
+    dtypes = BLOCK_COLUMN_DTYPES_V4 if edge else BLOCK_COLUMN_DTYPES
+    _require_columns(table[list(dtypes)], dtypes, path.name)
     blocks: List[dict] = json.loads(metadata["blocks"])
     known = {b[BLOCK_ORDER_ID_COL] for b in blocks}
     found = set(table[BLOCK_ORDER_ID_COL].unique().tolist())

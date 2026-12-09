@@ -44,6 +44,7 @@ from _5_postprocessing import (
     project_contacts_onto_forearm,
     center_on_receptive_field,
     interpolate_contacts_on_forearm,
+    project_contact_edges,
     deduplicate_forearm_ply,
     deduplicate_contact_depth_field,
     deduplicate_contact_points_csv,
@@ -52,6 +53,10 @@ from _5_postprocessing import (
     write_forearm_dedup_metadata,
 )
 from _4_merging.aggregate_blocks_session import aggregate_session_blocks
+from postprocessing.manual_alignment.alignment_decision import AlignmentLimits
+from postprocessing.manual_alignment.apply_stage import apply_manual_alignment
+from postprocessing.manual_alignment.column_classification import ColumnRules
+from _4_merging.block_selection import block_label, split_blocks
 
 # --- Post-Processing Sub-Flows ---
 
@@ -391,6 +396,51 @@ def interpolate_contacts_on_forearm_flow(
     )
 
 
+def project_contact_edges_flow(
+    input_files: List[Path],
+    input_parquets: List[Path],
+    session_id: str,
+    session_configs: List[KinectConfig],
+    forearm_rf_centered_ply: Path,
+    forearm_deduped_ply: Path,
+    session_output_dir: Path,
+    edge_options: Dict[str, Any],
+    force_processing: bool = False,
+) -> Tuple[List[Path], List[Path]]:
+    """Project the contact points at the touch edges of every block, in place.
+
+    The inputs besides the step 6 outputs are located here from the session's
+    configs: each block's stabilised hand motion, the session's registration
+    transforms (absent = single-forearm session) and the forearm mesh OBJ
+    (absent = no contact area on projected rows). See ``project_contact_edges``.
+
+    ``edge_options`` is the task's DAG options block without
+    ``force_processing``; every option is required there.
+
+    Returns ``(interpolated_csvs, interpolated_depth_fields)``: the same paths
+    as the input, rewritten.
+    """
+    print(f"[{session_id}] Projecting the touch edges of {len(input_files)} blocks...")
+    first = session_configs[0]
+    hand_motion_files = [
+        config.video_processed_output_dir / "kinematics_analysis"
+        / f"{config.source_video.stem}_handmodel_motion_stabilised.npz"
+        for config in session_configs
+    ]
+    return project_contact_edges(
+        input_files, input_parquets,
+        session_id=session_id,
+        hand_motion_files=hand_motion_files,
+        forearm_rf_centered_ply=forearm_rf_centered_ply,
+        forearm_deduped_ply=forearm_deduped_ply,
+        registration_transforms_path=(first.session_processed_output_dir / "forearm_pointclouds"
+                                      / f"{session_id}_registration_transforms.json"),
+        forearm_mesh_obj=session_output_dir / f"{session_id}_forearm_mesh_bpa.obj",
+        edge_options=edge_options,
+        force_processing=force_processing,
+    )
+
+
 def aggregate_session_blocks_flow(
     input_files: List[Path],
     input_parquets: List[Path],
@@ -406,6 +456,47 @@ def aggregate_session_blocks_flow(
         output_path=output_path,
         input_parquets=input_parquets,
         aggregated_parquet_path=aggregated_parquet_path,
+        forearm_ply_path=forearm_ply_path,
+        force_processing=force_processing,
+    )
+
+
+def apply_manual_alignment_flow(
+    input_files: List[Path],
+    input_parquets: List[Path],
+    output_dir: Path,
+    session_output_dir: Path,
+    session_id: str,
+    forearm_ply_path: Path,
+    alignment_options: Dict[str, Any],
+    force_processing: bool = False,
+) -> Path:
+    """Write the manually aligned blocks and re-aggregate the session.
+
+    Refuses (nothing written) while any block's decision in
+    ``<session>/<decisions_dirname>/`` is not ``review_completed``; there is no
+    option to treat a missing decision as shift 0. The aggregated files carry
+    ``aggregate_label`` in their name so the step-7 files are left untouched.
+
+    ``alignment_options`` is the task's DAG options block without
+    ``force_processing``; every option is required there.
+    """
+    print(f"[{session_id}] Applying manual alignment to {len(input_files)} blocks...")
+    aligned_csvs, aligned_parquets = apply_manual_alignment(
+        input_files, input_parquets, output_dir,
+        session_output_dir / alignment_options["decisions_dirname"],
+        limits=AlignmentLimits.from_options(alignment_options),
+        rules=ColumnRules.from_options(alignment_options),
+        rows_per_ms=int(alignment_options["rows_per_ms"]),
+        force_processing=force_processing,
+    )
+    label = f"{session_id}_{alignment_options['aggregate_label']}"
+    return aggregate_session_blocks(
+        input_paths=aligned_csvs,
+        output_path=session_output_dir / f"{label}_semicontrolled_aggregated_session.csv",
+        input_parquets=aligned_parquets,
+        aggregated_parquet_path=session_output_dir / (
+            f"{label}_semicontrolled_aggregated_contact_depth_field_interpolated.parquet"),
         forearm_ply_path=forearm_ply_path,
         force_processing=force_processing,
     )
@@ -612,6 +703,23 @@ def run_single_session_postprocessing(
             "options_param": "interpolation_options",
             "outputs": ["interpolated_files", "interpolated_depth_fields"]
         },
+        # Step 6b: Project the contact points at the touch edges (in place, see the DAG YAML)
+        {
+            "name": "project_contact_edges",
+            "func": project_contact_edges_flow,
+            "params": lambda: {
+                "input_files": context.get("interpolated_files"),
+                "input_parquets": context.get("interpolated_depth_fields"),
+                "session_id": session_id,
+                "session_configs": context.get("session_configs"),
+                "forearm_rf_centered_ply": _rf_centered_forearm(session_output_dir,
+                                                                context.get("pca_forearm")),
+                "forearm_deduped_ply": context.get("deduped_forearm"),
+                "session_output_dir": session_output_dir,
+            },
+            "options_param": "edge_options",
+            "outputs": ["interpolated_files", "interpolated_depth_fields"]
+        },
         # Step 7: Aggregate fully-processed blocks into session-level files
         {
             "name": "aggregate_session",
@@ -626,6 +734,23 @@ def run_single_session_postprocessing(
                                                          context.get("pca_forearm")),
             },
             "outputs": ["aggregated_file"]
+        },
+        # Step 8: Manual alignment (last stage). Applies the per-block decisions of the
+        # alignment review window; refuses while any block is not review_completed.
+        {
+            "name": "apply_manual_alignment",
+            "func": apply_manual_alignment_flow,
+            "params": lambda: {
+                "input_files": context.get("interpolated_files"),
+                "input_parquets": context.get("interpolated_depth_fields"),
+                "output_dir": session_output_dir / "blocks_manually_aligned",
+                "session_output_dir": session_output_dir,
+                "session_id": session_id,
+                "forearm_ply_path": _rf_centered_forearm(session_output_dir,
+                                                         context.get("pca_forearm")),
+            },
+            "options_param": "alignment_options",
+            "outputs": ["manually_aligned_file"]
         },
     ]
 
@@ -685,6 +810,42 @@ def run_single_session_postprocessing(
     print(f"✅ Postprocessing finished for: {session_id}")
     return {"status": "success", "completed_tasks": list(dag_handler.completed_tasks)}
 
+def select_session_blocks(
+    session_map: Dict[str, List[KinectConfig]],
+    *,
+    exclude_failed_placement: bool,
+    manually_excluded: List[str],
+) -> Dict[str, List[KinectConfig]]:
+    """
+    Leaves out blocks whose frame placement failed (sidecar status 'fail') and the
+    blocks named in the DAG's 'excluded_blocks', logging each with its reason.
+    A session left with no block is dropped from the run.
+    """
+    if not exclude_failed_placement and not manually_excluded:
+        return session_map
+    all_labels = {
+        block_label(c.session_id, c.block_id) for configs in session_map.values() for c in configs
+    }
+    for name in sorted(set(manually_excluded) - all_labels):
+        logging.warning("excluded_blocks entry matches no selected block: %s", name)
+
+    selected: Dict[str, List[KinectConfig]] = {}
+    for session_id, configs in session_map.items():
+        by_label = {block_label(c.session_id, c.block_id): c for c in configs}
+        kept, excluded = split_blocks(
+            [(label, c.session_merged_output_dir) for label, c in by_label.items()],
+            exclude_failed_placement=exclude_failed_placement,
+            manually_excluded=manually_excluded,
+        )
+        for item in excluded:
+            logging.warning("Excluded from postprocessing: %s (%s)", item.label, item.reason)
+        if kept:
+            selected[session_id] = [by_label[label] for label in kept]
+        else:
+            logging.warning("Session %s has no block left after exclusions; skipped.", session_id)
+    return selected
+
+
 def run_batch_postprocessing(
     block_files: list[Path],
     project_data_root: Path,
@@ -719,15 +880,29 @@ def run_batch_postprocessing(
     session_map: Dict[str, List[KinectConfig]] = defaultdict(list)
     
     logging.info(f"Scanning {len(block_files)} config files...")
+
+    # Merged root the per-block configs are redirected to (None keeps the
+    # session_merged_output_dir written in each config, i.e. 3_merged/<session>).
+    merged_root_dirname = dag_handler_template.get_parameter('merged_root_dirname')
     
     for block_file in block_files:
         try:
             config_data = KinectConfigFileHandler.load_and_resolve_config(block_file)
             # Initialize config object to resolve paths and IDs
-            config = KinectConfig(config_data=config_data, database_path=project_data_root)
+            config = KinectConfig(
+                config_data=config_data, database_path=project_data_root
+            ).with_merged_root(merged_root_dirname)
             session_map[config.session_id].append(config)
         except Exception as e:
             logging.error(f"Failed to load config {block_file}: {e}")
+
+    session_map = select_session_blocks(
+        session_map,
+        exclude_failed_placement=bool(
+            dag_handler_template.get_parameter('exclude_failed_frame_placement', False)
+        ),
+        manually_excluded=dag_handler_template.get_parameter('excluded_blocks', None) or [],
+    )
 
     logging.info(f"Found {len(session_map)} unique sessions to process.")
 

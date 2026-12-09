@@ -18,7 +18,12 @@ from primary_processing import (
     KinectConfig,
 )
 from _4_merging import (
+    BlockFiles,
+    FramePlacementTaskConfig,
+    MergedBlockFiles,
+    MergedOutputConfig,
     align_and_merge_neural_and_kinect,
+    place_frames_on_nerve_ttl_blocks,
     filter_block_by_neural_quality,
     filter_contact_depth_field_by_neural_quality,
 )
@@ -40,11 +45,71 @@ class PipelineResult:
 
 # --- Helper Functions ---
 
-def resolve_filenames(config: KinectConfig) -> Dict[str, Path]:
+MERGE_METHOD_FRAME_PLACEMENT = "frame_placement"
+MERGE_METHOD_LEGACY = "legacy"
+MERGE_METHODS = (MERGE_METHOD_FRAME_PLACEMENT, MERGE_METHOD_LEGACY)
+
+
+def resolve_merge_method(dag_handler: DagConfigHandler) -> str:
+    """
+    Merge method of the DAG parameter `merge_method` (default: frame_placement).
+
+    frame_placement: `place_frames_on_nerve_ttl` places each camera frame on the nerve
+    TTL; outputs go under the DAG's `merged_root_dirname`.
+    legacy: `align_and_merge_neural_and_kinect` (whole-recording lag), outputs in the
+    configured `session_merged_output_dir` (3_merged/<session>).
+    """
+    method = dag_handler.get_parameter("merge_method", MERGE_METHOD_FRAME_PLACEMENT)
+    if method not in MERGE_METHODS:
+        raise ValueError(f"merge_method {method!r} not in {MERGE_METHODS}")
+    return method
+
+
+def resolve_merged_root_dirname(dag_handler: DagConfigHandler) -> Optional[str]:
+    """
+    Merged root every output of the run goes under, or None for the configured
+    `session_merged_output_dir`. The legacy method never moves its outputs, so the
+    old merge output cannot be overwritten by a frame placement setting.
+    """
+    if resolve_merge_method(dag_handler) == MERGE_METHOD_LEGACY:
+        return None
+    root = dag_handler.get_parameter("merged_root_dirname")
+    if not root:
+        raise ValueError("merged_root_dirname is required when merge_method is frame_placement")
+    return root
+
+
+def resolve_session_merged_dir(
+    config: KinectConfig, merged_root_dirname: Optional[str] = None
+) -> Path:
+    """
+    Session output directory of the merging stage.
+
+    Without `merged_root_dirname` this is the configured `session_merged_output_dir`
+    (the existing `3_merged/<session>`). With it, the same session folder under a
+    sibling root of the project data root (e.g. `3_merged_frame_placement`).
+    """
+    session_dir = config.session_merged_output_dir
+    if merged_root_dirname is None:
+        return session_dir
+    return session_dir.parent.parent / merged_root_dirname / session_dir.name
+
+
+def resolve_filenames(
+    config: KinectConfig, merged_root_dirname: Optional[str] = None
+) -> Dict[str, Path]:
     """
     Centralizes all file naming conventions. 
     Decouples logic from string formatting.
+
+    `merged_root_dirname` (DAG parameter, read once by the caller) moves every
+    merging output (merged, filtered, depth field, frame-placement sidecar) to
+    that root; None keeps the configured `session_merged_output_dir`. Inputs and
+    the reference merged CSV (`schema_reference_path`) stay where they are.
     """
+    session_merged_dir = resolve_session_merged_dir(config, merged_root_dirname)
+    block_label = f"{config.session_id}_semicontrolled_{config.block_id}"
+
     # Input: Nerve Data
     nerve_name = f"{config.session_id}_semicontrolled_{config.block_id}_nerve.csv"
     
@@ -61,7 +126,7 @@ def resolve_filenames(config: KinectConfig) -> Dict[str, Path]:
     output_name = f"{config.session_id}_semicontrolled_{config.block_id}_merged_data.csv"
 
     # Output: Merged Block Data, stripped of Not2Use trials
-    filtered_dir = config.session_merged_output_dir / "blocks_filtered"
+    filtered_dir = session_merged_dir / "blocks_filtered"
 
     # Input: Space-1 per-vertex contact depth field sidecar (preprocessing artifact).
     # Note the two block-id spellings are BOTH config attributes and are used as-is:
@@ -74,10 +139,29 @@ def resolve_filenames(config: KinectConfig) -> Dict[str, Path]:
         f"{config.session_id}_semicontrolled_{config.block_id}_contact_depth_field.parquet"
     )
 
+    # Frame placement inputs: the nerve CSV before the conduction-velocity
+    # adjustment (the fit reads the unshifted TTL; the merged writer applies the
+    # rounded lag itself), and the LED ROI clip beside the LED analysis.
+    nerve_block_order_path = (
+        config.nerve_processed_dir.parent.parent / "2_block-order" / config.session_id / nerve_name
+    )
+    roi_clip_path = (
+        config.video_processed_output_dir / "temporal_segmentation" / "LED"
+        / f"{config.source_video.stem}_LED_roi.mp4"
+    )
+
     return {
+        "session_merged_dir": session_merged_dir,
         "nerve_path": config.nerve_processed_dir / nerve_name,
+        "nerve_block_order_path": nerve_block_order_path,
+        "roi_clip_path": roi_clip_path,
+        "frame_placement_sidecar_path": (
+            session_merged_dir / "frame_placement" / f"{block_label}_frame_placement.csv"
+        ),
+        # Header-only column reference for the new merged CSV: the existing merge.
+        "schema_reference_path": config.session_merged_output_dir / "blocks_merged" / output_name,
         "kinect_path": kinect_path,
-        "output_path": config.session_merged_output_dir / "blocks_merged" / output_name,
+        "output_path": session_merged_dir / "blocks_merged" / output_name,
         "filtered_csv_path": filtered_dir / output_name,
         "depth_field_path": (
             config.video_processed_output_dir / "kinematics_analysis" / depth_field_name
@@ -113,6 +197,76 @@ def unify_dataset(
         force_processing=force_processing
     )
     return output_file_path
+
+
+# Stage 9 (alternative): Place camera frames on the nerve TTL
+def place_frames_on_nerve_ttl_flow(
+    paths: Dict[str, Path],
+    dag_handler: DagConfigHandler,
+    *,
+    force_processing: bool = False,
+) -> Path:
+    """
+    Fits the frame offset of one block and writes its sidecar and merged CSV.
+
+    Every parameter comes from the DAG config. Raises FramePlacementError when
+    the block fails acceptance (no merged CSV is written then).
+    """
+    parameters = dag_handler.parameters
+    metadata_param = parameters.get("nerve_metadata_csv")
+    if not metadata_param:
+        raise ValueError("nerve_metadata_csv parameter is not configured in DAG YAML")
+    metadata_csv = Path(metadata_param)
+    if not metadata_csv.is_absolute():
+        # session dir is <data root>/<merged root>/<session>
+        metadata_csv = paths["session_merged_dir"].parents[1] / metadata_csv
+
+    nerve_csv = paths["nerve_block_order_path"]
+    block = BlockFiles(
+        label=paths["output_path"].name.removesuffix("_merged_data.csv"),
+        camera_csv=paths["kinect_path"],
+        nerve_csv=nerve_csv,
+        roi_clip=paths["roi_clip_path"],
+        sidecar_csv=paths["frame_placement_sidecar_path"],
+        merge=MergedBlockFiles(
+            merged_csv=paths["output_path"],
+            schema_reference_csv=paths["schema_reference_path"],
+            nerve_metadata_csv=metadata_csv,
+            # Same unit-name rule as the conduction-velocity step.
+            unit_name=nerve_csv.stem.split("_")[1],
+        ),
+    )
+    place_frames_on_nerve_ttl_blocks(
+        [block],
+        FramePlacementTaskConfig.from_parameters(parameters),
+        MergedOutputConfig.from_parameters(parameters),
+        force_processing=force_processing,
+    )
+    return paths["output_path"]
+
+
+def run_frame_placement_task(
+    paths: Dict[str, Path],
+    dag_handler: DagConfigHandler,
+    *,
+    force_processing: bool = False,
+) -> Path:
+    """Checks the frame placement inputs exist, then fits and writes one block."""
+    for key in ("kinect_path", "nerve_block_order_path", "roi_clip_path"):
+        if not paths[key].exists():
+            raise FileNotFoundError(f"Input not found ({key}): {paths[key]}")
+    return place_frames_on_nerve_ttl_flow(
+        paths, dag_handler, force_processing=force_processing
+    )
+
+
+def task_can_run(dag_handler: DagConfigHandler, task_name: str) -> bool:
+    """True when the DAG defines the task and it is enabled with its dependencies done.
+
+    A task a DAG does not define is skipped silently (the two integration DAGs
+    differ in their first task).
+    """
+    return task_name in dag_handler.tasks and dag_handler.can_run(task_name)
 
 
 # Stage 11: Filter by Neural Quality
@@ -172,37 +326,50 @@ def run_single_session_pipeline(
     block_name = config.source_video.stem
     logger.info(f"🚀 Starting pipeline for block: {block_name}")
     
-    paths = resolve_filenames(config)
+    paths = resolve_filenames(config, resolve_merged_root_dirname(dag_handler))
     output_file_path = paths["output_path"]
 
     # --- Stage 5: Data Integration (Block Unification) + Neural Quality Filter ---
     try:
+        # The merge step: `unify_dataset` runs the method chosen by `merge_method`.
         task_name = 'unify_dataset'
-        if dag_handler.can_run(task_name):
+        if task_can_run(dag_handler, task_name):
             logger.info(f"[{block_name}] ==> Running task: {task_name}")
-
-            # Validation
-            if not paths["kinect_path"].exists():
-                raise FileNotFoundError(f"Kinect data not found: {paths['kinect_path']}")
-            if not paths["nerve_path"].exists():
-                raise FileNotFoundError(f"Nerve data not found: {paths['nerve_path']}")
-
-            # Execution
             options = dag_handler.get_task_options(task_name)
             force = options.get('force_processing', False)
 
-            unify_dataset(
-                kinect_data_path=paths["kinect_path"],
-                nerve_data_path=paths["nerve_path"],
-                output_file_path=output_file_path,
-                force_processing=force
+            if resolve_merge_method(dag_handler) == MERGE_METHOD_LEGACY:
+                # Validation
+                if not paths["kinect_path"].exists():
+                    raise FileNotFoundError(f"Kinect data not found: {paths['kinect_path']}")
+                if not paths["nerve_path"].exists():
+                    raise FileNotFoundError(f"Nerve data not found: {paths['nerve_path']}")
+
+                unify_dataset(
+                    kinect_data_path=paths["kinect_path"],
+                    nerve_data_path=paths["nerve_path"],
+                    output_file_path=output_file_path,
+                    force_processing=force
+                )
+            else:
+                run_frame_placement_task(paths, dag_handler, force_processing=force)
+
+            dag_handler.mark_completed(task_name)
+
+        # --- Place frames on the nerve TTL (task of the dedicated frame placement DAG) ---
+        task_name = 'place_frames_on_nerve_ttl'
+        if task_can_run(dag_handler, task_name):
+            logger.info(f"[{block_name}] ==> Running task: {task_name}")
+            options = dag_handler.get_task_options(task_name)
+            run_frame_placement_task(
+                paths, dag_handler, force_processing=options.get('force_processing', False)
             )
 
             dag_handler.mark_completed(task_name)
 
         # --- Filter by Neural Quality ---
         task_name = 'filter_by_neural_quality'
-        if dag_handler.can_run(task_name):
+        if task_can_run(dag_handler, task_name):
             logger.info(f"[{block_name}] ==> Running task: {task_name}")
 
             xlsx_param = dag_handler.get_parameter('neural_quality_xlsx')
@@ -231,7 +398,7 @@ def run_single_session_pipeline(
 
         # --- Filter Contact Depth Field by Neural Quality ---
         task_name = 'filter_contact_depth_field_by_neural_quality'
-        if dag_handler.can_run(task_name):
+        if task_can_run(dag_handler, task_name):
             logger.info(f"[{block_name}] ==> Running task: {task_name}")
 
             options = dag_handler.get_task_options(task_name)
@@ -252,7 +419,7 @@ def run_single_session_pipeline(
             status="failed",
             session_id=config.session_id,
             block_name=block_name,
-            session_merged_output_dir=config.session_merged_output_dir,
+            session_merged_output_dir=paths["session_merged_dir"],
             error=str(e)
         )
 
@@ -262,7 +429,7 @@ def run_single_session_pipeline(
         status="success",
         session_id=config.session_id,
         block_name=block_name,
-        session_merged_output_dir=config.session_merged_output_dir,
+        session_merged_output_dir=paths["session_merged_dir"],
         block_output_path=output_file_path
     )
 
