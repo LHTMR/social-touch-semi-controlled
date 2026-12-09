@@ -84,7 +84,23 @@ for key, name, method in runs:
         "merge_method_param": dag.get_parameter("merge_method"),
     }
 out["default_paths"] = {k: str(v) for k, v in m.resolve_filenames(config).items()}
-out["new_paths"] = {k: str(v) for k, v in m.resolve_filenames(config, "3_merged_frame_placement").items()}
+out["new_paths"] = {k: str(v) for k, v in m.resolve_filenames(config, "3_merged", "3_merged_legacy").items()}
+out["legacy_paths"] = {k: str(v) for k, v in m.resolve_filenames(config, "3_merged_legacy").items()}
+for key, params in (
+    ("guard_equal", {"merge_method": "legacy", "legacy_merged_root_dirname": "3_merged"}),
+    ("guard_equal_frame", {"legacy_merged_root_dirname": "3_merged"}),
+    ("legacy_key_missing", {"merge_method": "legacy", "legacy_merged_root_dirname": ""}),
+    ("schema_key_missing", {"schema_reference_root_dirname": ""}),
+):
+    dag = DagConfigHandler(configs / "merging_pipeline_neuron_to_kinect_auto_dag.yaml")
+    dag.parameters["neural_quality_xlsx"] = str(xlsx)
+    dag.parameters.update(params)
+    calls.clear()
+    try:
+        m.run_single_session_pipeline(config, dag)
+        out[key] = {"raised": None, "calls": list(calls)}
+    except ValueError as exc:
+        out[key] = {"raised": str(exc), "calls": list(calls)}
 print("<<<JSON>>>" + json.dumps(out) + "<<<END>>>")
 '''
 
@@ -117,23 +133,41 @@ def test_main_dag_defaults_to_frame_placement(probe: dict) -> None:
     run = probe["main_default"]
     assert run["status"] == "success", run["error"]
     assert run["merge_method_param"] == "frame_placement"
-    assert run["root_param"] == "3_merged_frame_placement"
+    assert run["root_param"] == "3_merged"
     assert [c[0] for c in run["calls"]] == [
         "place_frames_on_nerve_ttl", "filter_by_neural_quality", "filter_contact_depth_field_by_neural_quality"]
-    assert all("/3_merged_frame_placement/" in _norm(c[1]) for c in run["calls"])
+    assert all("/3_merged/" in _norm(c[1]) for c in run["calls"])
     assert "/frame_placement/" in _norm(run["calls"][0][2])
-    assert _norm(run["result_dir"]).endswith("/3_merged_frame_placement/2022-06-17_ST16-05")
+    assert _norm(run["result_dir"]).endswith("/3_merged/2022-06-17_ST16-05")
 
 
-def test_main_dag_legacy_switch_keeps_the_old_merge_and_root(probe: dict) -> None:
+def test_main_dag_legacy_switch_writes_into_the_legacy_root(probe: dict) -> None:
     run = probe["main_legacy"]
     assert run["status"] == "success", run["error"]
-    # merged_root_dirname stays set in the DAG but the legacy method ignores it.
-    assert run["root_param"] == "3_merged_frame_placement"
+    assert run["root_param"] == "3_merged"
     assert [c[0] for c in run["calls"]] == [
         "unify_dataset", "filter_by_neural_quality", "filter_contact_depth_field_by_neural_quality"]
-    assert all("/3_merged/" in _norm(c[1]) and "3_merged_frame_placement" not in c[1] for c in run["calls"])
-    assert _norm(run["result_dir"]).endswith("/3_merged/2022-06-17_ST16-05")
+    assert all("/3_merged_legacy/" in _norm(c[1]) for c in run["calls"])
+    assert _norm(run["result_dir"]).endswith("/3_merged_legacy/2022-06-17_ST16-05")
+
+
+def test_legacy_paths_never_touch_the_default_root(probe: dict) -> None:
+    legacy = {k: _norm(v) for k, v in probe["legacy_paths"].items()}
+    for key in ("session_merged_dir", "output_path", "filtered_csv_path", "depth_field_output_path"):
+        assert "/3_merged_legacy/2022-06-17_ST16-05" in legacy[key], key
+        assert "/3_merged/" not in legacy[key], key
+
+
+def test_legacy_root_equal_to_merged_root_is_refused(probe: dict) -> None:
+    for key in ("guard_equal", "guard_equal_frame"):
+        assert "equals merged_root_dirname" in probe[key]["raised"], key
+        assert probe[key]["calls"] == [], key
+
+
+def test_missing_legacy_or_schema_reference_root_is_refused(probe: dict) -> None:
+    assert "legacy_merged_root_dirname is required" in probe["legacy_key_missing"]["raised"]
+    assert "schema_reference_root_dirname is required" in probe["schema_key_missing"]["raised"]
+    assert probe["schema_key_missing"]["calls"] == []
 
 
 def test_unknown_merge_method_is_refused(probe: dict) -> None:
@@ -145,7 +179,8 @@ def test_dedicated_dag_and_main_dag_share_frame_placement_parameters() -> None:
 
     main = yaml.safe_load((CONFIGS_DIR / "merging_pipeline_neuron_to_kinect_auto_dag.yaml").read_text())["parameters"]
     dedicated = yaml.safe_load((CONFIGS_DIR / "merging_pipeline_frame_placement_dag.yaml").read_text())["parameters"]
-    own = {"parallel_execution", "kinect_configs", "neural_quality_xlsx", "merge_method"}
+    own = {"parallel_execution", "kinect_configs", "neural_quality_xlsx", "merge_method",
+           "legacy_merged_root_dirname"}
     for key in set(dedicated) - own:
         assert main[key] == dedicated[key], key
 
@@ -162,28 +197,30 @@ def test_default_paths_are_the_configured_session_dir(probe: dict) -> None:
 def test_new_root_moves_every_output_and_keeps_inputs(probe: dict) -> None:
     new = {k: _norm(v) for k, v in probe["new_paths"].items()}
     old = {k: _norm(v) for k, v in probe["default_paths"].items()}
-    root = "/3_merged_frame_placement/2022-06-17_ST16-05"
+    root = "/3_merged/2022-06-17_ST16-05"
     for key in ("session_merged_dir", "output_path", "filtered_csv_path",
                 "depth_field_output_path", "frame_placement_sidecar_path"):
         assert root in new[key], key
     assert new["output_path"].endswith(old["output_path"].rsplit("/", 1)[1])
     assert "/frame_placement/" in new["frame_placement_sidecar_path"]
-    # Inputs and the schema reference stay on the existing merge output.
+    # Inputs stay where they are; the schema reference is read from the legacy root.
     for key in ("kinect_path", "nerve_path", "nerve_block_order_path", "roi_clip_path", "depth_field_path"):
         assert new[key] == old[key], key
-    assert new["schema_reference_path"] == old["output_path"]
+    
+    assert "/3_merged_legacy/2022-06-17_ST16-05/blocks_merged/" in new["schema_reference_path"]
+    assert new["schema_reference_path"].endswith("_merged_data.csv")
     assert "/2_block-order/" in new["nerve_block_order_path"]
 
 
 def test_frame_placement_dag_replaces_unify_dataset(probe: dict) -> None:
     run = probe["dedicated"]
     assert run["status"] == "success", run["error"]
-    assert run["root_param"] == "3_merged_frame_placement"
+    assert run["root_param"] == "3_merged"
     assert [c[0] for c in run["calls"]] == [
         "place_frames_on_nerve_ttl", "filter_by_neural_quality", "filter_contact_depth_field_by_neural_quality"]
-    assert all("/3_merged_frame_placement/" in _norm(c[1]) for c in run["calls"])
+    assert all("/3_merged/" in _norm(c[1]) for c in run["calls"])
     assert "/frame_placement/" in _norm(run["calls"][0][2])
-    assert _norm(run["result_dir"]).endswith("/3_merged_frame_placement/2022-06-17_ST16-05")
+    assert _norm(run["result_dir"]).endswith("/3_merged/2022-06-17_ST16-05")
 
 
 def test_frame_placement_dag_parameters_load() -> None:
@@ -191,6 +228,6 @@ def test_frame_placement_dag_parameters_load() -> None:
     import yaml
 
     parameters = yaml.safe_load((CONFIGS_DIR / "merging_pipeline_frame_placement_dag.yaml").read_text())["parameters"]
-    for key in ("merged_root_dirname", "neural_quality_xlsx", "nerve_metadata_csv", "forward_filled_columns",
+    for key in ("merged_root_dirname", "schema_reference_root_dirname", "neural_quality_xlsx", "nerve_metadata_csv", "forward_filled_columns",
                 "camera_frame_period_ms", "exposure_ms", "lit_fraction_exponent", "max_residual_sd_ms", "warn_residual_sd_ms"):
         assert key in parameters, key

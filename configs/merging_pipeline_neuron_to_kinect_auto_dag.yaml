@@ -5,9 +5,11 @@
 # Single entry point of the merging stage. 'unify_dataset' is the merge step; the
 # parameter 'merge_method' chooses how it merges:
 #   frame_placement (default): places every camera frame on the nerve TTL
-#     (code/src/merging/frame_placement.py) and writes under merged_root_dirname.
+#     (code/src/merging/frame_placement.py) and writes under merged_root_dirname
+#     (3_merged).
 #   legacy: the earlier whole-recording-lag merge (align_and_merge_neural_and_kinect),
-#     writing 3_merged/<session> as before (merged_root_dirname is ignored).
+#     writing under legacy_merged_root_dirname (3_merged_legacy); it can never write
+#     into merged_root_dirname.
 # The earlier separate DAG configs/merging_pipeline_frame_placement_dag.yaml is
 # superseded by this file.
 
@@ -25,11 +27,19 @@ parameters:
   neural_quality_xlsx: "../../03_metadata/semicontrolled_data-collection_quality-check.xlsx"
   # Merge method of the 'unify_dataset' task: frame_placement | legacy (see the header).
   merge_method: frame_placement
-  # Output root of merge_method frame_placement, beside 3_merged under the project
-  # data root. Read once per block by resolve_filenames; every output (sidecar,
-  # merged, filtered) goes below it. Ignored by merge_method legacy, which keeps
-  # 3_merged. The parameters below are used by frame_placement only.
-  merged_root_dirname: 3_merged_frame_placement
+  # Output root of merge_method frame_placement under the project data root: the
+  # default merged dataset. Read once per block by resolve_filenames; every output
+  # (sidecar, merged, filtered) goes below it. The parameters below are used by
+  # frame_placement only.
+  merged_root_dirname: 3_merged
+  # Output root of merge_method legacy (the earlier whole-recording-lag merge), beside
+  # merged_root_dirname. Required for legacy; must differ from merged_root_dirname
+  # (the run raises otherwise).
+  legacy_merged_root_dirname: 3_merged_legacy
+  # Root whose <session>/blocks_merged/ CSVs give the column header (header-only read)
+  # of the frame placement merged CSV: the legacy merge output. Required for
+  # frame_placement; there is no fallback.
+  schema_reference_root_dirname: 3_merged_legacy
   # P: shared camera frame period, 33.3457 ms (+/- 0.00004), 343.7 ppm above the nominal
   # 33.3333 ms. Inverse-variance pooled period refitted under the current edge model
   # (exposure_ms and lit_fraction_exponent below). Replaces 33.3446 ms, which came from

@@ -21,12 +21,13 @@ parameters:
       valid_configs_ST16-05, valid_configs_ST18-01, valid_configs_ST18-04]
 
   # Merged root read by every step: the per-block configs name 3_merged/<session>
-  # (the legacy merge output, kept as the backup); this replaces the root, keeping
-  # the session folder, so the 99 configs stay untouched. Inputs come from
+  # (the frame placement dataset); this replaces the root, keeping the session
+  # folder, so the 99 configs stay untouched. Inputs come from
   # <merged_root_dirname>/<session>/blocks_filtered/ and every output is written
-  # below <merged_root_dirname>/<session>/. Set to null to postprocess the legacy
-  # 3_merged output again.
-  merged_root_dirname: 3_merged_frame_placement
+  # below <merged_root_dirname>/<session>/. Set to 3_merged_legacy to postprocess
+  # the legacy merge output instead, or to null to use the root written in the
+  # per-block configs.
+  merged_root_dirname: 3_merged
   # true: leave out every block whose frame placement sidecar
   # (<merged_root_dirname>/<session>/frame_placement/) has status 'fail'. Such a
   # block has no merged CSV, and one missing input stops its whole session.
