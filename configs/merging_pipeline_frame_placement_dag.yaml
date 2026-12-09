@@ -20,8 +20,7 @@ parameters:
   # Path to the experimenter-maintained xlsx file that annotates unusable trials
   # (same file as merging_pipeline_neuron_to_kinect_auto_dag.yaml). Relative paths
   # are resolved from the project data root.
-  neural_quality_xlsx: "F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect
-    MNG/03_metadata/semicontrolled_data-collection_quality-check.xlsx"
+  neural_quality_xlsx: "../../03_metadata/semicontrolled_data-collection_quality-check.xlsx"
   # Output root, beside 3_merged under the project data root. Read once per block
   # by resolve_filenames; every output of this DAG (sidecar, merged, filtered)
   # goes below it. Absent from the existing DAG, which keeps 3_merged.
