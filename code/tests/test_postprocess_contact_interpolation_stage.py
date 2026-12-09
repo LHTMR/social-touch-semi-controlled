@@ -512,7 +512,7 @@ def _rewrite_metadata(path: Path, **changes):
 
 
 @pytest.mark.parametrize("changes, message", [
-    ({"schema_version": "4"}, "schema_version"),
+    ({"schema_version": "5"}, "schema_version"),
     ({"schema_version": "2"}, "outdated.*Recompute"),
     ({"schema_version": "1"}, "schema_version"),
     ({"schema": "contact_depth_field"}, "schema"),
@@ -843,7 +843,8 @@ def test_stage_order_matches_the_dag_yaml():
     script = _stage_names_in_script()
     assert script == list(tasks)
     i = script.index("interpolate_contacts_on_forearm")
-    assert script[i - 1] == "center_on_receptive_field" and script[i + 1] == "aggregate_session"
+    assert script[i - 1] == "center_on_receptive_field" and script[i + 1] == "project_contact_edges"
+    assert script[i + 2] == "aggregate_session"
     for previous, name in zip(script, script[1:]):  # a chain: each depends on the one before
         assert list(tasks[name]["depends_on"]) == [previous]
 
@@ -874,10 +875,12 @@ wf.require_nonempty_list_params("t", {"input_files": ["a"], "input_parquets": No
 class Handler:
     def __init__(self, path): pass
     def copy(self): return self
+    def get_parameter(self, name, default=None): return default
 
 class Config:
     def __init__(self, config_data, database_path):
         self.session_id = config_data
+    def with_merged_root(self, root): return self
 
 wf.DagConfigHandler = Handler
 wf.KinectConfig = Config
@@ -2090,7 +2093,7 @@ def test_session_depth_field_carries_touch_id_and_refuses_the_old_version(tmp_pa
     _rewrite_metadata(out_parquet, schema_version="1")
     with pytest.raises(ValueError, match="outdated.*Recompute"):
         read_session_depth_field(out_parquet)
-    _rewrite_metadata(out_parquet, schema_version="3")
+    _rewrite_metadata(out_parquet, schema_version="4")
     with pytest.raises(ValueError, match="schema_version"):
         read_session_depth_field(out_parquet)
 

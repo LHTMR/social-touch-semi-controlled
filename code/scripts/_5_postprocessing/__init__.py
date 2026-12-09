@@ -15,6 +15,7 @@ from .center_on_receptive_field import (
     center_on_receptive_field,
 )
 from .interpolate_contacts_on_forearm import interpolate_contacts_on_forearm
+from .project_contact_edges import project_contact_edges
 from .deduplicate_xy_points import (
     EPSILON_SOURCE_DAG_CONFIG,
     EPSILON_SOURCE_INTERACTIVE_MONITOR,
