@@ -178,3 +178,11 @@ docs/article-scoping/references/
 # MANO hand model files (MPI licence forbids redistribution; download separately)
 code/src/preprocessing/motion_analysis/hand_tracking/imported/model/mano_v1_2/models/*.pkl
 code/src/preprocessing/motion_analysis/hand_tracking/imported/model/hand_mesh/hand_mesh_model.pkl
+
+# Scientific papers and article files: never tracked (keep local copies only)
+*.pdf
+*.epub
+*.djvu
+**/references/
+**/papers/
+**/literature/
