@@ -5,6 +5,7 @@ import numpy as np
 
 from utils.should_process_task import should_process_task, clean_task_outputs
 from preprocessing.motion_analysis.hand_tracking import PoseStabilisation
+import utils.path_tools as path_tools
 
 _DEFAULT_FILTER_METHOD = "butterworth"
 _DEFAULT_FILTER_PARAMS = {"butterworth": {"order": 2, "cutoff_hz": 5.0}}
@@ -126,7 +127,8 @@ def stabilise_hand_motion(
 
 
 if __name__ == "__main__":
-    dataset_path = r"F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/02_data/semi-controlled/"
+    data_root = path_tools.get_project_data_root()
+    dataset_path = str(data_root) + "/"
     dataset_block_path = dataset_path + r"2_processed/kinect/2022-06-17_ST16-05/block-order-01/"
     kinematics_dir = dataset_block_path + r"kinematics_analysis/"
     prefix = "2022-06-17_ST16-05_semicontrolled_block-order01_kinect_handmodel"

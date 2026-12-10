@@ -191,7 +191,11 @@ if __name__ == '__main__':
     
     def launch_video_selector():
         """Function to open and manage the video file selector."""
-        video_path = 'F:\\liu-onedrive-nospecial-carac\\_Teams\\Social touch Kinect MNG\\data\\semi-controlled\\1_primary\\kinect\\2022-06-14_ST13-01\\block-order-03\\2022-06-14_ST13-01_semicontrolled_block-order03_kinect.mp4'
+        from utils.path_tools import get_project_data_root
+        video_path = str(
+            get_project_data_root() / "1_primary" / "kinect" / "2022-06-14_ST13-01"
+            / "block-order-03" / "2022-06-14_ST13-01_semicontrolled_block-order03_kinect.mp4"
+        )
         cap = cv2.VideoCapture(video_path)
 
         if not cap.isOpened():

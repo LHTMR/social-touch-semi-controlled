@@ -5,6 +5,7 @@ from preprocessing.stickers_analysis import (
     ConsolidatedTracksFileHandler,
     DepthAggregationDiagnosticsGUI,
 )
+import utils.path_tools as path_tools
 
 
 def view_xyz_depth_aggregation(
@@ -62,22 +63,23 @@ def view_xyz_depth_aggregation(
 
 
 if __name__ == "__main__":
+    data_root = path_tools.get_project_data_root()
     # --- Example Usage ---
     # Replace with the actual paths to your files.
     _xy_csv = Path(
-        "F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/"
-        "semi-controlled/2_processed/kinect/2022-06-15_ST14-01/block-order-07/"
+        data_root,
+        "2_processed/kinect/2022-06-15_ST14-01/block-order-07/"
         "handstickers/2022-06-15_ST14-01_semicontrolled_block-order07_kinect"
         "_handstickers_summary_2d_coordinates.csv"
     )
     _mkv = Path(
-        "F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/"
-        "semi-controlled/1_primary/kinect/2022-06-15_ST14-01/block-order-07/"
+        data_root,
+        "1_primary/kinect/2022-06-15_ST14-01/block-order-07/"
         "2022-06-15_ST14-01_semicontrolled_block-order07_kinect.mkv"
     )
     _rgb = Path(
-        "F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/"
-        "semi-controlled/2_processed/kinect/2022-06-15_ST14-01/block-order-07/"
+        data_root,
+        "2_processed/kinect/2022-06-15_ST14-01/block-order-07/"
         "2022-06-15_ST14-01_semicontrolled_block-order07_kinect.mp4"
     )
 

@@ -11,6 +11,7 @@ from preprocessing.motion_analysis import (
     MeshSequenceLoader
 )
 from utils.should_process_task import should_process_task
+import utils.path_tools as path_tools
 
 # Configure Logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -149,8 +150,9 @@ def curate_hamer_hand_models(
         logging.error(f"Error saving output file: {e}")
 
 if __name__ == "__main__":
+    data_root = path_tools.get_project_data_root()
     # === Configuration ===
-    DATABASE_PATH = r'F:\OneDrive - Linköpings universitet\_Teams\Social touch Kinect MNG\02_data\semi-controlled'
+    DATABASE_PATH = str(data_root)
     
     VIDEO_PATH = Path(DATABASE_PATH + r'\1_primary\kinect\2022-06-17_ST16-05\block-order-01\2022-06-17_ST16-05_semicontrolled_block-order01_kinect.mp4')
     DATA_PATH = Path(DATABASE_PATH + r'\2_processed\kinect\2022-06-17_ST16-05\block-order-01\kinematics_analysis\2022-06-17_ST16-05_semicontrolled_block-order01_kinect_handmodel_tracked_hands.pkl')

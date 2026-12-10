@@ -2,8 +2,8 @@
 Aggregate Kinect RGB ↔ depth offset measurements collected with the
 ``KinectRgbDepthViewer`` audit tool.
 
-The script loads every CSV under a measurement root (default
-``F:/_tmp/kinect-measurement-offsets``), filters out misclick/off-image
+The script loads every CSV under a measurement root (``--root``, required),
+filters out misclick/off-image
 fallback rows (|Δ| > 100 px), and reports a single-bin near-field
 tolerance band (500–800 mm — the operating range of the downstream
 pipelines that consume paired RGB + depth).
@@ -19,7 +19,7 @@ downstream consumers do not operate at those distances.
 
 Usage
 -----
-    python analyse_rgb_depth_offset_dataset.py
+    python analyse_rgb_depth_offset_dataset.py --root <dir>
     python analyse_rgb_depth_offset_dataset.py --root <dir> --out <png>
 """
 
@@ -42,7 +42,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-DEFAULT_ROOT = Path(r"F:\_tmp\kinect-measurement-offsets")
 NEAR_FIELD_MIN_MM = 500.0
 NEAR_FIELD_MAX_MM = 800.0
 OUTLIER_DELTA_PX = 100.0
@@ -186,7 +185,12 @@ def save_plot(near: pd.DataFrame, pooled: dict, out_path: Path) -> None:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    p.add_argument(
+        "--root",
+        type=Path,
+        required=True,
+        help="Folder holding the measurement CSVs.",
+    )
     p.add_argument(
         "--out",
         type=Path,

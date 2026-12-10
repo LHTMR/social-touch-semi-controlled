@@ -6,6 +6,7 @@ from pathlib import Path
 
 from utils.should_process_task import should_process_task, clean_task_outputs
 from preprocessing.motion_analysis import MeshSequenceLoader, HandMotionManager
+import utils.path_tools as path_tools
 
 def parse_coordinates_from_dataframe(
         df: pd.DataFrame, 
@@ -140,7 +141,8 @@ def generate_3d_hand_in_motion(
 
 
 if __name__ == "__main__":
-    dataset_path = r"F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/02_data/semi-controlled/"
+    data_root = path_tools.get_project_data_root()
+    dataset_path = str(data_root) + "/"
     dataset_block_path = dataset_path + r"2_processed/kinect/2022-06-17_ST16-05/block-order-01/"
     
     stickers_path = dataset_block_path + r"handstickers/2022-06-17_ST16-05_semicontrolled_block-order01_kinect_handstickers_xyz_tracked.csv"

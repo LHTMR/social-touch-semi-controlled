@@ -35,6 +35,7 @@ from preprocessing.forearm_extraction import (
 from preprocessing.motion_analysis import (
     HandMotionManager
 )
+import utils.path_tools as path_tools
 
 
 def build_somatosensory_scene_factory(
@@ -170,23 +171,24 @@ def view_somatosensory_3d_scene(
 
 
 if __name__ == "__main__":
+    data_root = path_tools.get_project_data_root()
     # Define the file and directory paths
-    xyz_csv = Path('F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled/2_processed/kinect/2022-06-15_ST14-01/block-order-07/handstickers/2022-06-15_ST14-01_semicontrolled_block-order07_kinect_handstickers_xyz_tracked.csv')
+    xyz_csv = Path(data_root, '2_processed/kinect/2022-06-15_ST14-01/block-order-07/handstickers/2022-06-15_ST14-01_semicontrolled_block-order07_kinect_handstickers_xyz_tracked.csv')
 
     # NOTE: Inferred the metadata path from the xyz_csv_path
     xyz_md = xyz_csv.with_suffix('.json')
 
     # The rgb_video_path is full path object
-    kinect_video_path = Path('F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled/1_primary/kinect/2022-06-15_ST14-01/block-order-07/2022-06-15_ST14-01_semicontrolled_block-order07_kinect.mkv')
+    kinect_video_path = Path(data_root, '1_primary/kinect/2022-06-15_ST14-01/block-order-07/2022-06-15_ST14-01_semicontrolled_block-order07_kinect.mkv')
 
-    forearm_pointcloud_dir = Path('F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled/2_processed/kinect/2022-06-15_ST14-01/forearm_pointclouds')
+    forearm_pointcloud_dir = Path(data_root, '2_processed/kinect/2022-06-15_ST14-01/forearm_pointclouds')
 
     # Assuming this is relative or needs to be adapted to the environment
     rgb_video_path = Path('2022-06-15_ST14-01_semicontrolled_block-order07_kinect.mp4')
 
-    forearm_metadata_path = Path('F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled/2_processed/kinect/2022-06-15_ST14-01/forearm_pointclouds/2022-06-15_ST14-01_arm_roi_metadata.json')
+    forearm_metadata_path = Path(data_root, '2_processed/kinect/2022-06-15_ST14-01/forearm_pointclouds/2022-06-15_ST14-01_arm_roi_metadata.json')
 
-    hand_motion_glb_path = Path('F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled/2_processed/kinect/2022-06-15_ST14-01/hand_motion.glb')
+    hand_motion_glb_path = Path(data_root, '2_processed/kinect/2022-06-15_ST14-01/hand_motion.glb')
 
     view_somatosensory_3d_scene(
         xyz_csv_path=xyz_csv,
