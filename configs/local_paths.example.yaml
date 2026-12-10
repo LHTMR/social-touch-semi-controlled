@@ -1,0 +1,7 @@
+# Per-machine paths. Copy this file to configs/local_paths.yaml (git-ignored)
+# and set the values for your machine. The environment variable
+# SOCIAL_TOUCH_DATA_ROOT, when set, takes precedence over this file.
+
+# Absolute path of the 'semi-controlled' data folder (the one holding
+# 0_raw/, 1_primary/, 2_processed/, 3_merged/, ...).
+project_data_root: <data_root>

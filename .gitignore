@@ -138,6 +138,8 @@ test/
 configs/**/*.yaml
 # 2. Exception: Do not ignore .yaml files strictly in the root of configs/
 !configs/*.yaml
+# 3. Per-machine data root (template: configs/local_paths.example.yaml)
+configs/local_paths.yaml
 semi_controlled_project_data_config.json
 /reports
 

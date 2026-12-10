@@ -86,6 +86,20 @@ pip install -e .
 
 > **Note**: Editable mode (`-e`) allows you to make changes to the source code, and the changes will be reflected immediately without needing to reinstall the package.
 
+### 4\. Point the Code at Your Data Folder
+
+The scripts read the project data root (the `semi-controlled` data folder) from your machine's settings, never from the code. Do one of the following:
+
+```bash
+# Either: copy the template and set project_data_root in it (the copy is git-ignored)
+cp configs/local_paths.example.yaml configs/local_paths.yaml
+
+# Or: set an environment variable, which takes precedence over the file
+conda env config vars set SOCIAL_TOUCH_DATA_ROOT=<data_root> -n social-touch-env
+```
+
+If neither is set, scripts stop with a message saying what to configure.
+
 -----
 
 ## 🚀 Usage
