@@ -15,7 +15,7 @@ re-run, so check H compares against the corrected outputs.
 
 ## How it was run
 
-- **Entry point (decision P3-1).** `scratch/run_phase3.py` calls the stage
+- **Entry point (decision P3-1).** A local runner script calls the stage
   driver `interpolate_contacts_on_forearm(..., force_processing=True)` and then
   `aggregate_session_blocks(..., force_processing=True)` directly. The
   interpolation options are read from the worktree's
@@ -24,11 +24,10 @@ re-run, so check H compares against the corrected outputs.
   and no upstream task (steps 0–5) ran. `git diff configs/` is empty. This
   replaces task 3.1's "set `force_processing: true` in the YAML and run the
   workflow" with direct calls to the same two functions with the same options.
-- **Environment.** `D:/Programming/anaconda3/envs/social-touch/python.exe` with
+- **Environment.** The `social-touch` conda env's Python with
   `PYTHONPATH=<worktree>/code/src;<worktree>/code/scripts`. The runner refuses
   to start unless `postprocessing.contact_interpolation` and the driver are
-  imported from the worktree (both resolved under
-  `F:\GitHub\touch_projects\social-touch-1khz-wt\code\...`).
+  imported from the worktree (both resolved under `<worktree>/code/...`).
 - **Protocol.** ST13-01 block 01 alone first (forced, single block), verified.
   Then ST13-01 in full with `aggregate_session`, verified. Then one session at
   a time (backup, run, verify), stopping at the first failed check.
@@ -40,10 +39,10 @@ re-run, so check H compares against the corrected outputs.
   ST13-03 1.4 GB, ST14-01 1.4 GB, ST14-02 1.6 GB, ST14-04 280 MB, ST16-02
   4.7 GB, ST16-03 745 MB, ST16-05 7.5 GB, ST18-04 1.1 GB, and ST18-01 6.1 GB in
   `2022-06-22_ST18-01_backup_pre_1khz_20261003/` (≈ 26 GB in total; 523 GB
-  still free on F:). The backups are left in place. ST18-01 was verified with
-  `verify_1khz.py --backup-suffix _backup_pre_1khz_20261003`.
+  still free on the data drive). The backups are left in place. ST18-01 was verified with
+  the local check script's `--backup-suffix _backup_pre_1khz_20261003` option.
 
-## Checks (`scratch/verify_1khz.py`)
+## Checks (local check script)
 
 | | Check | Result (11 sessions, 99 blocks) |
 |---|---|---|
@@ -152,9 +151,11 @@ from the machine load, not from the code.
 
 ## Plots (manual verification: "one touch plotted")
 
-- `phase3_touch_2022-06-14_ST13-01_b01.png`: a single-finger touch (block 01,
+Figures are kept locally, not in the repository:
+
+- a single-finger touch (block 01,
   `contact_mode: single`, touch 11, 1,002 filled rows).
-- `phase3_touch_2022-06-14_ST13-01_b02_multi.png`: a whole-hand touch
+- a whole-hand touch
   (block 02, `contact_mode: multi`, touch 10, 1,326 filled rows).
 
 In both plots, the `_1khz` series passes through every 30 Hz anchor and runs
@@ -163,13 +164,9 @@ outside the touch keep their copied value.
 
 ## Files
 
-- `scratch/run_phase3.py`: the runner.
-- `scratch/verify_1khz.py`: checks A–H and the aggregate check.
-- `scratch/results_table.py`: builds the table above.
-- `scratch/plot_touch_1khz.py`: draws the plots.
-- `scratch/verify_<session>.json`: per-session results, including the worst
-  off-surface rows and touches when there are any.
-- `scratch/runtimes.json`: wall times of the driver and aggregate calls.
+The runner, the check script (checks A–H and the aggregate check), the
+table and plot scripts, the per-session check results and the run times are
+kept locally, not in the repository.
 
 ## ST18-01
 
@@ -177,8 +174,8 @@ Done on 2026-10-03, after the merge of `fix/stale-forearm-reference` (e90ff12):
 
 1. Backup to `2022-06-22_ST18-01_backup_pre_1khz_20261003/` (6.1 GB, sha256
    checked).
-2. `run_phase3.py --session 2022-06-22_ST18-01 --aggregate`: stage 2632 s,
+2. Runner on `2022-06-22_ST18-01` with aggregation: stage 2632 s,
    aggregate 165 s.
-3. `verify_1khz.py --session 2022-06-22_ST18-01 --aggregate --backup-suffix
-   _backup_pre_1khz_20261003`: all checks pass. Every parquet (16 blocks plus
+3. Checks on `2022-06-22_ST18-01` with aggregation, against
+   `_backup_pre_1khz_20261003`: all checks pass. Every parquet (16 blocks plus
    the session parquet) is byte-identical to the post-fix backup.
