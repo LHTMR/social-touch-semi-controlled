@@ -279,7 +279,7 @@ Total: ~4 days.
 
 ## References
 
-- Source plan (scratch): `C:\Users\basil\.claude\plans\vectorized-plotting-bear.md`
+- Source plan (scratch): `<home>/.claude/plans/vectorized-plotting-bear.md`
 - Knowledge base: [note-forearm-icp-registration.md](../../knowledge-base/note-forearm-icp-registration.md) — registration transforms JSON schema (section 7).
 - DAG config: `configs/preprocess_pipeline_extract_forearm_manual_dag.yaml`
 - Pipeline orchestrator: `code/scripts/preprocess_pipeline_extract_forearm_manual.py`

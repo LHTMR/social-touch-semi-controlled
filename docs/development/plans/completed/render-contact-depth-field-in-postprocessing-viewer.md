@@ -54,7 +54,7 @@ Concretely, today:
 The cost is not cosmetic. The depth field exists to serve the IFF weighting
 `w(depth_i) x RF_sensitivity(position_i)` in the RF-centred frame. Shipping that weight off a field
 no one has ever seen in that frame means a spatial defect would first surface as a wrong scientific
-result, downstream, in the other repository.
+result in downstream analyses.
 
 ## Goals
 
@@ -675,7 +675,7 @@ synthetic sidecars; this is the first time the feature has met the real pipeline
 
 | Condition | Value |
 |-----------|-------|
-| Interpreter | `D:/Programming/anaconda3/envs/social-touch/python.exe` |
+| Interpreter | the `social-touch` conda env's `python.exe` |
 | `MKL_THREADING_LAYER` | **must** be `TBB`. Without it a broken Intel OpenMP runtime kills the interpreter with `0xc06d007f` as soon as anything imports `sklearn`/`threadpoolctl` |
 | `PYTHONUTF8` | `1` — unrelated to this feature, but `forearm_extraction/.../point_cloud_visualizer.py:10` prints an emoji at import and a `cp1252` console raises `UnicodeEncodeError` before any of this code runs |
 | `QtInteractor` | **still cannot initialise here** — VTK's `RenderWindowInteractor.initialize` blows the stack (`0xC00000FD`), offscreen included. Every render-path measurement below substitutes an off-screen `pv.Plotter` **for the `QtInteractor` class only**; every other line executed is the viewer's own |
@@ -960,7 +960,7 @@ Everything below needs a machine where `QtInteractor` initialises. Do them in th
 
 ```bash
 conda activate social-touch-env
-cd F:/GitHub/touch_projects/social-touch-semi-controlled
+cd <repo_root>
 python code/scripts/launch_pipeline_gui.py     # Postprocess category
 ```
 
@@ -1057,8 +1057,8 @@ wrong. The argument is short and it decides the whole change:
   translation is applied to anything** — not to the CSV, not to the forearm PLY, not to the sidecar.
 - A `coordinate_space` field is a claim about which frame the coordinates are expressed in. Stamping
   `rf_centered` on points that were never translated asserts a transform that did not happen. That
-  claim would then be *carried out of this repository* by the sidecar's own metadata, into the
-  analysis repo, where nothing can check it against the file it came from.
+  claim would then be *carried out of this repository* by the sidecar's own metadata, into
+  downstream analyses, where nothing can check it against the file it came from.
 - The counter-argument — "whatever sits in `blocks_rf_centered/` declares `rf_centered`" — is an
   invariant about a **directory name**, not about the data. A directory is where a task wrote its
   output; it is not evidence that the task transformed anything.

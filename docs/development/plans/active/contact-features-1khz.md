@@ -25,9 +25,8 @@ the 30 Hz value. Every other row is NaN.
 (`contact_points_is_interpolated`, the schema-v3 parquet), but `contact_area`,
 `contact_depth` and `contact_location_*` exist on the 30 Hz anchors only, with
 NaN on the ~33 rows between them. Analyses at 1 kHz need one agreed series per
-feature instead of each consumer interpolating on its own (the analysis
-repository's cubic interpolation of `contact_location_*` overshot by up to
-29 mm, `docs/development/knowledge-base/bug-rf-explorer-nearest-vertex-distance.md`).
+feature instead of each consumer interpolating on its own (an earlier cubic
+interpolation of `contact_location_*` overshot by up to 29 mm, `docs/development/knowledge-base/bug-rf-explorer-nearest-vertex-distance.md`).
 
 **How:** a pure module computes `(1 − t)·a + t·b` per filled row, with `a`, `b`
 the two anchors' 30 Hz values and `t` the morph's own row fraction. The stage
@@ -240,7 +239,7 @@ closed form.
 | **Linear interpolation of the 30 Hz values over the morph's filled rows** | Reproduces the measured values on anchors exactly; no geometry dependency; cheap; closed-form testable. | Ignores the interpolated geometry; the location chord can leave the curved surface (bounded by the patch sagitta, measured in Phase 3). | **Chosen (Basil, 2026-10-02)** |
 | Area from a Delaunay triangulation of the forearm, 3-vertex rule on the interpolated point sets | One definition from the 1 kHz geometry. | Phase 0: median anchor ratio to the 30 Hz area 0.387 (ST18-01) and 0.388 (ST13-01), gate [0.5, 2.0] failed; IQR 0.143–0.946 in ST18-01. The 1 kHz series would disagree with the measured anchors by a factor ~2.6. | Rejected |
 | Per-vertex 1/3-area over the contact vertices | Smooth, no 3-vertex flicker. | Not the 30 Hz definition either; still depends on the snapped sparse sets that caused the Phase 0 deficit. | Rejected |
-| Cubic or spline interpolation | Smooth derivatives. | Overshoots (29 mm in the analysis repository's location interpolation); can make area/depth leave the anchors' range. | Rejected |
+| Cubic or spline interpolation | Smooth derivatives. | Overshoots (29 mm in an earlier cubic location interpolation); can make area/depth leave the anchors' range. | Rejected |
 | Fill the existing 30 Hz columns | No new columns. | Destroys the measured series and the append-only contract (Decision M). | Rejected |
 | Separate DAG task after the stage | Recompute without re-running the morph. | One more CSV copy and folder; the stage already holds the gap list; `aggregate_session` rewiring. | Rejected |
 
@@ -438,7 +437,7 @@ and run with `PYTHONPATH=code/src` from the repository root.
       `equal_nan`).
 - [x] **Coverage:** (11 sessions) per session, rows with finite `contact_area_1khz` ==
       anchors-in-span with a value + `contact_points_is_interpolated` rows.
-- [x] **One touch plotted:** (`phase3_touch_*.png`, ST13-01 blocks 01 and 02) one single-finger and one whole-hand touch,
+- [x] **One touch plotted:** (figures kept locally, ST13-01 blocks 01 and 02) one single-finger and one whole-hand touch,
       `_1khz` series at 1 kHz with the 30 Hz values as markers (`savefig`).
 
 ### Edge Cases
@@ -458,7 +457,7 @@ and run with `PYTHONPATH=code/src` from the repository root.
       location caveat, the report keys) and the outputs table.
 - [x] `docs/changelogs/contact-features-1khz.md`: the columns, Phase 0 and the
       design change, recompute statistics, the location metric, the
-      reprocessing note for the analysis repository.
+      reprocessing note for downstream consumers.
 - [x] `docs/development/knowledge-base/note-spatial-alignment-pipeline.md`:
       correct the stale C4 section (the PCA forearm comes from
       `forearm_deduped/`, stage `calibrate_pca_xyz`).

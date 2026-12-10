@@ -230,7 +230,7 @@ sufficient evidence at the relevant range.
 
 **Tasks:**
 - [x] 2.1 — Collected 5 CSVs under
-      `F:/_tmp/kinect-measurement-offsets/phase-2/` covering ST13_2,
+      `<scratch_dir>/kinect-measurement-offsets/phase-2/` covering ST13_2,
       ST14_1, ST14_2, ST16_5, ST18_2 with `clicks_per_feature = 5`,
       operator-judged flat body regions (`near_edge = False` on
       24/27 rows). Combined with the 3 Phase-1 CSVs this gives n = 35
@@ -380,7 +380,7 @@ future change that touches RGB↔depth paired access.
      blanked.
 
 2. **Data considerations:**
-   - None. All artefacts are measurement CSVs under `F:/_tmp` (not in
+   - None. All artefacts are measurement CSVs under `<scratch_dir>` (not in
      the repo) and documentation files. No database, no deployed
      service, no downstream pipeline change.
 
@@ -422,7 +422,7 @@ future change that touches RGB↔depth paired access.
 - **Root-cause plan (active):**
   `docs/development/plans/active/kinect-rgb-depth-offset-root-cause.md`
 - **Phase-1 measurement CSVs:**
-  `F:/_tmp/kinect-measurement-offsets/` (ST13_2, ST14_3, ST18_1)
+  `<scratch_dir>/kinect-measurement-offsets/` (ST13_2, ST14_3, ST18_1)
 - **Related ideas:**
   - `docs/development/plans/ideas/rgb-d-frame-lag-compensation.md`
   - `docs/development/plans/ideas/contact-point-forearm-spatial-discrepancy.md`

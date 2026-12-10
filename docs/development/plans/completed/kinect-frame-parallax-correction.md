@@ -335,7 +335,7 @@ code/src/preprocessing/common/data_access/
    delete `parallax_correction.py` and its test.
 2. **Data considerations:** the change is in-memory at frame load —
    no migrations, no on-disk format change. Audit CSVs already on
-   disk under `F:/_tmp/kinect-measurement-offsets/` are unaffected.
+   disk under `<scratch_dir>/kinect-measurement-offsets/` are unaffected.
 3. **Rollback procedure:** `git revert` the implementation commits;
    audit tool will go back to the (pre-correction) default.
 

@@ -78,7 +78,7 @@ exclusion is the substance of this task; relocating the file is the incidental p
   nerve-rate frame (`merge_neural_and_kinect_data.py:142-148`). Replicating that in a per-vertex
   table would multiply ~1 GB by ~33 for zero information gain. The field stays at Kinect frame rate
   and joins to anchor rows on `frame_index`.
-- **A session-level aggregated parquet.** Whether the analysis repo wants one alongside
+- **A session-level aggregated parquet.** Whether downstream consumers want one alongside
   `<session>_semicontrolled_aggregated_session.csv` is undecided; aggregation is a postprocessing
   task (`aggregate_session`) in any case.
 - **Back-filling existing merged artifacts.** Per `completed/fix-contact-points-csv-corruption.md`,
@@ -89,7 +89,7 @@ exclusion is the substance of this task; relocating the file is the incidental p
 - **The postprocessing viewers** (`postprocessed_scene_viewer.py`, `before_after_step_viewer.py`,
   `postprocessing_stage_viewer.py`). They read postprocessed CSVs, which carry no depth field until
   the successor plan transports it. Only the merging-stage Neural+Kinect viewer is in scope.
-- **Reconciling the merging DAG's session list with the analysis repo's.** Merging covers 9 groups
+- **Reconciling the merging DAG's session list with downstream session lists.** Merging covers 9 groups
   and omits `ST13-01/02/03`; that is a separate curation decision.
 
 ## Success Criteria
@@ -990,7 +990,7 @@ is proven synthetically only.
 | Silent dtype coercion by pandas/pyarrow on round-trip | Low | High | Writer validates against `COLUMN_DTYPES` and raises; a round-trip test asserts bit-identity |
 | Reading the ~112 MB filtered CSV per block is slow | Med | Low | `usecols=["frame_index"]` |
 | Depth field regenerated later, filtered copy goes stale | Med | Med | It is in the task's `input_paths`, so `should_process_task` catches it by mtime |
-| Merging DAG's session list diverges from the analysis repo's (9 vs 11 groups; `ST13-*` absent) | High | Low | Explicitly out of scope; flagged so it is not mistaken for an oversight |
+| Merging DAG's session list diverges from downstream session lists (9 vs 11 groups; `ST13-*` absent) | High | Low | Explicitly out of scope; flagged so it is not mistaken for an oversight |
 | `block-order-01` vs `block-order01` spelling mismatch | Low | Med | Both spellings come from `KinectConfig` attributes; no string surgery in this task |
 | Task name implies it only relocates a file | — | Med | Named `filter_contact_depth_field_by_neural_quality` precisely so the exclusion, not the copy, is what the name states |
 

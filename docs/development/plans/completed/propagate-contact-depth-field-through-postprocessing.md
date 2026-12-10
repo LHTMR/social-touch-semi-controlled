@@ -67,13 +67,13 @@ several keys — and its output defines the origin of Space 4 for the entire ses
 - **A session-level aggregated parquet.** `frame_index` is per-block, so a session file needs a
   `block_order_id` column, which the exact-column validator makes a second schema decision. The
   terminal artifact is per-block `blocks_rf_centered/*.parquet`; the aggregated CSV already carries
-  `block_order_id` for joining. Revisit if the analysis repo asks for it.
+  `block_order_id` for joining. Revisit if a downstream consumer needs it.
 - **Recomputing `signed_depth_mm` anywhere.** See Definitions — depth is preserved, never re-measured.
 - **Changing what the PCA fit or the RF estimate consume.** Feeding contact vertices into either
   would change the coordinate system itself and invalidate every existing `rf_center_origin.json`.
 - **Depth-weighting the RF centre.** Scientifically tempting, out of scope, and a behaviour change to
   the origin of Space 4.
-- **The IFF weighting kernel** — lives in the analysis repo.
+- **The IFF weighting kernel** — a downstream analysis, out of scope of this repository.
 - **Reinstating unique-vertex projection assignment.** `completed/unique-vertex-projection-assignment.md`
   is a superseded plan (its Hungarian assignment was removed by `ef7cf75` as a silent point-loss bug);
   its `In Progress` header is stale metadata. Not revived here.

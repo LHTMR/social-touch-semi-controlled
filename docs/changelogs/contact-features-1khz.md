@@ -43,8 +43,8 @@ after `contact_points_is_interpolated` and `in_valid_touch`:
   sparse contact sets. See `plans/active/contact-features-1khz/phase0-findings.md`.
 - **Linear design (Basil, 2026-10-02).** Interpolate the 30 Hz values linearly
   over exactly the morph's filled rows; anchors copied; no geometry. Cubic
-  interpolation was rejected for its overshoot (29 mm on locations in the
-  analysis repository, `bug-rf-explorer-nearest-vertex-distance.md`).
+  interpolation was rejected for its overshoot (29 mm on locations in an
+  earlier cubic interpolation, `bug-rf-explorer-nearest-vertex-distance.md`).
 
 ## Recompute (Phase 3)
 
@@ -96,10 +96,10 @@ previous runs.
 ## Downstream
 
 The output set of step 6 changed (new columns, new report keys). Consumers that
-select columns by name are unaffected. The analysis repository
-(`social-touch-semi-controlled-analysis`) should read the `*_1khz` columns
-instead of interpolating `contact_location_*` itself, and re-run whatever it
-derived from the aggregated session CSVs.
+select columns by name are unaffected. Downstream consumers should read the
+`*_1khz` columns instead of interpolating `contact_location_*` themselves, and
+re-run whatever they derived from the aggregated session CSVs. Downstream
+analyses are out of scope of this repository.
 
 ## Documentation
 

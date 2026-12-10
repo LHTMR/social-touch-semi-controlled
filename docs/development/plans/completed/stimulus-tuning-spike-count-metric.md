@@ -284,6 +284,6 @@ stimulus_iff_tuning_curves/
 - Knowledge base: `note-feature-extractor-registry-pattern.md`, `note-fail-fast-no-fallback.md`
 - Related plans: `docs/development/plans/completed/iff-metric-mean-max-selection.md`,
   `docs/development/plans/active/stimulus-iff-tuning-enrichment.md`
-- Internal scratch plan: `C:\Users\basil\.claude\plans\analyse-the-stimulus-iff-nested-wand.md`
+- Internal scratch plan: `<home>/.claude/plans/analyse-the-stimulus-iff-nested-wand.md`
 
 ---

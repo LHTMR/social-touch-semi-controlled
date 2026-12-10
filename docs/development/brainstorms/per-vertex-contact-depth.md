@@ -85,8 +85,8 @@ be expressible in the RF-centred frame, so it must survive the full postprocessi
   shapes AND different supports (overlap radius overestimates Hertz contact radius by ~√2, hence
   contact *area* by ~2×). Consequence: **store raw depth, do not bake in a weighting kernel** — the
   depth→weight transform is a scientific choice to be applied post-hoc and revised.
-- **`pressure = depth / area`** (analysis repo) is dimensionally 1/mm, not pressure. Likely
-  obsoleted or redefined by this field. Parked — lives outside this repo.
+- **`pressure = depth / area`** (a downstream metric) is dimensionally 1/mm, not pressure. Likely
+  obsoleted or redefined by this field. Parked — downstream analyses are out of scope of this repo.
 
 ## Open questions
 
@@ -105,8 +105,8 @@ Carried into planning — none of these block starting.
 - **Rigid-body vs. deformable skin** (from Threads): whether a later iteration applies
   contact-mechanics smoothing so the field is not sharply truncated at the patch rim. Explicitly
   out of scope for the PoC — raw field only.
-- **`pressure = depth / area`** in the analysis repo: likely obsoleted or redefined per-vertex.
-  Out of this repo's scope; flag to the downstream repo when the field lands.
+- **`pressure = depth / area`** downstream: likely obsoleted or redefined per-vertex.
+  Out of this repo's scope.
 
 ## Session log
 

@@ -72,6 +72,6 @@ nerve recording even though the LED/TTL placement is accurate to about 2 ms; in 
 - D11 LED edge markers: mid-gap time between consecutive frames of different LED state (good to half a frame), not the fitted sub-frame edge, because the fit needs the ROI clip and raw nerve CSV, which the review window does not read. The held LED line against the TTL band shows the gap.
 - D12 Delay reading reuses the speed-dependence analysis definitions: first contact frame after no-contact (consecutive frames, run >= 2, trial and single touch id > 0, first onset per touch); extrapolated onset = first frame - depth/slope clipped to one frame period; quiet -300 to -100 ms, first spike -100 to +200 ms of the first contact frame; delays outside -120..150 ms dropped.
 - D13 Suggested minimal shift = min(0, floor(q10 of trial means of extrapolated delay at shift 0)); shown only.
-- D14 Toolkit: PyQt5 + matplotlib Qt5Agg (as the other repo GUIs); zoom/pan through the matplotlib toolbar.
+- D14 Toolkit: PyQt5 + matplotlib Qt5Agg (as the other GUIs in this repository); zoom/pan through the matplotlib toolbar.
 
 - [x] Single-touch bands (alternating green / red, labelled with the touch id) in the grid and single views; config `review.show_single_touch_bands`.

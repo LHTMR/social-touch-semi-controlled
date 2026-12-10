@@ -6,55 +6,31 @@
 
 `social-touch-semi-controlled` now ends at the postprocessing stage. Everything
 downstream of that — touch analytics and receptive-field mapping — was deleted
-here and lives in its own repository.
-
-## Where the code went
-
-**`social-touch-semi-controlled-analysis`**
-(`git@github.com:LHTMR/social-touch-semi-controlled-analysis.git`), 373 commits
-with **full history preserved**. It is not a snapshot: the extraction happened
-earlier, the two trees then diverged, and by the time of this deletion the
-analysis repo was ahead on every file that differed — 34 of the 140 files, all
-newer there, including a bug fix this repo never received. So the copy deleted
-here was already stale. Nothing was lost by deleting it.
-
-That repo is **self-contained**: it does not depend on this one. The shared
-helpers it needs (`kinect_config`, `session_config_resolver`, `path_tools`,
-`should_process_task`, `task_executor`, the monitoring package) are vendored
-under `src/_vendor/`. Clone it and it runs.
-
-If you are looking for a stage, a script or a config that used to be here, look
-there first — the name almost certainly survived the move unchanged.
+here. Downstream analyses are out of scope of this repository.
 
 ## Recovering the pre-removal state from this repo
 
-The annotated tag **`v1.1.0-analysis-handoff`** (commit `0ffd9f7`, 24 Jun 2026,
-pushed to `origin`) marks the last state in which the analysis pipeline was still
-part of this repository:
+Commit `0ffd9f7` (24 Jun 2026) marks the last state in which the analysis
+pipeline was still part of this repository:
 
 ```bash
-git checkout v1.1.0-analysis-handoff -- code/src/analysis
+git checkout 0ffd9f7 -- code/src/analysis
 ```
 
-The tag's analysis tree is byte-identical to the state that existed immediately
-before the deletion — `git diff v1.1.0-analysis-handoff^{} e990c47 -- code/src/analysis`
-is empty, and `e990c47` (the `dev` tip this work branched from) is an ancestor of
-the tag. Both of the final analysis-touching commits on `dev` are included.
+Its analysis tree is byte-identical to the state that existed immediately
+before the deletion — `git diff 0ffd9f7 e990c47 -- code/src/analysis` is empty,
+and `e990c47` (the `dev` tip this work branched from) is an ancestor of
+`0ffd9f7`. Both of the final analysis-touching commits on `dev` are included.
 
-**The tag is not a complete snapshot, and this is the trap.** It captures the 140
-*tracked* files only. The 9 gitignored files under `code/src/analysis/` were never
-committed at any point in this repository's history, so they are absent from the
-tag exactly as they are absent from every other commit:
+**That commit is not a complete snapshot, and this is the trap.** It captures
+the 140 *tracked* files only. The 9 gitignored files under `code/src/analysis/`
+(the 8 modules under `receptive_field_mapping/data/` and
+`code/src/analysis/CLAUDE.md`, 116 lines) were never committed at any point in
+this repository's history, so they are absent from it exactly as they are
+absent from every other commit.
 
-- the 8 modules under `receptive_field_mapping/data/` — these exist in the analysis
-  repo, so nothing is lost;
-- `code/src/analysis/CLAUDE.md` (116 lines) — this is **not** reproduced in the
-  analysis repo (that repo's root `CLAUDE.md` is a different, generic document).
-  If you need it, it is not recoverable from git here.
-
-Prefer the analysis repo over the tag for anything you intend to *run*: the tag is
-the stale copy, ahead-of-which the analysis repo has since moved on. Use the tag to
-answer "what did this repo look like before", not as a source of working code.
+Use that commit to answer "what did this repo look like before", not as a
+source of working code.
 
 ## What was removed here
 
@@ -110,8 +86,7 @@ depends on it. The distinction the split draws is:
 > receptive-field **concepts**.
 
 The relocation was a hard move, not a copy — nothing in this repo duplicates
-the analysis repo's version, and the two are free to diverge from here. The
-helpers qualified for relocation because their transitive import closure
+the removed version. The helpers qualified for relocation because their transitive import closure
 contains no `analysis.*` module and their logic is expressed over plain numeric
 types (`dict[(x,y,z)] -> float`, `ndarray`) rather than over neural/spike/CSV
 schemas. `RFMappingColumnConfig` failed that test — it imports
@@ -139,10 +114,9 @@ accepted knowingly rather than overlooked:
 - Most of `docs/development/plans/completed/` is analysis history.
 
 **If you land on a note or plan describing code you cannot find, it is not
-rotted documentation — the code moved.** Look in
-`social-touch-semi-controlled-analysis`. The notes remain accurate about the
-*behaviour* they describe; only their paths are wrong, and only relative to
-this repo.
+rotted documentation — the code was removed from this repository.** The notes
+remain accurate about the *behaviour* they describe; only their paths are
+wrong, and only relative to this repo.
 
 Notes that still apply here unchanged: `note-cupy-import-order.md`,
 `note-qt-itemchanged-signal-recursion.md`,
@@ -168,9 +142,7 @@ Notes that still apply here unchanged: `note-cupy-import-order.md`,
    have zero callers.** The deleted combination section was their only
    consumer. `add_combination` / `remove_combination` are still live.
 4. **`code/src/analysis/CLAUDE.md` (116 lines) has no home.** It was gitignored
-   here, so it was never tracked and is not in the deletion commit; the
-   analysis repo's root `CLAUDE.md` is a different, generic document. If that
-   guide is wanted, it must be re-created in the analysis repo.
+   here, so it was never tracked and is not in the deletion commit.
 5. **The root `CLAUDE.md` edits accompanying this change are local-only.**
    `.gitignore` ignores every `CLAUDE.md`, so this changelog is the only
    tracked record of the split.
@@ -193,5 +165,5 @@ was required to see the full result, and is no longer needed.
 grep -rn "from analysis\|import analysis" code/    # expected: zero hits
 ```
 
-This repo does not depend on the analysis repo, and must not start to. If you
-need an analysis stage, work in the other repository.
+This repo does not depend on any analysis stage, and must not start to.
+Downstream analyses are out of scope of this repository.

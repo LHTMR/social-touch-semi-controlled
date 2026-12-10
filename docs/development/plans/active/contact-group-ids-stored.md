@@ -11,7 +11,7 @@
 
 ## Stop rule: read this first
 
-**Your first task is not code.** Read this plan and the files it names, then invoke the `explain-visually` skill (`C:\Users\basil\.claude\skills\explain-visually\SKILL.md`) and build a page that shows Basil what you understood. Then **stop and wait for his reply**. Do not write code, create the branch or run a pipeline before he approves. See Phase 0.
+**Your first task is not code.** Read this plan and the files it names, then invoke the `explain-visually` skill and build a page that shows Basil what you understood. Then **stop and wait for his reply**. Do not write code, create the branch or run a pipeline before he approves. See Phase 0.
 
 If this plan and the code disagree, trust the code, say so on the page, and do not work around it.
 
@@ -22,12 +22,12 @@ If this plan and the code disagree, trust the code, say so on the page, and do n
 ## Overview
 
 **What:** store the contact group ID of each contact point of each Kinect frame, in a new file written during the depth plan's rerun.
-**Why:** so the analysis repository reads one stored definition instead of keeping its own copy of the rule.
-**How:** a small new task labels the same points the analysis repository's contact speed reads, with the existing `cluster_points`. No existing file changes.
+**Why:** so downstream code reads one stored definition instead of keeping its own copy of the rule.
+**How:** a small new task labels the same points the downstream contact speed reads, with the existing `cluster_points`. No existing file changes.
 
 ## Problem
 
-Today no stored file holds a group ID. `cluster_points` works them out in memory and they are then thrown away. The analysis repository's contact speed recomputes them.
+Today no stored file holds a group ID. `cluster_points` works them out in memory and they are then thrown away. The downstream contact speed recomputes them.
 
 ### Three things Basil must see first
 
@@ -40,8 +40,8 @@ So what storing buys is **one definition kept with the data**, not saved time or
 
 **2. Taking advantage of the rerun saves almost nothing, because labels never needed the morph.** The earlier proposal puts the labels in the 3.3 to 6 hour interpolation stage (see "Costs"). A separate task needs no morph and no rerun of anything else. The depth rerun is a sensible moment to do it, not a saving.
 
-**3. Where the IDs are computed decides whether they match the analysis repository.** This breaks the earlier proposal.
-- The analysis repository's contact speed does **not** read the merged files. It reads `contact_points` from `2_processed\kinect\<session>\block-order-NN\kinematics_analysis\*_contact_and_kinematic_data.csv` (`av2_velocity.py:55`, `:68`). `[V]`
+**3. Where the IDs are computed decides whether they match downstream code.** This breaks the earlier proposal.
+- The downstream contact speed does **not** read the merged files. It reads `contact_points` from `2_processed\kinect\<session>\block-order-NN\kinematics_analysis\*_contact_and_kinematic_data.csv` (`av2_velocity.py:55`, `:68`). `[V]`
 - The interpolation stage clusters a different point set: the same cell after deduplication (`deduplicate_xy_points.py:457`) and after snapping each point to a forearm vertex by x and y only (`project_contacts_onto_forearm.py:146`). `[V]`
 
 Measured on one single-mode and one multi-mode block of each of the 11 neurons, up to 300 evenly spaced contact frames per block, 6591 frames in all: `[V]`
@@ -53,17 +53,17 @@ Measured on one single-mode and one multi-mode block of each of the 11 neurons, 
 | Same number of groups, multi-mode blocks | 2927 of 3300 frames (88.7%). Worst pair, ST16-03: 76.3% |
 | Same number of groups, single-mode blocks | 3286 of 3291 frames (99.8%) |
 
-ST18-01 is the only neuron whose point count survives: 600 of its 600 sampled frames keep the count, against 54 of the other 5991. Its points still move slightly (median about 0.1 mm), and its group count agrees in 598 of 600 frames, the highest of the 11 neurons; the others range from 88.0% (ST16-03) to 98.2% (ST14-04). **So the earlier check, 900 of 900 on ST18-01, was run on the neuron least able to show this problem.** That check also compared the analysis copy with `cluster_points` on the same preprocessing cell (`g09_groups_match_upstream.py:41-43`). It never touched what the stage clusters. It proves the rule was copied correctly, nothing more.
+ST18-01 is the only neuron whose point count survives: 600 of its 600 sampled frames keep the count, against 54 of the other 5991. Its points still move slightly (median about 0.1 mm), and its group count agrees in 598 of 600 frames, the highest of the 11 neurons; the others range from 88.0% (ST16-03) to 98.2% (ST14-04). **So the earlier check, 900 of 900 on ST18-01, was run on the neuron least able to show this problem.** That check also compared the downstream copy with `cluster_points` on the same preprocessing cell (`g09_groups_match_upstream.py:41-43`). It never touched what the stage clusters. It proves the rule was copied correctly, nothing more.
 
 Worked example: in ST18-01 block 02, frame 802, the preprocessing points give 6 groups and the stage points 7, with the same point count. `[V]`
 
-Stored IDs taken from the interpolation stage would therefore fail the check this plan's handover requires, unless the analysis repository also changed which points its contact speed reads, and that would change velocity values.
+Stored IDs taken from the interpolation stage would therefore fail the check this plan's handover requires, unless downstream code also changed which points its contact speed reads, and that would change velocity values.
 
 ### The earlier proposal does not work as written
 
 It put a `patch_id` column in `interpolated_depth_field_io.py`, filled in `interpolate_depth_field.py`. `[V]`
 - **`interpolate_depth_field.py` is not in the pipeline.** `pipeline_stage.py:54` says so; the stage takes only `load_depth_field` from it (`:90`). The morph runs through `interpolate_contact_points.py`. A column filled there would never reach a file.
-- **A new column breaks every analysis reader until that repository changes.** `contact_depth_field_interpolated_io.py:341-347` refuses any schema not exactly equal (used at `:469`, `:504`, `:575`). Both repositories also pin the version.
+- **A new column breaks every downstream reader until it changes.** `contact_depth_field_interpolated_io.py:341-347` refuses any schema not exactly equal (used at `:469`, `:504`, `:575`). Downstream readers also pin the version.
 - **94.6% of the rows would have no meaningful value.** The parquet holds 64 927 431 measured rows and 1 128 940 973 filled rows across the 99 blocks.
 - **Labels are not computed on most frames today.** See "Which point sets have IDs".
 
@@ -72,7 +72,7 @@ It put a `patch_id` column in `interpolated_depth_field_io.py`, filled in `inter
 **Decided by Basil:**
 - The group IDs go into the stored output during this rerun, in `social-touch-semi-controlled`.
 
-**Rule carried over from the depth plan, not a separate decision by Basil:** output goes to new columns or new names unless he says otherwise. This plan also proposes leaving the analysis repository's changes out.
+**Rule carried over from the depth plan, not a separate decision by Basil:** output goes to new columns or new names unless he says otherwise. This plan also proposes leaving the downstream changes out.
 
 **Not decided: these are the plan's working proposals. Each becomes a numbered tab on the Phase 0 page:**
 1. **Still store them, given the Problem section?** Proposal: yes, as he decided. The tab only makes sure he sees the cost and the benefit.
@@ -93,7 +93,7 @@ It put a `patch_id` column in `interpolated_depth_field_io.py`, filled in `inter
 3. A run during the depth plan's rerun, and a handover with a check on all 11 neurons.
 
 ### Out of scope
-- Any edit to the analysis repository. Its reader, its contact speed and its rebuild are its own work.
+- Any edit to downstream code. Its reader, its contact speed and its rebuild are out of scope of this repository.
 - Changing the morph, `cluster_points`, the 4 mm rule or the 3 point rule.
 - Changing `contact_points`, the depth field or any existing column.
 - Storing `pair_clusters`' matching (undecided in tab 4, not planned).
@@ -102,7 +102,7 @@ It put a `patch_id` column in `interpolated_depth_field_io.py`, filled in `inter
 ## Success criteria
 
 - [ ] Every stored contact point of the 11 neurons has exactly one ID, with one row per point of the source cell, in cell order.
-- [ ] Stored IDs give the same partition as the analysis repository's `groups_of` on every contact frame of all 11 neurons, not a sample.
+- [ ] Stored IDs give the same partition as the downstream `groups_of` on every contact frame of all 11 neurons, not a sample.
 - [ ] Two runs in separate processes give identical label values.
 - [ ] Every file present before the task runs is unchanged by the task, by checksum.
 
@@ -116,19 +116,19 @@ It put a `patch_id` column in `interpolated_depth_field_io.py`, filled in `inter
 
 ## Questions answered from the code
 
-Everything here was read at `f479fe6`, in `F:\GitHub\touch_projects\social-touch-1khz-wt`, unless named otherwise. Analysis repository: working tree at `c570ecd`, which has uncommitted changes. `[V]`
+Everything here was read at `f479fe6`, in `<1khz_worktree>`, unless named otherwise. `[V]`
 
 Where the short file names live:
-- Parent code: `F:\GitHub\touch_projects\social-touch-1khz-wt\code\src\postprocessing\contact_interpolation\` and `F:\GitHub\touch_projects\social-touch-1khz-wt\code\scripts\` (`_3_preprocessing`, `_4_merging`, `_5_postprocessing`).
-- Analysis readers: `F:\GitHub\touch_projects\social-touch-semi-controlled-analysis\src\analysis\receptive_field_mapping\data\`. `statistical.py`: `F:\GitHub\touch_projects\social-touch-semi-controlled-analysis\src\analysis\touch_analytics\representation\feature_characterization\`.
-- `av2_velocity.py`: `F:\GitHub\touch_projects\figure_review_2026-10-05\rf_boundary_methods_investigation\stats_design\analysis_v2_velocity\code\`.
-- `gc1_compute.py`: `F:\GitHub\touch_projects\figure_review_2026-10-05\tap_24cms_velocity_investigation_2026-11-03\st18_01_stroke\group_centre_velocity\code\`. `g09_groups_match_upstream.py`: `code\` under `st18_01_stroke`.
-- `cs1_contact_speed.py`, `recomputed\`, `per_stroke_contact_speed.csv`: `F:\GitHub\touch_projects\figure_review_2026-10-05\rf_boundary_methods_investigation\stats_design\touch_response_curves_input_contact_speed\`.
-- Data: `F:\liu-onedrive-nospecial-carac\_Teams\Social touch Kinect MNG\02_data\semi-controlled\` (`2_processed\kinect`, `3_merged`).
+- Parent code: `<1khz_worktree>\code\src\postprocessing\contact_interpolation\` and `<1khz_worktree>\code\scripts\` (`_3_preprocessing`, `_4_merging`, `_5_postprocessing`).
+- Downstream readers (`statistical.py` and the receptive field loaders) live outside this repository.
+- `av2_velocity.py`: `<review_dir>\rf_boundary_methods_investigation\stats_design\analysis_v2_velocity\code\`.
+- `gc1_compute.py`: `<review_dir>\tap_24cms_velocity_investigation_2026-11-03\st18_01_stroke\group_centre_velocity\code\`. `g09_groups_match_upstream.py`: `code\` under `st18_01_stroke`.
+- `cs1_contact_speed.py`, `recomputed\`, `per_stroke_contact_speed.csv`: `<review_dir>\rf_boundary_methods_investigation\stats_design\touch_response_curves_input_contact_speed\`.
+- Data: `<data_root>\` (`2_processed\kinect`, `3_merged`).
 
 ### 1. Which rerun does this share?
 
-The depth plan changes `objects_interaction_processor.py`. The path from there to what the analysis repository reads:
+The depth plan changes `objects_interaction_processor.py`. The path from there to what downstream code reads:
 
 | # | Stage | Where | Touches group labels? |
 |---|---|---|---|
@@ -158,13 +158,13 @@ The depth plan changes `objects_interaction_processor.py`. The path from there t
 | Stages 2 and 3 | unknown | no timings found |
 | Stage 4, per session | 2 minutes (ST13-01, 4 blocks) to 16 minutes (ST18-01, 16 blocks) | `[V, file times]` |
 | Stage 5, all 99 blocks | 5.99 hours recorded in the reports; ST16-05 alone 3.93 hours. The 1 kHz plan's baseline says 3.32 hours | `[V]` |
-| Analysis rebuild after the depth rerun | about 1 to 1.5 hours | `[R]`, depth plan |
+| Downstream rebuild after the depth rerun | about 1 to 1.5 hours | `[R]`, depth plan |
 
 ### 2. Which point sets have IDs?
 
 | Point set | IDs today | Under this plan |
 |---|---|---|
-| Preprocessing cells, all frames | None. Only recomputed by the analysis scripts | **Stored** |
+| Preprocessing cells, all frames | None. Only recomputed by downstream scripts | **Stored** |
 | Measured rows of the parquet, `is_measured` true | None. In memory only for multi-mode gap ends, from the CSV cell, not from the parquet's own x, y, z | Not stored, unless tab 2 says so |
 | Filled rows, `is_measured` false | None, and no natural value | Not stored |
 | 1 kHz columns, `*_1khz` | Not applicable: one number per row, no points (`pipeline_stage.py:115-118`) | Not applicable |
@@ -180,9 +180,9 @@ The depth plan changes `objects_interaction_processor.py`. The path from there t
 - A merge or split divides a group between several others (`surface_morph.py:697-708`), so one source ID does not give one in-between ID.
 - Any ID there would mean "the pair index in this gap", valid for one gap, and undefined in single-mode blocks. Inventing it needs a tie rule nobody has asked for. Contact speed uses Kinect frames only, so it isn't needed.
 
-**Which file does the analysis repository read?**
-- Contact speed, a sandbox script outside that repository: the kinematic CSV above. It labels with `groups_of` (`gc1_compute.py:52-65`), via `cs1_contact_speed.py`.
-- Receptive field loaders, in the repository: the block parquet through `load_block_contacts` (`interpolated_contacts.py:62-66`, `:240`). They use no groups. No file in `src\analysis` uses `cluster_points`.
+**Which file does downstream code read?**
+- Contact speed, a sandbox script outside this repository: the kinematic CSV above. It labels with `groups_of` (`gc1_compute.py:52-65`), via `cs1_contact_speed.py`.
+- Downstream receptive field loaders: the block parquet through `load_block_contacts` (`interpolated_contacts.py:62-66`, `:240`). They use no groups. None of them uses `cluster_points`.
 
 **Do not read labels from the parquet's x, y, z and assume they match the stage's.** `cluster_points` on the stored float32 positions gave a different partition from the same frame's CSV cell in 47 of 6591 frames (0.7%). All 47 are in multi-mode blocks. `[V]` A 0.1 mm change can cross the 4 mm line.
 
@@ -207,8 +207,8 @@ The depth plan changes `objects_interaction_processor.py`. The path from there t
 
 | Reader | Effect of a new column in the block or session parquet | Effect of a new file (proposal) |
 |---|---|---|
-| Analysis: `contact_depth_field_interpolated_io.py:100-107`, `:341-358` | **Refuses the file** unless changed. Every receptive field loader goes through it | None |
-| Analysis: tests and `docs\data-contracts\contact-depth-field.md:334` | Pinned to v3; must change | None |
+| Downstream: `contact_depth_field_interpolated_io.py:100-107`, `:341-358` | **Refuses the file** unless changed. Every receptive field loader goes through it | None |
+| Downstream: tests and `docs\data-contracts\contact-depth-field.md:334` | Pinned to v3; must change | None |
 | Parent: `interpolated_depth_field_io.py:232-233`, `:481`, `:524`, `:635` | Exact columns and schema; needs v4 | None |
 | Parent: `review_stage_source.py:207`, `:283` | Via the strict reader above | None |
 | Parent: `aggregate_blocks_session.py:30`, `:178` | Via the strict writer above | None |
@@ -216,9 +216,9 @@ The depth plan changes `objects_interaction_processor.py`. The path from there t
 
 A numeric column in a block **CSV** has a further trap: `statistical.py:59-60` aggregates every numeric column not in its exclusion list (`:15`), so a group ID would silently become a feature with a mean. The merging stage would also carry a text column through all stages (`merge_neural_and_kinect_data.py:146`), where deduplication would then leave it out of step with its `contact_points`.
 
-**Caches:** the analysis repository compares parquet file times against its caches (`touch_population_data.py:221`), so rewriting existing parquets triggers rebuilds. The depth rerun causes that anyway. A new file does not.
+**Caches:** downstream code compares parquet file times against its caches (`touch_population_data.py:221`), so rewriting existing parquets triggers rebuilds. The depth rerun causes that anyway. A new file does not.
 
-**Handover items if the column route were chosen instead:** the analysis repository's reader, tests and data contract must change at the same time, or all its receptive field stages stop. Under the proposal the only handover is a new reader, written when wanted.
+**Handover items if the column route were chosen instead:** the downstream reader, tests and data contract must change at the same time, or all its receptive field stages stop. Under the proposal the only handover is a new reader, written when wanted.
 
 ### 5. Rerun safety
 
@@ -260,7 +260,7 @@ One new per-block file, one new task, the existing function.
 |---|---|---|---|
 | New file, preprocessing points | Matches contact speed; no existing file changes; right after the stage the depth plan must run | Not in `3_merged`; a second file to read | Working proposal |
 | New file, stage points | Beside the parquet; suits receptive field code | Does not match contact speed on 5.7% of sampled frames by group count, and on most frames the points differ; velocity must change source | Tab 2 |
-| Column in the existing parquet | One file | Breaks all analysis readers; 94.6% of rows have no value; needs the morph to rerun | Rejected unless Basil prefers it |
+| Column in the existing parquet | One file | Breaks all downstream readers; 94.6% of rows have no value; needs the morph to rerun | Rejected unless Basil prefers it |
 | Text column in the block CSV | Travels with the cell | Goes out of step at deduplication; a large CSV gets larger | Rejected unless Basil prefers it |
 | Store nothing, publish the rule | No work at all | Against Basil's decision. Listed because it is what the evidence alone suggests | Tab 1 |
 
@@ -282,12 +282,12 @@ One new per-block file, one new task, the existing function.
 
 ## Which code made the data
 
-- **Interpolation stage:** all 99 current reports carry `contact_features_1khz`, a section only `feature/contact-features-1khz` writes, dated 2026-10-02 and 2026-10-03. Worktree `F:\GitHub\touch_projects\social-touch-1khz-wt`, head `f479fe6`, clean. `[V]`
+- **Interpolation stage:** all 99 current reports carry `contact_features_1khz`, a section only `feature/contact-features-1khz` writes, dated 2026-10-02 and 2026-10-03. Worktree `<1khz_worktree>`, head `f479fe6`, clean. `[V]`
 - **Preprocessing:** kinematic files for the runs in scope are dated 2026-08-17, before the commit that last touched the processor, `2e542b8` (2026-08-18 08:16). So the code that wrote them was probably that commit's uncommitted form. Not proven. `[V for the dates]`
 - **Branch difference:** between `f55fb29` (main folder, `fix/stale-forearm-reference`) and `f479fe6`, preprocessing and merging code are identical, and `surface_morph.py` is identical. The stage files and `configs/postprocess_workflow_kinect_auto_dag.yaml` differ. `[V]`
 - **Earlier line numbers:** the ~439, ~481, ~666 and ~240 in the earlier report match `f479fe6`. `[V]`
 - **Claims from the earlier report that hold:** 4 mm and 3 points; `review_video.py:240` for colour; the merged parquet's columns; no stored group column; 900 of 900 frames; 8% for mesh edges in block 14 (25 of 300; block 4 was 76%, block 3 99%). `[V]`
-- **The evidence table above** came from a read-only script, kept at `C:\Users\basil\AppData\Local\Temp\claude\b09d23a8b5735585\b4e81c8b-29e9-4b51-a861-3ccfde426d4c\scratchpad\q_groups.py`, result `groups_a.csv` beside it. That folder is temporary. Phase 0 repeats the comparison and saves it with the page.
+- **The evidence table above** came from a read-only script, kept in a temporary scratch folder (`q_groups.py`, result `groups_a.csv`). Phase 0 repeats the comparison and saves it with the page.
 
 Confirm all of this before branching, and state the base you intend to use on the Phase 0 page.
 
@@ -310,13 +310,13 @@ Confirm all of this before branching, and state the base you intend to use on th
 ### Phase 0: Show your understanding, then stop
 **Goal:** Basil sees what you understood, in pictures, and corrects it before anything is built.
 
-- [ ] Read this plan, the depth plan, `surface_morph.py`, `pipeline_stage.py`, `interpolated_depth_field_io.py`, the postprocess and preprocess workflow scripts, and in the analysis repository `contact_depth_field_interpolated_io.py`, `interpolated_contacts.py`, `docs\data-contracts\contact-depth-field.md`, and `gc1_compute.py` under `F:\GitHub\touch_projects\figure_review_2026-10-05\tap_24cms_velocity_investigation_2026-11-03\st18_01_stroke\group_centre_velocity\code\`.
+- [ ] Read this plan, the depth plan, `surface_morph.py`, `pipeline_stage.py`, `interpolated_depth_field_io.py`, the postprocess and preprocess workflow scripts, and the downstream readers `contact_depth_field_interpolated_io.py`, `interpolated_contacts.py`, `docs\data-contracts\contact-depth-field.md`, and `gc1_compute.py` under `<review_dir>\tap_24cms_velocity_investigation_2026-11-03\st18_01_stroke\group_centre_velocity\code\`.
 - [ ] Repeat the point-set comparison, read-only, 1 worker at Idle, and save the script and table in the page's folder.
-- [ ] Invoke the `explain-visually` skill. Follow it fully: a subagent builds the page, a fresh subagent does the cold read, and the main session opens it once. Put the page in `F:\GitHub\touch_projects\figure_review_2026-10-05\contact_group_ids_plan_understanding\`, not in this repository.
+- [ ] Invoke the `explain-visually` skill. Follow it fully: a subagent builds the page, a fresh subagent does the cold read, and the main session opens it once. Put the page in `<review_dir>\contact_group_ids_plan_understanding\`, not in this repository.
 - [ ] The page must show, using real frames where possible:
   - The three points of the Problem section first, unsoftened, with the worked example of a frame whose groups differ between the two point sets.
   - One frame's points coloured by group, for a fingertip and a whole-hand frame, in both point sets.
-  - The path from the processor to the analysis repository's files, marking where labels are and aren't computed.
+  - The path from the processor to the downstream files, marking where labels are and aren't computed.
   - Why an in-between row has no natural ID, with a merge drawn.
   - The plan phase by phase, in plain words: what changes in which file, which files stay untouched.
   - What this will and won't change. It changes no velocity and no depth.
@@ -341,7 +341,7 @@ Confirm all of this before branching, and state the base you intend to use on th
 **Goal:** the task works end to end, and nothing else moves.
 
 - [ ] Add the task script, the entry in `preprocess_workflow_kinect_auto.py`, and the DAG entry in `configs/preprocess_workflow_kinect_auto_dag.yaml`, with required parameters. Check `configs/_dag_templates/` for a copy to keep in step.
-- [ ] Run on one fingertip block and one whole-hand block, writing to `F:\GitHub\touch_projects\figure_review_2026-10-05\contact_group_ids_plan_understanding\trial_run\`.
+- [ ] Run on one fingertip block and one whole-hand block, writing to `<review_dir>\contact_group_ids_plan_understanding\trial_run\`.
 - [ ] Confirm `should_process_task` reports `unify_processed_data` and later stages up to date with the new file present.
 - [ ] Report per-block time and send Basil the result.
 
@@ -362,16 +362,16 @@ Confirm all of this before branching, and state the base you intend to use on th
 **Dependencies:** Phase 2; depth plan Phase 3; Basil's go-ahead.
 
 ### Phase 4: Handover
-**Goal:** the analysis repository knows what it can read, and the claim is checked on all neurons.
+**Goal:** downstream consumers know what they can read, and the claim is checked on all neurons.
 
-- [ ] Check, read-only, on **every contact frame of all 11 neurons**: stored IDs give the same partition as the analysis repository's `groups_of` (`gc1_compute.py:52-65`) on the same cell. Report per neuron × contact type. Report whether the numbering also matches; it should, and a difference in numbering alone isn't a failure. Any partition mismatch stops the handover. Only ST18-01 has been checked before, and only by a sample.
+- [ ] Check, read-only, on **every contact frame of all 11 neurons**: stored IDs give the same partition as the downstream `groups_of` (`gc1_compute.py:52-65`) on the same cell. Report per neuron × contact type. Report whether the numbering also matches; it should, and a difference in numbering alone isn't a failure. Any partition mismatch stops the handover. Only ST18-01 has been checked before, and only by a sample.
 - [ ] Report, for information, the same comparison against the stage's points, per neuron × contact type. It is expected to differ.
 - [ ] Hand over, written in this plan's closing note:
   - Exact column name and file name rule.
   - Definition: per frame, unique only within a frame, numbering follows point order, no meaning across frames. Morphed rows have no ID.
   - Which join: `(block, frame_index, point_index)` against the `contact_points` cell. Not the parquet's `row`.
   - The sessions and blocks run, by name, and the commit.
-  - Items for the analysis repository, which this plan does not do: a reader for the new file; contact speed swapping `groups_of` for it; a check that `source_sha256` matches. Its existing strict parquet readers need no change for this plan.
+  - Items for downstream code, which this plan does not do: a reader for the new file; contact speed swapping `groups_of` for it; a check that `source_sha256` matches. Its existing strict parquet readers need no change for this plan.
 - [ ] Add the file to `docs/development/knowledge-base/note-somatosensory-units-and-calculations.md`, or the note Basil prefers, and to `code/src/postprocessing/contact_interpolation/README.md` as a pointer: the morph's labels are not these.
 
 **Dependencies:** Phase 3.
@@ -398,5 +398,5 @@ Everything is additive: delete the `*_contact_group_ids.parquet` files, remove t
 - Fail-fast: no fallbacks, defaults or silent degradation, including in scratch scripts. Follow this repository's `CLAUDE.md`.
 - Keep total workers across jobs to about 12 of 16 cores, at Idle priority. Open no window unless Basil asks. Never use the Write tool on an `.html` file, because a hook opens a browser tab.
 - Explain in plain words with worked numbers and pictures. Give absolute paths. Say "neuron × contact type", and "overlap/overlapping", not "leak". Make no statements about kinds of neuron. Don't state design choices as settled unless this plan's "Decided" list does.
-- Do not edit the analysis repository. Read it only.
+- Do not edit downstream code.
 - This plan is a proposal. Numbers marked `[R]` come from reports: verify any you rely on. Numbers marked `[V]` were checked once on a sample where the text says so.

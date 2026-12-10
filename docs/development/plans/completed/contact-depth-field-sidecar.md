@@ -59,7 +59,7 @@ problem class for the new data.
   coordinate space explicitly.
 - **Persisting stable forearm-of-reference vertex ids** — the successor plan.
 - **The dedup reduction rule** — not needed to ship this; deliberately unanswered.
-- **The IFF weighting kernel** — lives in the analysis repo.
+- **The IFF weighting kernel** — a downstream analysis, out of scope of this repository.
 - **Back-filling existing artifacts.** Per `fix-contact-points-csv-corruption.md`'s precedent,
   users re-run the pipeline.
 - **Renaming or altering the CSV.** `apply_registration_transform.py:74-77` string-matches on

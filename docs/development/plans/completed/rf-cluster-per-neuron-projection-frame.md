@@ -199,4 +199,4 @@ Files touched:
 - Parent plan: `docs/development/plans/active/rf-cluster-visualization-improvements.md` (this plan completes its Phase 4 verification)
 - 3D→2D projection catalogue: `docs/development/knowledge-base/note-3d-to-2d-surface-projection-algorithms.md`
 - Fail-fast convention: `CLAUDE.md` ("Fail-fast pipeline — no silent fallbacks")
-- Scratch analysis (internal): `C:\Users\basil\.claude\plans\analyse-the-plan-docs-development-plans-floofy-bentley.md`
+- Scratch analysis (internal): `<home>/.claude/plans/analyse-the-plan-docs-development-plans-floofy-bentley.md`

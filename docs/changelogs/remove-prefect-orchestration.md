@@ -90,5 +90,5 @@ carries a superseded-by header pointing here.
   asserts the constant appears in each message, so the test will keep them
   consistent with each other but not with the filesystem.
 - **`~/.prefect` and `~/.prefect-social-touch` are now inert.** They were not
-  deleted — they are user-level directories shared with the sibling analysis
-  repo, which still uses Prefect.
+  deleted — they are user-level directories that other projects on the same
+  machine may still use.

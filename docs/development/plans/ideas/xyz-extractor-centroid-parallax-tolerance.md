@@ -39,4 +39,4 @@ ellipse parameters:
 - Source: `code/src/preprocessing/stickers_analysis/xyz/core/xyz_extractor_centroid.py`
   (`get_xyz_from_point_cloud`, ~line 344).
 - Reference band: KB note above; CSVs under
-  `F:/_tmp/kinect-measurement-offsets/`.
+  `<scratch_dir>/kinect-measurement-offsets/`.

@@ -84,9 +84,9 @@ Data folder below: `...\02_data\semi-controlled\2_processed\kinect\2022-06-22_ST
    (`segmentation_params.color_skin_filter`) still carries the old keys too.
 4. **The ST18-01 session cannot be launched at the moment.** Every
    `config_file_links` entry in `configs/forearm_configs/session_2022-06-22_ST18-01.yaml`
-   points to `F:\GitHub\social-touch-semi-controlled\configs\kinect_configs\valid_configs_all\...`,
+   points to `<old_repo_root>\configs\kinect_configs\valid_configs_all\...`,
    an old repo location that no longer exists. The files are now under
-   `F:\GitHub\touch_projects\social-touch-semi-controlled\configs\kinect_configs\valid_configs_all\`.
+   `<repo_root>\configs\kinect_configs\valid_configs_all\`.
    `resolve_rgb_video_paths` skips every link, raises "No valid RGB video paths
    found", and the session is skipped. `session_2022-06-22_ST16-05.yaml` and
    `session_2022-06-22_ST18-04.yaml` have the same problem.
@@ -319,9 +319,9 @@ the oldest output) unless stated otherwise.
   ST18-02 2, ST18-04 9. None edited. Re-extracting any of them now raises
   `ValueError` until its `color_skin_filter` is migrated.
 - Link repoint: ST16-05 (16 links), ST18-01 (18), ST18-04 (7) now point to
-  `F:\GitHub	ouch_projects\social-touch-semi-controlled\configs\kinect_configsalid_configs_all\`.
+  `<repo_root>\configs\kinect_configs\valid_configs_all\`.
   All 13 other forearm configs use the same absolute old-location convention and
-  are still on `F:\GitHub\social-touch-semi-controlled\` (not changed; out of
+  are still on `<old_repo_root>\` (not changed; out of
   scope). `configs/**/*.yaml` is gitignored, so these link edits are not in git.
   ST18-01: 16 of 18 link targets exist (`block-order09`, `block-order10` have no
   Kinect config; the resolver skips them). Stdlib check of the resolver logic
@@ -372,7 +372,7 @@ the oldest output) unless stated otherwise.
 **Phase 2 results (2026-11-14):**
 
 All Phase 2 artefacts are in
-`F:\liu-onedrive-nospecial-carac\_Teams\Social touch Kinect MNG\02_data\semi-controlled\_backup_2026-11-14_st18-01_cloth\`
+`<data_root>\_backup_2026-11-14_st18-01_cloth\`
 (called `<bk>` below). Scripts are in `<bk>\scripts\`. The folder sits at the
 data root, not in `2_processed\kinect\`, so that it cannot match the
 `2_processed\kinect\*\forearm_pointclouds\` globs.
