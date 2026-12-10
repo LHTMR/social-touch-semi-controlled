@@ -102,6 +102,16 @@ If neither is set, scripts stop with a message saying what to configure.
 
 -----
 
+## 🤝 Notes for Collaborators
+
+  * **Data location**: scripts hold no machine-specific paths. The data root comes from the `SOCIAL_TOUCH_DATA_ROOT` environment variable if set, otherwise from the `project_data_root` key of `configs/local_paths.yaml` (see step 4 above).
+  * **No longer tracked**: the reference papers (`docs/article-scoping/references/`) and the MANO hand-model files (`.pkl`). Pulling this update deletes the tracked copies from your checkout, so copy them elsewhere first if you need them.
+  * **MANO files**: download them from the [official site](https://mano.is.tue.mpg.de) and place them as described in `code/src/preprocessing/motion_analysis/hand_tracking/imported/readme.md`.
+  * **Papers stay local**: Git ignores PDFs, ebooks and any `references/`, `papers/` or `literature/` folder, repo-wide. Never commit them.
+  * **Merged data**: `3_merged` holds the frame-placement merge (camera frames placed on the nerve recording sync pulses). The earlier whole-recording-lag merge is in `3_merged_legacy`.
+
+-----
+
 ## 🚀 Usage
 
 Run experiments from the command line. The main script requires specifying the experiment type and participant details.
