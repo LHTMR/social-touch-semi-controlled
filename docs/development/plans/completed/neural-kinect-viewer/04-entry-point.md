@@ -42,23 +42,23 @@ if __name__ == "__main__":
     recording_name = "2022-06-15_ST14-01_block-order-07"
 
     xyz_csv = Path(
-        'F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled'
+        '<data_root>'
         '/2_processed/kinect/2022-06-15_ST14-01/block-order-07/handstickers'
         '/2022-06-15_ST14-01_semicontrolled_block-order07_kinect_handstickers_xyz_tracked.csv'
     )
     kinect_video_path = Path(
-        'F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled'
+        '<data_root>'
         '/1_primary/kinect/2022-06-15_ST14-01/block-order-07'
         '/2022-06-15_ST14-01_semicontrolled_block-order07_kinect.mkv'
     )
     forearm_pointcloud_dir = Path(
-        'F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled'
+        '<data_root>'
         '/2_processed/kinect/2022-06-15_ST14-01/forearm_pointclouds'
     )
     forearm_metadata_path = forearm_pointcloud_dir / '2022-06-15_ST14-01_arm_roi_metadata.json'
     rgb_video_path = Path('2022-06-15_ST14-01_semicontrolled_block-order07_kinect.mp4')
     hand_motion_path = Path(
-        'F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled'
+        '<data_root>'
         '/2_processed/kinect/2022-06-15_ST14-01/block-order-07/kinematics_analysis'
         '/2022-06-15_ST14-01_semicontrolled_block-order07_kinect_handmodel_motion.npz'
     )
@@ -66,7 +66,7 @@ if __name__ == "__main__":
     # Optional: provide merged CSV for neural overlay.
     # Set to None to run in pure-3D mode (no neural panel or compass widgets).
     merged_csv_path = Path(
-        'F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled'
+        '<data_root>'
         '/3_merged/2022-06-15_ST14-01/sessions'
         '/2022-06-15_ST14-01_semicontrolled_block-order-07_merged_data.csv'
     )

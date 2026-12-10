@@ -22,6 +22,7 @@ from preprocessing.forearm_extraction import (
     ForearmSegmentationParamsFileHandler
 )
 from preprocessing.forearm_extraction.depth_averaging import FrameDepthAverager
+import utils.path_tools as path_tools
 
 
 DEFAULT_CONFIG_PATH = 'config.yaml'
@@ -183,9 +184,10 @@ def extract_forearm(
 
 
 if __name__ == "__main__":
+    data_root = path_tools.get_project_data_root()
     from preprocessing.forearm_extraction.models.forearm_parameters import Point
 
-    database_path  = r"F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/02_data/semi-controlled/"
+    database_path  = str(data_root) + "/"
     video_block = "kinect/2022-06-17_ST16-05/"
 
     # ── Configuration ────────────────────────────────────────────

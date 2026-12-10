@@ -3,7 +3,7 @@
 ## Session Inventory
 
 12 sessions across 5 subjects, recorded 2022-06-14 to 2022-06-22.
-Database root: `F:\liu-onedrive-nospecial-carac\_Teams\Social touch Kinect MNG\02_data\semi-controlled\`
+Database root: `<data_root>\`
 Subtype source: `1_primary\nerve\semicontrol_unit-name_to_unit-type.csv`
 
 ### Afferent Subtype Mapping

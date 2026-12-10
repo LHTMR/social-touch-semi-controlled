@@ -33,7 +33,7 @@ value; no `State` is inspected outside dead code.
 
 **What it costs.** A local server must start before workflows run. The GUI blocks up to 30 s at
 launch waiting for it (`launcher_window.py:70,297`) and up to 30 s again on every Run click
-(`:330-336`). `PREFECT_HOME` defaults to `~/.prefect`, shared with the sibling analysis repo, whose
+(`:330-336`). `PREFECT_HOME` defaults to `~/.prefect`, shared with another project on the same machine, whose
 newer Prefect migrated the shared SQLite database to alembic revision `79e7a60e43d8`. This repo's
 Prefect 3.6.22 cannot read that revision, so the server dies at startup — and
 `prefect_server_manager.py:77-78` sends its stdout and stderr to `DEVNULL`, so a one-line
@@ -556,7 +556,7 @@ subprocesses with `--help`: exit 0, `usage:` present, no prefect string in any o
 (the last pre-Phase-1 revision, with all 3 `@task`, 2 `@flow` and 5 `get_run_logger()` sites intact)
 was written to the scratchpad and run against a scratchpad DAG copy limited to `valid_configs_ST13-01`
 with `force_processing: true` on all three tasks, so nothing was skipped by `should_process_task`.
-`HEAD` was never moved and no repo file was touched. `PREFECT_HOME=C:\Users\basil\.prefect-social-touch`
+`HEAD` was never moved and no repo file was touched. `PREFECT_HOME=<home>/.prefect-social-touch`
 made the "before" run work; it started its own temporary server on port 8294 and exited 0 in 30.2 s.
 The current script then ran the same config in 14.5 s.
 
@@ -700,7 +700,7 @@ zero calls. **`code/src/` has zero hits.**
 2. Phase 1 should be **kept regardless** — the `basicConfig` and `-u` fixes are improvements
    independent of Prefect.
 3. If the removal is abandoned mid-way, the fallback end state is the already-verified per-project
-   `PREFECT_HOME` (`conda env config vars set PREFECT_HOME=C:\Users\basil\.prefect-social-touch -n social-touch`),
+   `PREFECT_HOME` (`conda env config vars set PREFECT_HOME=<home>/.prefect-social-touch -n social-touch`),
    which was confirmed working on 2026-08-18.
 4. **Data considerations:** none. No artifact format, path, or schema changes. No migration. Prefect's
    own databases (`~/.prefect`, `~/.prefect-social-touch`) become inert but are not deleted.

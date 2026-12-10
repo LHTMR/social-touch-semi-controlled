@@ -390,7 +390,8 @@ one `<name>_1khz` column per feature:
 - Why linear and not recomputed from the point cloud: the area recomputed
   from the interpolated point sets was ~0.39× the 30 Hz area on anchors
   (Phase 0, `contact-features-1khz/phase0-findings.md`); cubic interpolation
-  overshoots (29 mm on locations in the analysis repository).
+  overshoots (29 mm on locations in an earlier cubic interpolation,
+  `bug-rf-explorer-nearest-vertex-distance.md`).
 
 ### Review workflow
 

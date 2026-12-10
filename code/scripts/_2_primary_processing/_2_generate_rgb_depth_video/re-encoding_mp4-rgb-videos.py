@@ -2,16 +2,15 @@ import os
 import subprocess
 from pathlib import Path
 
+import utils.path_tools as path_tools
+
 # --- CONFIGURATION ---
 
-# 1. Set the root folder to search for videos.
-#    Use a raw string (r"...") on Windows to handle backslashes correctly.
-#    Example Windows: r"C:\Users\YourUser\Videos"
-#    Example macOS/Linux: "/home/youruser/videos"
-ROOT_FOLDER = Path(r"F:\\OneDrive - Linköpings universitet\\_Teams\\Social touch Kinect MNG\\data\\semi-controlled\\1_primary\\kinect")
+# 1. The root folder searched for videos is <data_root>/1_primary/kinect,
+#    resolved in the __main__ block from the project data root.
 
 # 2. (Optional) If ffmpeg is not in your system's PATH, specify the full path.
-#    Example Windows: FFMPEG_PATH = r"C:\ffmpeg\bin\ffmpeg.exe"
+#    Example: FFMPEG_PATH = r"<ffmpeg_dir>/bin/ffmpeg.exe"
 FFMPEG_PATH = "ffmpeg"  # This assumes ffmpeg is in the system PATH
 
 # 3. Define the video file extensions to look for.
@@ -92,4 +91,4 @@ def re_encode_videos(root_dir: Path):
     print("🎉 Processing complete.")
 
 if __name__ == "__main__":
-    re_encode_videos(ROOT_FOLDER)
+    re_encode_videos(path_tools.get_project_data_root() / "1_primary" / "kinect")

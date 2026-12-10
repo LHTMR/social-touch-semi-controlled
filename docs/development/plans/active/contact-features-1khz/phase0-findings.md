@@ -2,10 +2,10 @@
 
 **Plan:** `docs/development/plans/active/contact-features-1khz.md`, Phase 0
 **Date:** 2026-10-02
-**Script:** `scratch/phase0_spike.py` (plain numpy/scipy; read-only on pipeline data)
-**Environment:** conda env `social-touch` (`D:/Programming/anaconda3/envs/social-touch/python.exe`;
-there is no env named `social-touch-env` on this machine), scipy 1.15.2, pandas 2.3.3
-**Raw numbers:** `phase0_metrics.json` (all candidate factors, all quantiles)
+**Script:** a throwaway spike script (plain numpy/scipy; read-only on pipeline data), kept locally
+**Environment:** conda env `social-touch` (there is no env named `social-touch-env`),
+scipy 1.15.2, pandas 2.3.3
+**Raw numbers:** all candidate factors and quantiles, kept locally with the figures
 
 ## Verdict
 
@@ -132,7 +132,7 @@ divided by the mean `area_1khz` of its two bracketing anchors. Every filled run
 was checked to be bracketed directly by anchor rows that have sets; otherwise
 the script raises.
 
-Figures: `phase0_ratio.png`, `phase0_dip.png`, `phase0_coverage.png`.
+Figures (ratio, dip and coverage plots) are kept locally, not in the repository.
 
 ## Plan premise found false: anchor depth is not bitwise equal
 

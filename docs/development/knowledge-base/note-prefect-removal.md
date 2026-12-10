@@ -8,7 +8,7 @@ disabled every entry script's `logging.basicConfig`.
 | Field | Value |
 |-------|-------|
 | Resolved in | `code/scripts/` (10 entry scripts), `code/src/utils/gui/dag_launcher/` |
-| Affected versions | `prefect` 3.x (pinned `3.4.22`, installed `3.6.22`) alongside the sibling analysis repo's `3.7.5` |
+| Affected versions | `prefect` 3.x (pinned `3.4.22`, installed `3.6.22`) alongside another project's `3.7.5` on the same machine |
 | Platform | Windows 11 |
 | Plan | [remove-prefect-orchestration.md](../plans/active/remove-prefect-orchestration.md) |
 | Superseded design | [persistent-prefect-server-at-gui-launch.md](../plans/completed/persistent-prefect-server-at-gui-launch.md) |
@@ -48,11 +48,11 @@ Can't locate revision identified by '79e7a60e43d8'
 ```
 
 `PREFECT_HOME` defaults to `~/.prefect`. That directory is **per user, not per
-project**, so this repo and the sibling `social-touch-semi-controlled-analysis`
-repo shared one `~/.prefect/prefect.db`. The analysis repo runs Prefect 3.7.5;
-opening the database there ran an alembic upgrade to revision `79e7a60e43d8`.
+project**, so this repo and another project on the same machine shared one
+`~/.prefect/prefect.db`. That project runs Prefect 3.7.5; opening the database
+there ran an alembic upgrade to revision `79e7a60e43d8`.
 This repo's 3.6.22 has no such revision in its migration tree, so its server
-aborted at startup. Whichever repo ran last won.
+aborted at startup. Whichever project ran last won.
 
 The reason this cost most of a day rather than a minute is
 `prefect_server_manager.py:77-78`:
@@ -85,7 +85,7 @@ global process state it did not need to own:
 
 1. **Global, user-scoped configuration.** `PREFECT_HOME` is a per-user default,
    so two projects on one machine share a schema-versioned database. Any
-   version skew between sibling repositories bricks the older one, with no
+   version skew between projects bricks the older one, with no
    isolation and no warning.
 2. **Error output routed to `DEVNULL`.** A managed child process whose stdout
    and stderr are discarded converts every one-line diagnosis into a timeout.
@@ -114,10 +114,10 @@ not touch Prefect.
 
 - **A per-project `PREFECT_HOME` fixes only symptom A/B.** It was tried first
   and verified working
-  (`conda env config vars set PREFECT_HOME=C:\Users\basil\.prefect-social-touch -n social-touch`).
+  (`conda env config vars set PREFECT_HOME=<home>/.prefect-social-touch -n social-touch`).
   It leaves the server lifecycle, the readiness waits, the version constraint
   and the root-logger override untouched.
-- **Pinning both repos to one Prefect version is not durable.** It makes an
+- **Pinning both projects to one Prefect version is not durable.** It makes an
   unrelated repository's upgrade cadence a hard constraint on this one, across
   a file neither repo declares as an interface. The pin was already drifting:
   `requirements.txt` said `3.4.22` while the environment had `3.6.22`.

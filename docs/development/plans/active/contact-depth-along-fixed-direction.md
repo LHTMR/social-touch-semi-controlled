@@ -2,7 +2,7 @@
 
 **Created:** 2026-11-03
 **Author:** Basil Duvernoy
-**Status:** Approved by Basil 2026-11-03 for automatic implementation and rerun, with no review stops. Phases 1 to 3 done on this branch; Phase 4 (the shared rerun) waits for `contact-group-ids-stored.md`. Results: `F:\GitHub	ouch_projectsigure_review_2026-10-05\depth_force_investigation_2026-11-03\contact_depth_comparison\README.md`
+**Status:** Approved by Basil 2026-11-03 for automatic implementation and rerun, with no review stops. Phases 1 to 3 done on this branch; Phase 4 (the shared rerun) waits for `contact-group-ids-stored.md`. Results: `<review_dir>\depth_force_investigation_2026-11-03\contact_depth_comparison\README.md`
 **Base Branch:** `feature/contact-features-1khz` (verify first, see "Which code made the data")
 **Branch:** `feature/contact-depth-fixed-direction`
 **Refines:** `docs/development/plans/pending/hand-side-contact-detection.md` (2026-03-11, never built). Read it; it holds the earlier reasoning and code sketch. Its ray from each hand vertex does not apply here: this plan uses one value per forearm vertex.
@@ -64,7 +64,7 @@ A point inside a finger cannot be further from the finger's surface than its hal
 |---|---|---|---|---|---|---|---|
 | Depth reported, mm | 2.4 | 4.5 | 5.5 | 5.9 | 6.4 | 6.7 | 7.0 |
 
-Past about 5 mm, 1 mm more of hand reads about 0.2 mm on a fingertip and 0.07 mm on a whole hand. Half of fingertip frames are past 5 mm. Sources are under `F:\GitHub\touch_projects\figure_review_2026-10-05\depth_force_investigation_2026-11-03\`: `README.md` and `tables\frames_depth_vs_pen.csv`, `transfer_curve.csv`, `transfer_slope_at_deepest_frame.csv`. "Hand model past the scan" there comes from the prototype `code\s09_hand_penetration.py`, so it is not an independent reference.
+Past about 5 mm, 1 mm more of hand reads about 0.2 mm on a fingertip and 0.07 mm on a whole hand. Half of fingertip frames are past 5 mm. Sources are under `<review_dir>\depth_force_investigation_2026-11-03\`: `README.md` and `tables\frames_depth_vs_pen.csv`, `transfer_curve.csv`, `transfer_slope_at_deepest_frame.csv`. "Hand model past the scan" there comes from the prototype `code\s09_hand_penetration.py`, so it is not an independent reference.
 
 ## History
 
@@ -74,13 +74,13 @@ Past about 5 mm, 1 mm more of hand reads about 0.2 mm on a fingertip and 0.07 mm
 | 2025-12-01 to now | Each forearm vertex to its nearest hand surface; depth is the maximum | `8e31045`; moved into its module by `c8ba247` |
 | Plan, 2026-03-11, not built | A ray from each hand vertex along the forearm's mean outward normal; depth is the longest hit distance | `99d46c1` |
 
-Basil recalls depth applying "only vertical to the camera viewpoint", with no search for the closest vertex. A full history scan found no committed code doing that. Details: `F:\GitHub\touch_projects\figure_review_2026-10-05\depth_force_investigation_2026-11-03\depth_history_check\README.md`.
+Basil recalls depth applying "only vertical to the camera viewpoint", with no search for the closest vertex. A full history scan found no committed code doing that. Details: `<review_dir>\depth_force_investigation_2026-11-03\depth_history_check\README.md`.
 
 ## What is decided and what is not
 
 **Decided by Basil:**
 - The nearest-surface ("sphere") measure is not what depth should be. Depth should be measured along a direction.
-- The correction belongs in this repository, not the analysis repository.
+- The correction belongs in this repository.
 - Depth and contact area are always two separate dimensions.
 - Depth is one value per touched **forearm** vertex, not per hand vertex (2026-11-03).
 - The direction is the forearm scan's mean normal (2026-11-03).
@@ -105,7 +105,7 @@ Basil recalls depth applying "only vertical to the camera viewpoint", with no se
 - Force or pressure estimation: no force sensor exists. A monotonic transform of depth adds no information about force.
 - Soft-tissue deformation, or a non-rigid hand or forearm.
 - Changing how hand keyframes or hand pose are fitted. A separate finding: in ST18-01 block 14, contact area falls from 2441 to 1045 mm² and depth from 8.4 to 7.3 mm when the keyframe switches at frame 2059, under the same label. Report any similar effect you see; don't fix it.
-- Velocity, and the analysis repository's stages. The per-touch mean of depth is computed there, in `export_touch_features.py`. Do not edit that repository.
+- Velocity, and downstream analysis stages (for example the per-touch mean of depth). Downstream analyses are out of scope of this repository.
 - ST18-01 per-block forearm scans.
 
 ## What this is not expected to do
@@ -121,11 +121,11 @@ Be honest about this when reporting. On current evidence, a better depth fixes m
 - **The forearm mesh.** It is a non-watertight 2.5D surface with steep lateral drop-offs, swapped at set frames within a block. ST18-01 has one scan for all blocks. Between scans, values differ by 1.2 to 4.9 mm per session at touched places, which is larger than the label gap.
 - **Hand fit.** The hand's shape is fixed and placed by a best fit to 3 stickers. Its sticker points sit a median 5 to 7 mm from the stickers. For fingertip blocks most of the model is cut away, leaving 124 of 778 vertices, an open shell.
 - **Frame rate.** 30 Hz: fast fingertip taps have 2 or 3 contact frames.
-- **Coordinate frame.** Check which frame the meshes are in before using a camera axis. Do not assume camera z. In the analysis repository's notes, 5 of 11 forearm scans are in the camera frame; those notes concern a different meshing input, so verify for these meshes.
+- **Coordinate frame.** Check which frame the meshes are in before using a camera axis. Do not assume camera z. Earlier notes found 5 of 11 forearm scans in the camera frame; those notes concern a different meshing input, so verify for these meshes.
 
 ## Which code made the data
 
-- The data on disk comes from branch `feature/contact-features-1khz` (worktree `F:\GitHub\touch_projects\social-touch-1khz-wt`, head `f479fe6` when this was written), not the `fix/stale-forearm-reference` branch checked out in the main folder.
+- The data on disk comes from branch `feature/contact-features-1khz` (worktree `<1khz_worktree>`, head `f479fe6` when this was written), not the `fix/stale-forearm-reference` branch checked out in the main folder.
 - The run reports' `source_commit` value `e4c2649` is a hard-coded constant, not the commit that ran. Don't rely on it. Propose a fix to Basil if you confirm this; it's not part of this plan otherwise.
 - Replaying `signed_contact_depth_mm` on `handmodel_motion.npz` reproduced stored depth with median error 0 on 527 touches.
 
@@ -136,12 +136,12 @@ Confirm all of this before branching, and state the base you intend to use to Ba
 ## Implementation Plan
 
 ### Phase 0: Show your understanding, then stop (closed 2026-11-03)
-**Closed by Basil.** He chose the definition above from the page, and further changes to the page were dropped. The page's other open decisions were not answered; those still relevant are under "Not decided". The page stands as last built, unreviewed by a final cold read, so verify any number taken from it: `F:\GitHub\touch_projects\figure_review_2026-10-05\depth_force_investigation_2026-11-03\contact_depth_plan_understanding\contact_depth_plan_understanding.html`. Its rays start at hand vertices, so it does not show this plan's calculation. Do not do the steps below again.
+**Closed by Basil.** He chose the definition above from the page, and further changes to the page were dropped. The page's other open decisions were not answered; those still relevant are under "Not decided". The page stands as last built, unreviewed by a final cold read, so verify any number taken from it: `<review_dir>\depth_force_investigation_2026-11-03\contact_depth_plan_understanding\contact_depth_plan_understanding.html`. Its rays start at hand vertices, so it does not show this plan's calculation. Do not do the steps below again.
 
 **Goal:** Basil sees what you understood, in pictures, and corrects it before anything is built.
 
 - [ ] Read this plan, the 2026-03 plan, `contact_depth_field.py`, `objects_interaction_processor.py`, the two knowledge-base notes and the investigation's `README.md`.
-- [ ] Invoke the `explain-visually` skill. Follow it fully: a subagent builds the page, a fresh subagent does the cold read, and the main session opens it once. Put the page in `F:\GitHub\touch_projects\figure_review_2026-10-05\depth_force_investigation_2026-11-03\contact_depth_plan_understanding\`, not in this repository.
+- [ ] Invoke the `explain-visually` skill. Follow it fully: a subagent builds the page, a fresh subagent does the cold read, and the main session opens it once. Put the page in `<review_dir>\depth_force_investigation_2026-11-03\contact_depth_plan_understanding\`, not in this repository.
 - [ ] The page must show, using real frames where possible:
   - A side view of the current calculation and why it flattens.
   - A side view of what each candidate direction would measure on the same frame, including a whole-hand frame and a ray that misses.
@@ -167,7 +167,7 @@ Confirm all of this before branching, and state the base you intend to use to Ba
 ### Phase 2: Comparison, with no pipeline output touched
 **Goal:** numbers and pictures for Basil to review the chosen definition.
 
-- [ ] Run on stored `handmodel_motion.npz` and forearm meshes, across all 11 sessions, or a named subset if it would take over about an hour. Write only under `F:\GitHub\touch_projects\figure_review_2026-10-05\depth_force_investigation_2026-11-03\contact_depth_comparison\`.
+- [ ] Run on stored `handmodel_motion.npz` and forearm meshes, across all 11 sessions, or a named subset if it would take over about an hour. Write only under `<review_dir>\depth_force_investigation_2026-11-03\contact_depth_comparison\`.
 - [ ] Controlled push test on real meshes: move the hand by known amounts along the direction and report the reading against the push, for fingertip and whole hand. This checks the code only: a push along the reading's own direction gives slope 1 by construction, so it can't show the definition is physically right.
 - [ ] Sampling check: compare each frame's largest forearm-vertex depth against the grid result from `interference()` and the hand-vertex directional reading on the same frames, and explain any gap.
 - [ ] Against current depth: reading per frame by hand type; share of lines with no valid hit; outliers per neuron × contact type (the prototype's 2 problem cases must be reported by name); touch-to-touch spread in the same trial; rank agreement with current depth.
@@ -189,11 +189,11 @@ Confirm all of this before branching, and state the base you intend to use to Ba
 **Dependencies:** Phase 2's code check.
 
 ### Phase 4: Rerun and handover
-**Goal:** new columns on disk, and what the analysis repository needs to know.
+**Goal:** new columns on disk, and what downstream consumers need to know.
 
 - [ ] Rerun only after both this plan and `contact-group-ids-stored.md` are implemented: one rerun, not two. Basil approved the rerun on 2026-11-03.
 - [ ] Before the rerun, copy every existing output file the rerun can overwrite to a backup folder outside the repository, with a manifest of sizes and hashes and a rollback command. Verify the copy before starting. Existing outputs may be rewritten only with this backup in place.
-- [ ] Verify on all sessions that `contact_depth` is unchanged. Hand over: the new column's name, its definition, the sessions run, and the commit. The analysis repository then rebuilds its boxes, perimeters and curves, which takes about 1 to 1.5 hours; that isn't part of this plan.
+- [ ] Verify on all sessions that `contact_depth` is unchanged. Hand over: the new column's name, its definition, the sessions run, and the commit. Downstream rebuilds are not part of this plan.
 - [ ] Update `docs/development/knowledge-base/note-somatosensory-units-and-calculations.md` with the definition and why it changed. Mark the 2026-03 plan as superseded or keep it for its area work, as Basil decides.
 
 **Dependencies:** Phase 3.

@@ -22,6 +22,7 @@ from preprocessing.stickers_analysis import (
     
     EllipseFitViewGUI
 )
+import utils.path_tools as path_tools
 
 
 def fit_ellipse_on_frame(binary_frame: np.ndarray) -> Optional[Dict]:
@@ -159,8 +160,9 @@ def view_ellipse_tracking(
 
 # --- Example Usage ---
 if __name__ == '__main__':
-    video_path = Path('F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled/2_processed/kinect/2022-06-15_ST14-01/block-order-07/handstickers/2022-06-15_ST14-01_semicontrolled_block-order07_kinect_handstickers_corrmap.mp4')
-    md_path = Path('F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled/2_processed/kinect/2022-06-15_ST14-01/block-order-07/handstickers/2022-06-15_ST14-01_semicontrolled_block-order07_kinect_handstickers_colorspace_metadata.json')
-    tracking_ellipses_path = Path('F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled/2_processed/kinect/2022-06-15_ST14-01/block-order-07/handstickers/2022-06-15_ST14-01_semicontrolled_block-order07_kinect_handstickers_ellipses.csv')
+    data_root = path_tools.get_project_data_root()
+    video_path = Path(data_root, '2_processed/kinect/2022-06-15_ST14-01/block-order-07/handstickers/2022-06-15_ST14-01_semicontrolled_block-order07_kinect_handstickers_corrmap.mp4')
+    md_path = Path(data_root, '2_processed/kinect/2022-06-15_ST14-01/block-order-07/handstickers/2022-06-15_ST14-01_semicontrolled_block-order07_kinect_handstickers_colorspace_metadata.json')
+    tracking_ellipses_path = Path(data_root, '2_processed/kinect/2022-06-15_ST14-01/block-order-07/handstickers/2022-06-15_ST14-01_semicontrolled_block-order07_kinect_handstickers_ellipses.csv')
     view_ellipse_tracking(video_path, md_path, tracking_ellipses_path)
     

@@ -167,4 +167,4 @@ Plans to move (all from `docs/development/plans/active/` → `docs/development/p
 
 ## References
 
-- Analysis: `C:\Users\basil\.claude\plans\analyse-all-active-plans-eager-pizza.md`
+- Analysis: `<home>/.claude/plans/analyse-all-active-plans-eager-pizza.md`

@@ -395,4 +395,4 @@ Re-running the renamed task regenerates outputs deterministically.
 - Related plan (initial NPZ export, shipped): `docs/development/plans/active/population-rf-vertex-data-export.md`
 - Source-of-truth dataclass: `code/src/analysis/receptive_field_mapping/metrics/rf_inflection_boundary.py::InflectionBoundary`
 - SLIM UV cache loader: `code/src/analysis/receptive_field_mapping/surface/forearm_slim_uv.py::load_slim_uv_cache`
-- Conversation scratch plan (research notes): `C:\Users\basil\.claude\plans\analyse-the-visualise-population-hazy-phoenix.md`
+- Conversation scratch plan (research notes): `<home>/.claude/plans/analyse-the-visualise-population-hazy-phoenix.md`

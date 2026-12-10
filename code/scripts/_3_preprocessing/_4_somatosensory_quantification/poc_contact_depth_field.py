@@ -89,6 +89,7 @@ from preprocessing.motion_analysis.tactile_quantification.model.contact_depth_fi
     signed_contact_depth_mm,
     validate_pose_transform,
 )
+import utils.path_tools as path_tools
 
 __all__ = [
     "ContactDepthFieldSeries",
@@ -843,10 +844,11 @@ def run_contact_depth_field_poc(
 
 
 if __name__ == "__main__":
+    data_root = path_tools.get_project_data_root()
     # ---------------------------------------------------------------------
     # Configuration — the one recording this proof of concept runs on.
     # ---------------------------------------------------------------------
-    dataset_path = r"F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/02_data/semi-controlled/"
+    dataset_path = str(data_root) + "/"
     session_id = "2022-06-15_ST14-01"
     block = "block-order-01"
     video_stem = "2022-06-15_ST14-01_semicontrolled_block-order01_kinect"

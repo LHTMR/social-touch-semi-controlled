@@ -123,7 +123,7 @@ All 11 sessions and 99 blocks passed `verify_final.py` with 0 failures. Every st
 ## Out of scope
 
 - Adding the new stage to the postprocessing viewers' stage lists (Decision Q).
-- Comparing against, or replacing, the analysis repository's cubic `limit_area='inside'` 1 kHz interpolation (separate repository).
+- Comparing against, or replacing, any downstream cubic `limit_area='inside'` 1 kHz interpolation (downstream analyses are out of scope of this repository).
 - A shaded-mesh PyVista renderer. Haonan's OpenCV projection renderer is extended instead.
 - Haonan's other scripts. `interpolate_test.py`, `inspect_rf_centered.py` and `plot_contact_depth_field.py` are not imported; the last one was "as received" from a third party and is not his work.
 
@@ -252,7 +252,7 @@ Basil gave standing authorisation on 2026-09-23. The orchestrator logged 57 deci
 
 ### Open questions for Basil
 
-1. **(18)** Does the analysis repository need the interpolated points in the CSV? If yes, switch to option (c): a points column in the CSV, without depths.
+1. **(18)** Do downstream consumers need the interpolated points in the CSV? If yes, switch to option (c): a points column in the CSV, without depths.
 2. **(49)** Did "max speed" mean 24 cm/s only? Four sessions peak at 18 or 9 cm/s. Switching is a one-line YAML change (~1 h render).
 3. **(54)** Should two adjacent touches with continuous contact be bridged? This is one config switch.
 4. **(33)** Should the depth colour range be clipped at the 99th percentile? ST16-05 whole-hand blocks reach 20–25 mm, so most contacts render dark.
@@ -281,7 +281,7 @@ Also flagged for a look, with no decision needed: the ST16-05 reference "forearm
   - The pre-existing emoji/cp1252 crash at import in `point_cloud_visualizer.py` when stdout is not UTF-8. Runs used `PYTHONIOENCODING=utf-8`; it is not fixed here.
   - The batch runner's `Failed to load config` path still logs and drops a config silently (outside Decision O).
 - **Data on disk.** The stage outputs of the 11 sessions live under the data root, not in git. The block and session parquets alone are 19.5 GB (9.75 + 9.79), plus the CSV and sidecar copies. See the plan's Rollback Plan for how to undo them.
-- **Collaborator note not in this PR.** `docs/for-collaborators/contact-interpolation-outputs.md` (with `contact-depth-field-parquet.md` and `examples/`) is intentionally untracked. It describes these outputs for the analysis repository's users and is shared separately.
+- **Collaborator note not in this PR.** `docs/for-collaborators/contact-interpolation-outputs.md` (with `contact-depth-field-parquet.md` and `examples/`) is intentionally untracked. It describes these outputs for downstream users and is shared separately.
 
 ---
 

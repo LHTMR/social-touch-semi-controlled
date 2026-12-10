@@ -44,7 +44,7 @@ no caller did: the Neural+Kinect viewer sees exactly one space.  This viewer
 sees four across six stages, so this module is the first caller that actually
 refuses.  A field drawn in the wrong space would land the patch somewhere
 plausible-looking and wrong — a defect that first surfaces as a wrong scientific
-result, downstream, in another repository.  Fail fast instead.
+result in downstream analyses.  Fail fast instead.
 
 Four stages accept two spaces, and it is not a widening
 ------------------------------------------------------

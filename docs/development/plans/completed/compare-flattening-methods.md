@@ -239,7 +239,7 @@ None. The plan explicitly excludes pipeline wiring.
 Trivial: this plan adds **exactly one file** (`code/scripts/compare_flattening_methods.py`) plus an append-only edit to one knowledge-base note.
 
 1. **Before merge:** delete `code/scripts/compare_flattening_methods.py`. No callers exist; pipeline unaffected.
-2. **Data considerations:** none — script only writes PNGs and CSVs to the OneDrive data directory next to the input PLYs. Deleting them has no pipeline side-effect.
+2. **Data considerations:** none — script only writes PNGs and CSVs to the data directory next to the input PLYs. Deleting them has no pipeline side-effect.
 3. **Rollback procedure:** `git revert <feature-commit>` on the merge commit.
 
 ---

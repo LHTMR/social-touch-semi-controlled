@@ -17,7 +17,7 @@ A Python application to run semi-controlled social touch experiments for microne
 
 ## 🧭 Repository Scope
 
-**This repository ends at the postprocessing stage.** Nothing under `code/` may import from an analysis-stage package. Downstream analysis — touch analytics and receptive-field mapping — lives in the separate repository `social-touch-semi-controlled-analysis`.
+**This repository ends at the postprocessing stage.** Nothing under `code/` may import from an analysis-stage package. Downstream analyses — touch analytics and receptive-field mapping — are out of scope of this repository.
 
 Audit the boundary before opening a pull request:
 
@@ -27,7 +27,7 @@ grep -rn "from analysis\|import analysis" code/    # expected: zero hits
 
 > **Note**: The rule is about analysis **stages**, not receptive-field **concepts**. `code/src/postprocessing/receptive_field/rf_clustering.py` is deliberate, not a leftover — the postprocessing task `center_on_receptive_field` computes a receptive-field center to define its output coordinate origin. Do not remove it in the name of this rule.
 
-See [docs/changelogs/remove-analysis-package.md](docs/changelogs/remove-analysis-package.md) for the full story.
+See [docs/changelogs/remove-analysis-package.md](docs/changelogs/remove-analysis-package.md) for how the analysis stages were removed.
 
 -----
 
@@ -85,6 +85,20 @@ pip install -e .
 ```
 
 > **Note**: Editable mode (`-e`) allows you to make changes to the source code, and the changes will be reflected immediately without needing to reinstall the package.
+
+### 4\. Point the Code at Your Data Folder
+
+The scripts read the project data root (the `semi-controlled` data folder) from your machine's settings, never from the code. Do one of the following:
+
+```bash
+# Either: copy the template and set project_data_root in it (the copy is git-ignored)
+cp configs/local_paths.example.yaml configs/local_paths.yaml
+
+# Or: set an environment variable, which takes precedence over the file
+conda env config vars set SOCIAL_TOUCH_DATA_ROOT=<data_root> -n social-touch-env
+```
+
+If neither is set, scripts stop with a message saying what to configure.
 
 -----
 

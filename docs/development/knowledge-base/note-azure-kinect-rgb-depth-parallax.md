@@ -39,9 +39,9 @@ depth gradient.
 
 Two measurement campaigns with `KinectRgbDepthViewer`:
 
-- **Phase 1** (3 CSVs under `F:/_tmp/kinect-measurement-offsets/phase-1/`):
+- **Phase 1** (3 CSVs under `<scratch_dir>/kinect-measurement-offsets/phase-1/`):
   single-click measurements on multiple sessions to scope the offset.
-- **Phase 2** (5 CSVs under `F:/_tmp/kinect-measurement-offsets/phase-2/`):
+- **Phase 2** (5 CSVs under `<scratch_dir>/kinect-measurement-offsets/phase-2/`):
   median-of-5-clicks per feature with a 5×5 depth-gradient
   `near_edge` flag, restricted to operator-judged "flat" body regions
   (forearm, palm; `near_edge=False` on 24/27 rows).
@@ -124,7 +124,7 @@ Pooled across 8 CSVs (Phase-1 + Phase-2), n = 35 measurements in the
 | Δu sign-consistency | **97 %** (modal sign = +) |
 | Rows with `near_edge=True` | 3 / 35 |
 
-Plot: `F:/_tmp/kinect-measurement-offsets/aggregate_near_field.png`
+Plot: `<scratch_dir>/kinect-measurement-offsets/aggregate_near_field.png`
 (top: |Δ| histogram with median + IQR + worst overlaid; bottom:
 Δu vs u_rgb, colour = v_rgb).
 
@@ -215,9 +215,9 @@ When introducing or reviewing code that reads
 |----------|----------|
 | Parent plan (audit) | `docs/development/plans/completed/kinect-rgb-depth-registration-audit.md` |
 | Direct plan (this band) | `docs/development/plans/completed/kinect-rgb-depth-parallax-tolerance-band.md` |
-| Measurement CSVs (Phase 1) | `F:/_tmp/kinect-measurement-offsets/phase-1/` |
-| Measurement CSVs (Phase 2) | `F:/_tmp/kinect-measurement-offsets/phase-2/` |
-| Aggregation plot | `F:/_tmp/kinect-measurement-offsets/aggregate_near_field.png` |
+| Measurement CSVs (Phase 1) | `<scratch_dir>/kinect-measurement-offsets/phase-1/` |
+| Measurement CSVs (Phase 2) | `<scratch_dir>/kinect-measurement-offsets/phase-2/` |
+| Aggregation plot | `<scratch_dir>/kinect-measurement-offsets/aggregate_near_field.png` |
 | Aggregation script | `code/scripts/_3_preprocessing/_0_kinect_diagnostics/analyse_rgb_depth_offset_dataset.py` |
 | Audit viewer | `code/src/preprocessing/common/gui/kinect_rgb_depth_viewer.py` |
 | Audit viewer launcher | `code/scripts/_3_preprocessing/_0_kinect_diagnostics/audit_rgb_depth_registration.py` |

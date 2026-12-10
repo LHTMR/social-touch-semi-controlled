@@ -300,7 +300,7 @@ count_category_by:                       # tuning_feature -> designed-metadata c
 
 ## References
 
-- Scratch design: `C:\Users\basil\.claude\plans\analyse-the-analysis-process-warm-deer.md`
+- Scratch design: `<home>/.claude/plans/analyse-the-analysis-process-warm-deer.md`
 - Prior task plan: `docs/development/plans/completed/stimulus-iff-tuning-curves.md`
 - Designed-level columns: `code/src/analysis/touch_analytics/preparation/interpolation.py:55-58`
 - Tercile convention (not used here, for context): `code/src/analysis/touch_analytics/touch_config.py`
