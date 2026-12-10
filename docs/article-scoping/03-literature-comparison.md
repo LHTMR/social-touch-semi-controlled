@@ -4,11 +4,12 @@ Comparison data from the existing literature on tactile afferent RF mapping
 and stimulus-response tuning, organized for direct comparison with the
 pipeline output data.
 
-**See also:**
-- [RF Classification](references/classification-receptive-field.md) —
+**See also** (the reference papers and these notes are kept locally, not in
+the repository):
+- RF Classification (`references/classification-receptive-field.md`) —
   species-tagged classification of all references by whether they report
   receptive field data
-- [Stimulus-Tuning Classification](references/classification-stimulus-tuning.md) —
+- Stimulus-Tuning Classification (`references/classification-stimulus-tuning.md`) —
   classification by stimulus domain (velocity, temperature, contact area,
   gesture, force, pleasantness) with a cross-reference summary matrix
 

@@ -252,6 +252,8 @@ A complete article-scoping framework was added with 6 chapters and supporting ma
 
 ### Literature References (`docs/article-scoping/references/`)
 
+The reference papers and notes below are kept locally, not in the repository.
+
 - 15+ PDFs of key publications (Johansson and Vallbo 1979/1980/1983, Vallbo et al 1995/1999, Ackerley et al 2014, Loken et al 2009, Bai et al 2015, Kuehn et al 2019, Xu et al 2025, and others)
 - `SUMMARY.md` -- comprehensive literature reference summary
 - `classification-receptive-field.md` and `classification-receptive-field-extended.md` -- RF classification frameworks
