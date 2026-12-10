@@ -54,7 +54,6 @@ from preprocessing.forearm_extraction import (
 
 from postprocessing.gui import (
     PostprocessedSceneViewer,
-    BeforeAfterStepViewer,
     ForearmStageInspector,
     PostprocessingStageViewer,
     StagePaths,
@@ -176,76 +175,6 @@ def _resolve_deduped_forearm(config: KinectConfig) -> Optional[Path]:
         return None
     plies = sorted(deduped_dir.glob("*.ply"))
     return plies[0] if plies else None
-
-
-def resolve_before_after_paths(config: KinectConfig) -> List[Dict]:
-    """Return a list of step descriptors for the 4 postprocessing steps.
-
-    Each descriptor is a dict with keys:
-        step_label    : str
-        before_csv    : Path
-        after_csv     : Path
-        before_forearm: Optional[Union[Path, Open3D PointCloud]]
-        after_forearm : Optional[Union[Path, Open3D PointCloud]]
-
-    Returns an empty list when config.session_merged_output_dir is None.
-    """
-    if config.session_merged_output_dir is None:
-        return []
-
-    base = config.session_merged_output_dir
-    session_id = config.session_id
-    block_id = config.block_id
-
-    raw_name = f"{session_id}_semicontrolled_{block_id}_merged_data.csv"
-    pca_name = f"{session_id}_semicontrolled_{block_id}_merged_data_pca-xyz.csv"
-    forearm_ply_name = f"{session_id}_forearm.ply"
-
-    forearm_pca_dir = base / "forearm_pca_calibrated"
-    forearm_rf_dir = base / "forearm_rf_centered"
-
-    # Forearms for steps 1 and 2 require loading from the preprocessing outputs.
-    per_video_forearm = _load_per_video_forearm(config)   # Open3D PointCloud or None
-    unified_forearm_ply = _load_unified_forearm(config)   # Path or None
-    deduped_forearm = _resolve_deduped_forearm(config)    # Path or None
-
-    return [
-        {
-            "step_label": "Step 0: ICP Registration",
-            "before_csv": base / "blocks_merged" / raw_name,
-            "after_csv": base / "blocks_registered" / raw_name,
-            "before_forearm": per_video_forearm,
-            "after_forearm": unified_forearm_ply,
-        },
-        {
-            "step_label": "Step 1: XY Deduplication",
-            "before_csv": base / "blocks_registered" / raw_name,
-            "after_csv": base / "blocks_deduped" / raw_name,
-            "before_forearm": unified_forearm_ply,
-            "after_forearm": deduped_forearm or unified_forearm_ply,
-        },
-        {
-            "step_label": "Step 2: Contact Projection",
-            "before_csv": base / "blocks_deduped" / raw_name,
-            "after_csv": base / "blocks_projected" / raw_name,
-            "before_forearm": deduped_forearm or unified_forearm_ply,
-            "after_forearm": deduped_forearm or unified_forearm_ply,
-        },
-        {
-            "step_label": "Step 3: PCA Calibration",
-            "before_csv": base / "blocks_projected" / raw_name,
-            "after_csv": base / "blocks_pca_calibrated" / pca_name,
-            "before_forearm": deduped_forearm or unified_forearm_ply,
-            "after_forearm": forearm_pca_dir / forearm_ply_name,
-        },
-        {
-            "step_label": "Step 4: RF Centering",
-            "before_csv": base / "blocks_pca_calibrated" / pca_name,
-            "after_csv": base / "blocks_rf_centered" / pca_name,
-            "before_forearm": forearm_pca_dir / forearm_ply_name,
-            "after_forearm": forearm_rf_dir / forearm_ply_name,
-        },
-    ]
 
 
 def _resolve_source_forearm(config: KinectConfig) -> Optional[Path]:
@@ -627,53 +556,6 @@ def run_single_session_pipeline_advanced(
     dag_handler.mark_completed(task_name)
 
 
-def run_single_session_pipeline_before_after(
-    config: KinectConfig,
-    dag_handler: DagConfigHandler,
-) -> None:
-    """Launch BeforeAfterStepViewer for each postprocessing step of one block."""
-    task_name = "view_before_after_steps"
-    if not dag_handler.can_run(task_name):
-        return
-
-    steps = resolve_before_after_paths(config)
-    block_name = config.source_video.name
-
-    for step in steps:
-        before_csv: Path = step["before_csv"]
-        after_csv: Path = step["after_csv"]
-        step_label: str = step["step_label"]
-
-        if not before_csv.exists():
-            print(f"[{block_name}] {step_label}: missing before CSV {before_csv} — skipping.")
-            continue
-        if not after_csv.exists():
-            print(f"[{block_name}] {step_label}: missing after CSV {after_csv} — skipping.")
-            continue
-
-        print(f"[{block_name}] Launching BeforeAfterStepViewer for {step_label}...")
-        app = QApplication.instance() or QApplication(sys.argv)
-
-        viewer = BeforeAfterStepViewer(
-            before_csv_path=before_csv,
-            after_csv_path=after_csv,
-            before_forearm=step["before_forearm"],
-            after_forearm=step["after_forearm"],
-            step_label=step_label,
-            recording_name=config.source_video.stem,
-        )
-        viewer.show()
-        app.exec_()
-        # Pump the event loop twice: first pass processes deferred deletions
-        # (VTK render window Finalize calls from closeEvent), second pass
-        # flushes any events those deletions may have posted.  This ensures
-        # the OpenGL context is fully released before the next viewer opens.
-        QCoreApplication.processEvents()
-        QCoreApplication.processEvents()
-
-    dag_handler.mark_completed(task_name)
-
-
 # ---------------------------------------------------------------------------
 # Session-level viewers
 # ---------------------------------------------------------------------------
@@ -788,7 +670,6 @@ def run_batch_sequentially(
         dag_handler_instance = dag_handler_template.copy()
         run_single_session_pipeline(config, dag_handler_instance)
         run_single_session_pipeline_advanced(config, dag_handler_instance)
-        run_single_session_pipeline_before_after(config, dag_handler_instance)
 
     print("All postprocessed viewer sessions completed.")
 

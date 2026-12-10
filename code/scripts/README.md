@@ -18,7 +18,6 @@ DAG config in `configs/`:
 | `postprocess_workflow_kinect_auto.py` | Stage 5: postprocessing (receptive fields, XYZ references) |
 | `merging_pipeline_neuron_to_kinect_auto.py` | Stage 4: merge neural and Kinect data |
 | `view_merged_neural_kinect.py` | Viewer: 3D visualisation of merged neural + Kinect recordings |
-| `contact_depth_comparison_viewer.py` | Viewer: old and new contact depth side by side, on stored preprocessing outputs (`--session`, `--block`, `--frame`) |
 
 ## Numbered subdirectory convention
 
