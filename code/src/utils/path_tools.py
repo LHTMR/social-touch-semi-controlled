@@ -1,11 +1,9 @@
 import glob
 import os
 import re
-import socket
 import tkinter as tk
 from tkinter import filedialog
 from pathlib import Path
-import json
 
 
 def winapi_path(dos_path, encoding=None):
@@ -55,144 +53,69 @@ def find_files_in_directory(dir_path, ending=r'.csv$'):
     return files_abs, files
 
 
-def get_project_data_root():
+DATA_ROOT_ENV_VAR = "SOCIAL_TOUCH_DATA_ROOT"
+"""Environment variable that, when set, gives the project data root."""
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+LOCAL_PATHS_FILE = REPO_ROOT / "configs" / "local_paths.yaml"
+"""Git-ignored, per-machine file holding ``project_data_root``.
+
+``configs/local_paths.example.yaml`` is the tracked template to copy from.
+"""
+
+LOCAL_PATHS_DATA_ROOT_KEY = "project_data_root"
+
+
+def _data_root_from_local_file(local_paths_file: Path) -> Path:
+    import yaml
+
+    with open(local_paths_file, "r", encoding="utf-8") as f:
+        content = yaml.safe_load(f)
+    if not isinstance(content, dict) or not content.get(LOCAL_PATHS_DATA_ROOT_KEY):
+        raise ValueError(
+            f"{local_paths_file} must define a non-empty "
+            f"'{LOCAL_PATHS_DATA_ROOT_KEY}' key. See "
+            f"configs/local_paths.example.yaml."
+        )
+    return Path(str(content[LOCAL_PATHS_DATA_ROOT_KEY])).expanduser()
+
+
+def get_project_data_root(local_paths_file: Path = LOCAL_PATHS_FILE) -> Path:
+    """Return the project data root (the ``semi-controlled`` data folder).
+
+    Resolution order:
+
+    1. the ``SOCIAL_TOUCH_DATA_ROOT`` environment variable, when set and not empty;
+    2. the ``project_data_root`` key of ``configs/local_paths.yaml``
+       (git-ignored; copy ``configs/local_paths.example.yaml`` to create it).
+
+    Raises:
+        RuntimeError: neither the variable nor the local file is configured.
+        ValueError: the local file exists but has no ``project_data_root``.
+        FileNotFoundError: the configured path is not an existing directory.
     """
-    Determines the project data root directory.
-
-    First, it tries to find the directory automatically. If that fails or the
-    directory doesn't exist, it opens a GUI dialog for the user to select it.
-    The dialog window is forced to appear on top of all other windows.
-
-    The selected path is saved in a configuration file and used as the default
-    path for the next time the function is called.
-
-    Returns:
-        Path: The path to the project_data_root directory.
-        None: If the user cancels the directory selection.
-    """
-    config_file = "semi_controlled_project_data_config.json"
-   
-    # Load the saved path from the configuration file if it exists
-    default_path = None
-    if os.path.exists(config_file):
-        with open(config_file, "r") as f:
-            try:
-                config = json.load(f)
-                default_path = config.get("project_data_root")
-            except json.JSONDecodeError:
-                pass
- 
-    try:
-        # Attempt to find the path automatically as before
-        base_path = Path(get_database_path())
-        project_data_root = base_path / "semi-controlled"
-        if project_data_root.is_dir():
-            print(f"✅ Project DATA root automatically identified at: {project_data_root.resolve()}")
-            return project_data_root
-    except FileNotFoundError:
-        # This case is hit if get_database_path() fails. We'll pass
-        # and let the GUI handler take over.
-        pass
-
-    # If automatic detection fails or the directory doesn't exist, prompt the user
-    print("⚠️ Project DATA root not found automatically.")
-    print("Please select your 'semi-controlled' data folder using the dialog window.")
-
-    # Set up the Tkinter root window
-    root = tk.Tk()
-    
-    # --- MODIFICATION START ---
-    # Force the window to the front
-    root.attributes('-topmost', True)
-    # --- MODIFICATION END ---
-    
-    # Hide the main Tkinter window
-    root.withdraw()
-
-    # Open the directory selection dialog with the default path if available
-    selected_path = filedialog.askdirectory(
-        title="Please Select the Project Data Folder",
-        initialdir=default_path if default_path else "/"
-    )
-
-    # Destroy the root window to free up resources
-    root.destroy()
-
-    if not selected_path:  # Handles the case where the user closes the dialog
-        print("❌ No folder selected. Exiting program.")
-        return None
-
-    project_data_root = Path(selected_path)
-    print(f"👍 Project DATA root set by user to: {project_data_root.resolve()}")
-
-  # Save the selected path to the configuration file
-    with open(config_file, "w") as f:
-        json.dump({"project_data_root": str(project_data_root)}, f)
-
-    return project_data_root
-
-
-
-def get_onedrive_path_abs():
-    # path to onedrive root folder
-    if socket.gethostname() == "basil":
-        # onedrive_path_abs = os.path.join('F:\\', 'OneDrive - Linköpings universitet', '_Teams')
-        # use of a symbolic link now to avoid dealing with special characters
-        onedrive_path_abs = os.path.join('F:\\', 'liu-onedrive-nospecial-carac', '_Teams')
+    env_value = os.environ.get(DATA_ROOT_ENV_VAR, "").strip()
+    if env_value:
+        project_data_root = Path(env_value).expanduser()
+        source = f"environment variable {DATA_ROOT_ENV_VAR}"
+    elif local_paths_file.is_file():
+        project_data_root = _data_root_from_local_file(local_paths_file)
+        source = str(local_paths_file)
     else:
-        onedrive_path_abs = os.path.join('C:\\Users\\basdu83', 'OneDrive - Linköpings universitet', '_Teams')
-    return onedrive_path_abs
+        raise RuntimeError(
+            "Project data root is not configured. Either set the environment "
+            f"variable {DATA_ROOT_ENV_VAR} to the 'semi-controlled' data folder, "
+            f"or copy configs/local_paths.example.yaml to {local_paths_file} "
+            f"and set '{LOCAL_PATHS_DATA_ROOT_KEY}' in it."
+        )
 
-
-def get_team_path_abs(cloud_location="Teams"):
-    # path to onedrive root folder
-    onedrive_path_abs = get_onedrive_path_abs()
-
-    # path to database root folder
-    if cloud_location == "Teams":
-        team_path = "Social touch Kinect MNG"
-    elif cloud_location == "Sarah repository":  # Sarah's shared folder
-        team_path = os.path.join('touch comm MNG Kinect', 'basil_tmp')
-
-    return os.path.join(onedrive_path_abs, team_path)
-
-
-def get_database_path(cloud_location="Teams"):
-    # path to database root folder
-    team_path_abs = get_team_path_abs(cloud_location=cloud_location)
-    return os.path.join(team_path_abs, '02_data')
-
-
-def get_metadata_path(cloud_location="Teams"):
-    # path to database root folder
-    team_path_abs = get_team_path_abs(cloud_location=cloud_location)
-    return os.path.join(team_path_abs, '03_metadata')
-
-
-def get_result_path(cloud_location="Teams"):
-    # path to database root folder
-    team_path_abs = get_team_path_abs(cloud_location=cloud_location)
-    return os.path.join(team_path_abs, '02_data/figures')
-
-
-def get_path_abs(input_dir, output_dir):
-    input_dir_abs = get_path_abs_base(input_dir)
-    output_dir_abs = get_path_abs_base(output_dir)
-    return input_dir_abs, output_dir_abs
-
-
-def get_path_abs_base(mid_dir):
-    # path to database root folder
-    data_dir_base = get_database_path()
-
-    # destination
-    dir_abs = os.path.join(data_dir_base, mid_dir)
-    # target the current experiment, postprocessing and datatype
-    dir_abs = os.path.join(dir_abs,
-                           'semi-controlled',
-                           'contact_and_neural',
-                           'new_axes_3Dposition')  # 'new_axes_3Dposition' or 'new_axes'
-    return dir_abs
+    if not project_data_root.is_dir():
+        raise FileNotFoundError(
+            f"Project data root '{project_data_root}' (from {source}) is not an "
+            "existing directory."
+        )
+    print(f"Project DATA root: {project_data_root} (from {source})")
+    return project_data_root
 
 
 def select_files_processed_data(input_dir, mode="manual"):

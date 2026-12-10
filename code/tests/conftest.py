@@ -44,6 +44,21 @@ _stub_package("preprocessing.stickers_analysis")
 # model and data-access sub-packages can still be imported directly.
 _stub_package("preprocessing.forearm_extraction")
 
+# registration/__init__.py imports open3d (forearm_registrator) and
+# open3d.visualization.gui / PyQt5 (registration_workbench).  Stubbing it too
+# lets pure leaves such as registration.csv_spatial_transformer — numpy, pandas
+# and re only — be imported without a geometry engine or a GUI toolkit, which
+# is what keeps postprocessing.depth_field_stage_io testable.  Nothing imports
+# the subpackage root except forearm_extraction/__init__.py, itself stubbed.
+_stub_package("preprocessing.forearm_extraction.registration")
+
+# motion_analysis/__init__.py is a facade that eagerly imports the hand-tracking
+# managers, the tactile-quantification controller and the GUI layer (PyQt5,
+# open3d.visualization, the HaMeR client).  Stub the root so leaf modules such as
+# tactile_quantification.model.contact_depth_field — which depend on nothing but
+# numpy and open3d geometry — can be imported on their own.
+_stub_package("preprocessing.motion_analysis")
+
 # utils/__init__.py eagerly imports PipelineMonitor, DagConfigHandler,
 # TaskExecutor, and signal-processing helpers that pull in openpyxl,
 # PyYAML, and other optional deps.  Stub the root so individual modules
@@ -51,3 +66,10 @@ _stub_package("preprocessing.forearm_extraction")
 _stub_package("utils")
 _stub_package("utils.pipeline")
 _stub_package("utils.pipeline.monitoring")
+
+# postprocessing/gui/__init__.py imports the four PyQt5 + PyVista + Open3D
+# viewers.  Stub the root so the Qt-free policy leaf beside them —
+# postprocessing.gui.stage_depth_field, numpy/pandas and the parquet reader only
+# — can be imported on its own.  Keeping that leaf headlessly testable is the
+# reason it exists as a separate module rather than as methods on the widget.
+_stub_package("postprocessing.gui")

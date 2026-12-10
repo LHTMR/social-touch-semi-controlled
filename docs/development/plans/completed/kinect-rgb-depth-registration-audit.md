@@ -264,7 +264,7 @@ record it on this plan.
 - [x] 4.3 — Multiple paired-feature clicks per frame produced the
       offset measurements summarised below.
 - [x] 4.4 — Verdict section written below; CSV-based evidence under
-      `F:/_tmp/kinect-measurement-offsets/` replaces the screenshot
+      `<scratch_dir>/kinect-measurement-offsets/` replaces the screenshot
       capture.
 
 **Files Modified:**
@@ -302,7 +302,7 @@ unaccounted; idea files have been opened for each.
 
 Aggregation script:
 `code/scripts/_3_preprocessing/_0_kinect_diagnostics/analyse_rgb_depth_offset_dataset.py`.
-Plot: `F:/_tmp/kinect-measurement-offsets/aggregate_near_field.png`.
+Plot: `<scratch_dir>/kinect-measurement-offsets/aggregate_near_field.png`.
 
 ---
 

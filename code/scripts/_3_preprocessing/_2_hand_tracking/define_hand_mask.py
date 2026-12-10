@@ -8,6 +8,7 @@ from PyQt5.QtWidgets import QApplication
 # Preserving user's import structure
 from preprocessing.motion_analysis import HandMaskSelectorGUI, HandMetadataFileHandler
 from utils.should_process_task import should_process_task
+import utils.path_tools as path_tools
 
 # Configure Logging
 logger = logging.getLogger(__name__)
@@ -186,10 +187,11 @@ def define_hand_mask(
         return None
 
 if __name__ == "__main__":
+    data_root = path_tools.get_project_data_root()
     # Example Usage Configuration
-    input_meta = Path(r"F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/02_data/semi-controlled/2_processed/kinect/2022-06-17_ST16-05/block-order-01/kinematics_analysis/2022-06-17_ST16-05_semicontrolled_block-order01_kinect_handmodel_stickers_location.json")
-    models_dir = Path(r"F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/02_data/semi-controlled/handmesh_models")
-    output_meta = Path(r"F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/02_data/semi-controlled/2_processed/kinect/2022-06-17_ST16-05/block-order-01/kinematics_analysis/2022-06-17_ST16-05_semicontrolled_block-order01_kinect_handmodel_metadata.json")
+    input_meta = Path(data_root, r"2_processed/kinect/2022-06-17_ST16-05/block-order-01/kinematics_analysis/2022-06-17_ST16-05_semicontrolled_block-order01_kinect_handmodel_stickers_location.json")
+    models_dir = Path(data_root, r"handmesh_models")
+    output_meta = Path(data_root, r"2_processed/kinect/2022-06-17_ST16-05/block-order-01/kinematics_analysis/2022-06-17_ST16-05_semicontrolled_block-order01_kinect_handmodel_metadata.json")
     
     # Note: To test the 'existing output' logic, force_processing must be True if the file already exists
     # otherwise should_process_task will skip execution.

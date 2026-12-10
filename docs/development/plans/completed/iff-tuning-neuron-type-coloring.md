@@ -297,7 +297,7 @@ adjacent constraint — matplotlib must render headless via `Agg` + `savefig`
 
 ## References
 
-- Approved design scratch: `C:\Users\basil\.claude\plans\analyse-the-codebase-i-deep-rose.md`
+- Approved design scratch: `<home>/.claude/plans/analyse-the-codebase-i-deep-rose.md`
 - Reuse — xlsx parsing: `code/scripts/_4_merging/filter_merged_by_neural_quality.py::parse_neural_quality_xlsx`
 - Reuse — path resolution/fail-fast: `code/scripts/merging_pipeline_neuron_to_kinect_auto.py:167-175`
 - Color seam being replaced: `code/src/analysis/receptive_field_mapping/rendering/rf_stimulus_session_comparison_renderer.py:28-34`

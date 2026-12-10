@@ -3,15 +3,30 @@ import open3d as o3d
 from typing import Optional, Dict, Union, Tuple, Any
 from preprocessing.forearm_extraction import serialize_contact_points
 
+from dataclasses import replace
+
+from .contact_depth_field import ContactDepthFrame, signed_contact_depth_mm
+from .directional_contact_depth import (
+    REASON_SEPARATOR,
+    depth_along_direction_mm,
+    forearm_mean_normal,
+    forearm_vertices_in_line_with_hand,
+    implausible_geometry_reasons,
+    max_vertex_step_mm,
+)
+
 class ObjectsInteractionProcessor:
     """
     Processes the interaction between a static 2.5D terrain mesh and a dynamic 3D object.
-    
+
     Refactored Architecture for Non-Watertight Support:
     - Broad Phase: Axis-Aligned Bounding Box (AABB) cropping.
     - Narrow Phase: Signed Distance check using Open3D Tensor Raycasting.
       (allows interaction detection on open shells/non-manifold geometry).
     - Metric: Surface area accumulation of penetrating terrain triangles.
+
+    The geometry itself lives in ``contact_depth_field.signed_contact_depth_mm``;
+    this class orchestrates per-frame calls and owns the CSV row schema only.
     """
     def __init__(self,
                  reference_geometry: Union[o3d.geometry.TriangleMesh, o3d.geometry.PointCloud],
@@ -29,6 +44,7 @@ class ObjectsInteractionProcessor:
         self.ref_mesh: Optional[o3d.geometry.TriangleMesh] = None
         self.ref_triangle_areas: Optional[np.ndarray] = None
         self.ref_vertices: Optional[np.ndarray] = None
+        self.ref_mean_normal: Optional[np.ndarray] = None
         
         self._debug = use_debug
         
@@ -71,147 +87,166 @@ class ObjectsInteractionProcessor:
         cross_product = np.cross(v1 - v0, v2 - v0)
         self.ref_triangle_areas = 0.5 * np.linalg.norm(cross_product, axis=1)
         self.ref_vertices = vertices
+        # One direction per scan: it changes only when the scan changes.
+        self.ref_mean_normal = forearm_mean_normal(self.ref_mesh)
 
-    def _calculate_intersection_volume(self, input_mesh: o3d.geometry.TriangleMesh) -> tuple[dict, dict]:
+    def _calculate_intersection_volume(
+            self,
+            input_mesh: o3d.geometry.TriangleMesh,
+            frame_index: int,
+            time_s: float,
+            previous_hand_vertices: Optional[np.ndarray] = None,
+        ) -> tuple[dict, dict, Optional[ContactDepthFrame]]:
         """
-        Executes Broad Phase (Cropping) and Narrow Phase (Signed Distance Check).
-        
+        Summarises one frame of contact into the CSV row schema.
+
+        The geometry — AABB broad phase, signed-distance narrow phase, and the
+        contact-patch triangle mask — lives in ``contact_depth_field``.  This
+        method delegates to it and derives every scalar it reports from the
+        returned per-vertex field, so ``contact_depth`` and the field can never
+        disagree.
+
         Args:
             input_mesh: The dynamic object mesh.
-            
+            frame_index: Kinect frame index, stamped onto the returned field.
+            time_s: Frame timestamp in seconds, stamped onto the returned field.
+            previous_hand_vertices: The hand's vertices on the previous frame, for
+                the pose-jump reason; ``None`` on the first frame, which has none.
+
         Returns:
-            Tuple containing contact metrics and visualization data.
+            Tuple containing contact metrics, visualization data, and the
+            per-vertex depth field (``None`` when there is no contact).
         """
-        # 1. Broad Phase: 2.5D Projection / AABB Crop
-        # We perform an AABB crop on the Reference Terrain using the Object's bounding box.
-        # This acts as a spatial hash to limit the number of vertices we check.
-        aabb = input_mesh.get_axis_aligned_bounding_box()
-        
-        # Crop the terrain. Returns a NEW mesh containing only potentially intersecting triangles.
-        cropped_terrain = self.ref_mesh.crop(aabb)
-        
-        if len(cropped_terrain.triangles) == 0:
-            return self.empty_structure()
+        frame = signed_contact_depth_mm(
+            input_mesh,
+            self.ref_mesh,
+            frame_index=frame_index,
+            time_s=time_s,
+        )
 
-        # 2. Narrow Phase: Signed Distance Check (Watertight Independent)
-        # Instead of Occupancy (Inside/Outside volume), we use Signed Distance.
-        # Negative distance implies the point is behind the surface normal (penetration).
-        
-        # Convert dynamic object to Tensor Geometry for RaycastingScene
-        # Using legacy-to-tensor conversion. 
-        # Note: We do NOT compute convex hull here, preserving open-mesh geometry.
-        try:
-            t_object = o3d.t.geometry.TriangleMesh.from_legacy(input_mesh)
-        except Exception as e:
-            # Fallback for empty or malformed meshes that passed the None check
-            return self.empty_structure()
+        if frame is None:
+            # No contact this frame — a legitimate empty result, not a failure.
+            contact_quantities, contact_info = self.empty_structure()
+            # Nothing is touched, but a fully sunk finger also leaves no patch, so
+            # the forearm vertices in line with the hand are checked for one.  The
+            # frame's depth columns stay those of no contact.
+            in_line = forearm_vertices_in_line_with_hand(
+                self.ref_vertices, np.asarray(input_mesh.vertices), self.ref_mean_normal)
+            hand_top = 0.0
+            if len(in_line):
+                hand_top = depth_along_direction_mm(
+                    input_mesh, in_line, self.ref_mean_normal
+                ).hand_top_behind_skin_mm
+            contact_quantities.update(self._flag_columns(
+                0.0, hand_top, input_mesh, previous_hand_vertices))
+            return contact_quantities, contact_info, None
 
-        # Initialize Scene
-        scene = o3d.t.geometry.RaycastingScene()
-        # Add the dynamic object to the scene
-        scene.add_triangles(t_object)
-        
-        # Prepare Query Points: Vertices of the cropped terrain
-        # Float32 is standard for Open3D Tensor ops
-        cropped_vertices_np = np.asarray(cropped_terrain.vertices)
-        t_terrain_verts = o3d.core.Tensor.from_numpy(cropped_vertices_np.astype(np.float32))
-        
-        # Compute Signed Distance
-        # Returns a tensor of distances. Negative = Penetration (assuming consistent normals).
-        signed_distances = scene.compute_signed_distance(t_terrain_verts)
-        distances_np = signed_distances.numpy()
-        
-        # 3. Determine Interaction
-        # We identify triangles where vertices are penetrating (Distance < 0).
-        # Tolerance epsilon can be adjusted if grazing contact is needed.
-        EPSILON = 1e-5
-        
-        # Map vertex state to triangles
-        # cropped_terrain has re-indexed triangles specific to this crop
-        cropped_triangles = np.asarray(cropped_terrain.triangles)
-        
-        # Get distance for each vertex of the triangle
-        # shape: (N_triangles, 3)
-        tri_distances = distances_np[cropped_triangles]
-        
-        # Heuristic: A triangle is interacting if ALL vertices are penetrating (Strict)
-        # or ANY vertex is penetrating (Lenient).
-        # For non-watertight meshes (e.g. sheets), normals define the "underside".
-        # We use a strict check here for robust area calculation, or a centroid check.
-        # Let's use: If the Centroid is penetrating (approximated by mean of vertex distances < 0).
-        
-        # Check: Are all vertices of the triangle below the surface?
-        inside_mask = np.all(tri_distances < EPSILON, axis=1)
-        
-        if not np.any(inside_mask):
-            return self.empty_structure()
-
-        # 4. Area Accumulation & Metrics
-        active_tris = cropped_triangles[inside_mask]
-        
-        # Recalculate areas for the active subset
-        # We use the cropped_vertices_np array we extracted earlier
-        v0 = cropped_vertices_np[active_tris[:, 0]]
-        v1 = cropped_vertices_np[active_tris[:, 1]]
-        v2 = cropped_vertices_np[active_tris[:, 2]]
-        
-        cross_prod = np.cross(v1 - v0, v2 - v0)
-        active_areas = 0.5 * np.linalg.norm(cross_prod, axis=1)
-        
-        total_contact_area = np.sum(active_areas)
-        
-        # Calculate centroids of contacting triangles for location data
-        centroids = (v0 + v1 + v2) / 3.0
-        mean_location = np.mean(centroids, axis=0)
-        
         # Depth Estimation:
         # For open meshes, "Depth" is the magnitude of the negative signed distance.
-        # We take the max of the absolute distances of the active vertices.
-        active_vertex_distances = tri_distances[inside_mask]
-        contact_depth = np.max(np.abs(active_vertex_distances))
+        # Derived from the field: max(|.|) is invariant to the duplicate vertex
+        # entries the legacy per-triangle formulation carried, so this is
+        # bit-identical to the historical value.
+        contact_depth = frame.max_penetration_depth_mm
 
-        # Visualization Data
-        unique_contact_indices = np.unique(active_tris)
-        contact_points = cropped_vertices_np[unique_contact_indices]
+        contact_points = frame.points
+
+        # The depth along the scan's mean normal, on the same patch.  It sits beside
+        # contact_depth and leaves it and the signed field untouched.
+        along_normal = depth_along_direction_mm(
+            input_mesh, contact_points, self.ref_mean_normal)
+        frame = replace(frame, depth_along_normal_mm=along_normal.depth_mm)
 
         contact_quantities = {
             "contact_detected": 1,
             "contact_points": serialize_contact_points([tuple(pt) for pt in contact_points]),
-            "contact_depth": float(contact_depth),
-            "contact_area": float(total_contact_area),
-            "contact_location_x": float(mean_location[0]),
-            "contact_location_y": float(mean_location[1]),
-            "contact_location_z": float(mean_location[2]),
+            "contact_depth": contact_depth,
+            "contact_area": float(frame.total_area_mm2),
+            "contact_location_x": float(frame.mean_location[0]),
+            "contact_location_y": float(frame.mean_location[1]),
+            "contact_location_z": float(frame.mean_location[2]),
+            "contact_depth_along_normal": along_normal.max_depth_mm,
+            "contact_depth_along_normal_no_value_count": along_normal.n_no_value,
+            "contact_depth_along_normal_incomplete_count": along_normal.n_incomplete,
+            **self._flag_columns(
+                along_normal.max_depth_mm,
+                along_normal.hand_top_behind_skin_mm,
+                input_mesh,
+                previous_hand_vertices,
+            ),
         }
-        
+
         contact_info = {
             "contact_points": contact_points,
-            "contact_normals": np.asarray(cropped_terrain.vertex_normals)[unique_contact_indices] if cropped_terrain.has_vertex_normals() else np.array([])
+            "contact_normals": frame.normals,
         }
-        
-        return contact_quantities, contact_info
+
+        return contact_quantities, contact_info, frame
 
     def process_single_frame(
-            self, 
+            self,
             current_mesh: o3d.geometry.TriangleMesh,
-            _debug: bool = False
-        ) -> tuple[dict, dict]:
+            frame_index: int,
+            time_s: float,
+            _debug: bool = False,
+            previous_hand_vertices: Optional[np.ndarray] = None,
+        ) -> tuple[dict, dict, Optional[ContactDepthFrame]]:
         """
         Processes a single frame of interaction.
 
         Args:
             current_mesh (o3d.geometry.TriangleMesh): The dynamic object mesh in world space.
+            frame_index (int): Kinect frame index; stamped onto the depth field so
+                the field can be joined back to the CSV row for this frame.
+            time_s (float): Frame timestamp in seconds; stamped onto the depth field.
             _debug (bool): Enable debug visualization for this frame.
+            previous_hand_vertices: The same hand's vertices on the previous frame,
+                for the pose-jump reason; ``None`` on the first frame.
 
         Returns:
-            Tuple[dict, dict]: contact_data, visualization_data
+            Tuple[dict, dict, Optional[ContactDepthFrame]]: contact_data,
+            visualization_data, and the per-vertex depth field.  The field is
+            ``None`` when the hand does not touch the forearm this frame; that
+            is *zero contact*, never *absent measurement* — an absent hand pose
+            raises instead.
         """
         self._debug = _debug
-        
+
         if current_mesh is None:
-            return self.empty_structure()
-            
-        return self._calculate_intersection_volume(current_mesh)
+            # An absent hand pose is NOT a zero-depth frame.  Collapsing the two
+            # would silently report "no contact" for a frame we simply could not
+            # measure, which corrupts any downstream weighting of neural firing
+            # rate.  (Unreachable from ObjectsInteractionController, which
+            # dereferences ``current_mesh.vertices`` before calling this.)
+            raise ValueError(
+                "current_mesh is None: the hand pose for this frame is absent. "
+                "Record it as absent — do not process it as a zero-depth frame."
+            )
+
+        return self._calculate_intersection_volume(
+            current_mesh, frame_index, time_s, previous_hand_vertices)
+
+    @staticmethod
+    def _flag_columns(
+            max_depth_mm: float,
+            hand_top_behind_skin_mm: float,
+            hand_mesh: o3d.geometry.TriangleMesh,
+            previous_hand_vertices: Optional[np.ndarray],
+        ) -> dict:
+        """The implausible-geometry flag and its reasons; values stay as they are."""
+        vertex_step = None
+        if previous_hand_vertices is not None:
+            vertex_step = max_vertex_step_mm(
+                previous_hand_vertices, np.asarray(hand_mesh.vertices))
+        reasons = implausible_geometry_reasons(
+            max_depth_mm=max_depth_mm,
+            hand_top_behind_skin_mm=hand_top_behind_skin_mm,
+            vertex_step_mm=vertex_step,
+        )
+        return {
+            "implausible_geometry": int(bool(reasons)),
+            "implausible_geometry_reasons": REASON_SEPARATOR.join(reasons),
+        }
+
     
     def empty_structure(self) -> tuple[dict, dict]:
         """Returns standard empty data structure."""
@@ -224,6 +259,11 @@ class ObjectsInteractionProcessor:
         contact_data["contact_area"] = 0.0
         contact_data["contact_depth"] = 0.0
         contact_data["contact_points"] = "[]"
+        contact_data["contact_depth_along_normal"] = 0.0
+        contact_data["contact_depth_along_normal_no_value_count"] = 0
+        contact_data["contact_depth_along_normal_incomplete_count"] = 0
+        contact_data["implausible_geometry"] = 0
+        contact_data["implausible_geometry_reasons"] = ""
         
         visualization = {
             "contact_points": np.array([]),

@@ -1,0 +1,101 @@
+# Contact-interpolation review workflow (code/scripts/contact_interpolation_review.py).
+# Plan: docs/development/plans/active/contact-interpolation-import.md (Phase 3).
+#
+# Interpolates the contact points of every block of the listed sessions along
+# the forearm surface (Haonan's geodesic morph), then renders one slow-motion
+# side-by-side review video per block (held original | interpolated | Kinect RGB)
+# and a review_index.csv for the verdicts. The contact depth is carried through the
+# interpolation (contact_depths_interpolated) and drawn in the videos.
+# Outputs: 3_merged/<session>/contact_interpolation_review/ (no canonical stage
+# folder is written). Every option below is required; the code has no defaults.
+
+parameters:
+  # Review sessions: 2022-06-14_ST13-01 (4 blocks) and 2022-06-17_ST16-05 (16 blocks).
+  kinect_configs: [valid_configs_ST13-01, valid_configs_ST16-05]
+  # Stage whose CSV + forearm PLY + depth-field parquet are read: rf_centered | pca_calibrated.
+  source_stage: rf_centered
+  # Where the contacts of the videos come from (plan Decision 39; required, no default):
+  #   review_interpolation - this workflow interpolates (step 1) and renders its own CSVs;
+  #   pipeline_stage       - render what interpolate_contacts_on_forearm wrote in
+  #                          blocks_contact_interpolated/ (needs source_stage: rf_centered,
+  #                          step 1 enabled: false and step 2 depends_on: []).
+  source: review_interpolation
+
+tasks:
+
+  # Step 1: fill the interpolable gaps of every block's contact_points column.
+  interpolate_contacts:
+    enabled: true
+    options:
+      force_processing: false
+      # Haonan's CLI values (interpolate_contact_points.py).
+      k_neighbours: 10          # kNN surface graph
+      cluster_eps_mm: 4.0       # contact points closer than this join one patch
+      min_cluster_size: 3       # smaller patches are absorbed into their nearest neighbour
+      contact_mode: auto        # auto | single | multi, decided once per block
+      precision_decimals: 1     # decimals of the written coordinates (input is ~0.1 mm)
+      # Every morph endpoint and every filled point must lie within this of a forearm vertex.
+      max_surface_distance_mm: 15.0
+      # Single-source geodesic rows kept in memory (LRU). 6000 rows = ~1.3 GB at the
+      # 17 929-vertex ST16-05 forearm (all-pairs would be ~4 GB); results do not depend on it.
+      geodesic_cache_sources: 6000
+      # within_touch | any. within_touch fills a gap only between two Kinect frames of
+      # the same validated touch (single_touch_id > 0); the others count as
+      # touch_boundary. any ignores the touch labels. Keep equal to the postprocess YAML.
+      touch_scope: within_touch
+    depends_on: []
+
+  # Step 2: one side-by-side review video per block (first to last Kinect frame,
+  # every touch), videos/<block>_<gesture>_<contact size>_chapters.csv (one row per
+  # touch, with its start and end in the video), and review_index.csv (one row per
+  # block) for the verdicts. Video: videos/<block>_<gesture>_<contact size>_review.mp4.
+  render_review_videos:
+    enabled: true
+    options:
+      force_processing: false
+      include_rgb: true         # third panel: the Kinect RGB frame
+      # Slow motion: each video frame advances ~3 rows (1 kHz -> 3 ms), played at
+      # 30 fps -> 30 x 3 / 1000 = 0.09 of real time, i.e. ~11x slower. Every anchor
+      # interval gets round(34 / 3) = 11 frames, so each Kinect frame lands on a frame.
+      # A ~105 s block then lasts ~19 min; use the chapters CSV to jump to a touch.
+      sample_every_n_rows: 3
+      playback_fps: 30
+      # Camera of the two point panels, one per session (plan Decision K).
+      # mode auto_pca: look straight down onto the forearm skin (least-variance
+      # axis of the forearm vertices), long axis horizontal, camera on the contacts'
+      # side, contact centroid on the right half. overrides: {<session_id>:
+      # {elev_deg: .., azim_deg: ..}} gives a session a fixed elevation/azimuth
+      # camera instead (the pre-K view was elev_deg 22.0, azim_deg -58.0).
+      camera:
+        mode: auto_pca          # auto_pca (only mode)
+        overrides: {}
+      # Contact colours: depth = inferno fill by penetration depth on the block's
+      # fixed range (from its depth-field parquet), finger patches as rings, and a
+      # colour bar; patch = fill by finger patch only.
+      colour_by: depth          # depth | patch
+      # Filename slugs of the block's touch characteristics (type_metadata,
+      # contact_area_metadata), e.g. block-order-01_tap_1-finger_review.mp4.
+      # Every value met must be listed; a block mixing values raises.
+      filename_labels:
+        gesture:
+          tap: tap
+          stroke: stroke
+        contact_size:
+          one finger tip: 1-finger
+          two finger pads: 2-finger
+          whole hand: whole-hand
+      # Which touches each block's video shows (plan Decisions 42-45; required):
+      #   all         - the whole block, first to last Kinect frame (files above,
+      #                 review_index.csv);
+      #   session_max - only the touches at the session's highest speed_metadata,
+      #                 back to back in time order, each at the sampling above,
+      #                 into videos/<block>_<gesture>_<contact size>_max<speed>cms_review.mp4
+      #                 (+ _chapters.csv) and review_index_max_speed.csv. A block
+      #                 without such a touch gets no video and an index row with
+      #                 skip_reason "no touch at session max speed".
+      touch_filter:
+        speed: all              # all | session_max
+      # session_max: frames of the card "next: touch <id> (<speed> cm/s, <force>)"
+      # between two touches (15 frames = 0.5 s at 30 fps). Unused by all.
+      separator_frames: 15
+    depends_on: [interpolate_contacts]

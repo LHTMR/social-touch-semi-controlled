@@ -13,11 +13,14 @@
 # ==============================================================================
 
 parameters:
-  kinect_configs: valid_configs_ST14-04
+  kinect_configs: [valid_configs_ST13-01, valid_configs_ST13-02, 
+      valid_configs_ST13-03, valid_configs_ST14-01, valid_configs_ST14-02, 
+      valid_configs_ST14-04, valid_configs_ST16-02, valid_configs_ST16-03, 
+      valid_configs_ST16-05, valid_configs_ST18-01, valid_configs_ST18-04]
 
 tasks:
   view_forearm_stage_inspector:
-    enabled: true
+    enabled: false
     description: "Launch ForearmStageInspector: single window with session and stage
       dropdowns to inspect forearm pointclouds at Raw, PCA-Calibrated, and RF-Centered
       stages. Optional Delaunay mesh overlay. Runs once per batch (session-level)."
@@ -39,20 +42,14 @@ tasks:
     options: {}
     depends_on: []
 
-  view_before_after_steps:
-    enabled: false
-    description: "Launch BeforeAfterStepViewer for each of the 5 postprocessing steps
-      (ICP registration, XY deduplication, contact projection, PCA calibration, RF
-      centering). Opens one side-by-side dual-plotter window per step sequentially;
-      steps with missing intermediate data are skipped with a warning."
-    options: {}
-    depends_on: []
-
   view_postprocessing_stages:
     enabled: true
-    description: "Launch PostprocessingStageViewer: single window with stage dropdown
-      to switch between all 6 postprocessing stages (Merged, ICP Registered, Deduplicated,
-      Contact Projected, PCA Calibrated, RF Centered). Shows forearm PLY, contact
-      points, and NeuralDataPanel for each stage."
+    description: "Launch PostprocessingStageViewer: single window with session, block
+      and stage dropdowns to switch between every block of every session and all 6
+      postprocessing stages (1. Merged, 2. ICP Registered, 3. Deduplicated, 4. Contact
+      Projected, 5. PCA Calibrated, 6. RF Centered). Opens on the last stage that
+      has data. Shows forearm PLY, contact points, the contact depth field and a NeuralDataPanel
+      for each stage; a block is read only when it is selected. Runs once per batch
+      (session-level)."
     options: {}
     depends_on: []

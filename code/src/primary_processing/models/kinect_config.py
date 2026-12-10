@@ -60,6 +60,30 @@ class KinectConfig:
         except ValidationError as e:
             raise ValueError(f"Session configuration validation failed: \n{e}") from e
 
+    def with_merged_root(self, merged_root_dirname: Optional[str]) -> "KinectConfig":
+        """
+        Copy of this config whose ``session_merged_output_dir`` sits under another
+        merged root of the project data root (e.g. ``3_merged_legacy``
+        instead of ``3_merged``); the session folder name is kept.
+
+        ``None`` returns this config unchanged. This is the single place that
+        redirects every consumer of ``session_merged_output_dir`` (postprocessing,
+        review, viewers) without editing the per-block YAML files.
+        """
+        if merged_root_dirname is None:
+            return self
+        current = self.settings.session_merged_output_dir
+        if not current:
+            raise ValueError(
+                f"{self.session_id}/{self.block_id}: no session_merged_output_dir "
+                f"to move under {merged_root_dirname!r}"
+            )
+        redirected = (Path(current).parent.parent / merged_root_dirname / Path(current).name).as_posix()
+        return KinectConfig(
+            config_data={**self.settings.model_dump(), "session_merged_output_dir": redirected},
+            database_path=self._database_path,
+        )
+
     def _resolve_path(self, value: Any) -> Any:
         """Helper to resolve a value to an absolute path if it's a path string."""
         if isinstance(value, str) and value:

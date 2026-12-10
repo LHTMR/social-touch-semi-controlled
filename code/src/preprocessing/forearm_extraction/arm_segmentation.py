@@ -105,16 +105,16 @@ class ArmSegmentation:
         """
         # Start with a deep copy of the default parameters
         self.params = copy.deepcopy(self._DEFAULT_PARAMS)
-        # Warn callers that pass the old flat-bound keys
+        # Old flat-bound keys are not translated: they would be merged as dead
+        # keys and the filter would silently run on the defaults instead.
         if params:
             csf = params.get('color_skin_filter', {})
-            if 'hsv_lower_bound' in csf or 'hsv_upper_bound' in csf:
-                import warnings
-                warnings.warn(
-                    "ArmSegmentation: 'hsv_lower_bound' and 'hsv_upper_bound' were removed. "
-                    "Use 'hsv_h_range', 'hsv_s_range', and 'hsv_v_range' instead.",
-                    DeprecationWarning,
-                    stacklevel=2,
+            removed = [k for k in ('hsv_lower_bound', 'hsv_upper_bound') if k in csf]
+            if removed:
+                raise ValueError(
+                    f"ArmSegmentation: removed colour-filter key(s) {removed} found in "
+                    "'color_skin_filter'. Replace them with 'hsv_h_range' (degrees, "
+                    "cyclic), 'hsv_s_range' and 'hsv_v_range' (each [low, high])."
                 )
             deep_update(self.params, params)
 

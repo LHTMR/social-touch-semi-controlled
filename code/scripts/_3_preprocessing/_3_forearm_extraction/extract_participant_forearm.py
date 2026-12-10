@@ -22,6 +22,7 @@ from preprocessing.forearm_extraction import (
     ForearmSegmentationParamsFileHandler
 )
 from preprocessing.forearm_extraction.depth_averaging import FrameDepthAverager
+import utils.path_tools as path_tools
 
 
 DEFAULT_CONFIG_PATH = 'config.yaml'
@@ -158,9 +159,12 @@ def extract_forearm(
             if monitor: #  config['visualization']['show_intermediate_steps']
                 show_annotated_frames(video_config.region_of_interest, frame)
 
-            if outputs_existed and not segmenter.was_modified:
+            if interactive and outputs_existed and not segmenter.was_modified:
                 # The operator closed the GUI without editing — outputs are still
                 # valid. Touch their mtimes so the pipeline considers them fresh.
+                # Non-interactive runs never set was_modified, so they always
+                # save: otherwise a forced non-interactive re-extraction
+                # (reextract_forearms_with_parallax.py) silently kept the old PLY.
                 refresh_output_mtimes([output_ply_path, output_params_path])
             else:
                 PointCloudDataHandler.save(pcd, output_path=output_ply_path)
@@ -180,9 +184,10 @@ def extract_forearm(
 
 
 if __name__ == "__main__":
+    data_root = path_tools.get_project_data_root()
     from preprocessing.forearm_extraction.models.forearm_parameters import Point
 
-    database_path  = r"F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/02_data/semi-controlled/"
+    database_path  = str(data_root) + "/"
     video_block = "kinect/2022-06-17_ST16-05/"
 
     # ── Configuration ────────────────────────────────────────────

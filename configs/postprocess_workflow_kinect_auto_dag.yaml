@@ -6,11 +6,37 @@
 parameters:
   # Set to true to run different sessions in parallel, false to run them one by one.
   parallel_execution: false
+  # ST15-01 is deliberately absent. Postprocessing now treats the per-vertex
+  # contact depth field as a hard input -- it is what the five spatial stages
+  # carry into the RF-centred frame -- and 3_merged/2022-06-16_ST15-01/
+  # blocks_filtered/ has 4 merged CSVs and 0 *_contact_depth_field.parquet.
+  # Its config group was also renamed _NOT_ENOUGH_DATA_valid_configs_ST15-01,
+  # so the stale 'valid_configs_ST15-01' entry made resolve_session_configs()
+  # raise FileNotFoundError before any session ran at all. Excluded explicitly
+  # rather than left to fail. Every other session listed here has a 1:1
+  # CSV/parquet pairing in blocks_filtered/.
   kinect_configs: [valid_configs_ST13-01, valid_configs_ST13-02, 
       valid_configs_ST13-03, valid_configs_ST14-01, valid_configs_ST14-02, 
-      valid_configs_ST14-04, valid_configs_ST15-01, valid_configs_ST16-02, 
-      valid_configs_ST16-03, valid_configs_ST16-05, valid_configs_ST18-01, 
-      valid_configs_ST18-04]
+      valid_configs_ST14-04, valid_configs_ST16-02, valid_configs_ST16-03, 
+      valid_configs_ST16-05, valid_configs_ST18-01, valid_configs_ST18-04]
+
+  # Merged root read by every step: the per-block configs name 3_merged/<session>
+  # (the frame placement dataset); this replaces the root, keeping the session
+  # folder, so the 99 configs stay untouched. Inputs come from
+  # <merged_root_dirname>/<session>/blocks_filtered/ and every output is written
+  # below <merged_root_dirname>/<session>/. Set to 3_merged_legacy to postprocess
+  # the legacy merge output instead, or to null to use the root written in the
+  # per-block configs.
+  merged_root_dirname: 3_merged
+  # true: leave out every block whose frame placement sidecar
+  # (<merged_root_dirname>/<session>/frame_placement/) has status 'fail'. Such a
+  # block has no merged CSV, and one missing input stops its whole session.
+  # The block is logged with the recorded reason. Set to false to bring them back
+  # (the run then stops at the first of them).
+  exclude_failed_frame_placement: true
+  # Extra blocks to leave out by hand, as <session>_semicontrolled_<block_id>
+  # (for example 2022-06-17_ST16-05_semicontrolled_block-order-02). One reason per entry.
+  excluded_blocks: []
 
 tasks:
 
@@ -58,9 +84,192 @@ tasks:
       force_processing: false
     depends_on: [calibrate_pca_xyz]
 
-  # Step 6: Aggregate fully-processed blocks into one session-level CSV.
+  # Step 6: Interpolate contact points along the forearm surface (Haonan's
+  # geodesic morph; plan contact-interpolation-import, Decision L). Reads
+  # blocks_rf_centered/ + forearm_rf_centered/, writes blocks_contact_interpolated/:
+  # the CSV plus contact_points_is_interpolated, in_valid_touch and the 1 kHz
+  # contact features contact_area_1khz, contact_depth_1khz and
+  # contact_location_{x,y,z}_1khz (30 Hz values on the anchors, linear on the
+  # filled rows, NaN elsewhere; plan contact-features-1khz), a byte copy of the
+  # measured depth field, <block>_contact_depth_field_interpolated_pca-xyz.parquet
+  # and a report. An up-to-date block whose CSV lacks the 1 kHz columns raises.
+  # Every option is required (no code defaults); same names and values as the
+  # review DAG (configs/contact_interpolation_review_dag.yaml). The up-to-date
+  # check compares file times only: after changing an option, set
+  # force_processing: true once.
+  interpolate_contacts_on_forearm:
+    enabled: true
+    options:
+      force_processing: false
+      k_neighbours: 10          # kNN surface graph
+      cluster_eps_mm: 4.0       # contact points closer than this join one patch
+      min_cluster_size: 3       # smaller patches are absorbed into their nearest neighbour
+      contact_mode: auto        # auto | single | multi, decided once per block
+      precision_decimals: 1     # decimals of the interpolated coordinates (input is ~0.1 mm)
+      # Every morph endpoint and every filled point must lie within this of a forearm vertex.
+      max_surface_distance_mm: 15.0
+      # Single-source geodesic rows kept in memory (LRU); ~1.3 GB at 17 929 vertices.
+      # Results do not depend on it.
+      geodesic_cache_sources: 6000
+      # within_touch | any. within_touch fills a gap only between two Kinect frames of
+      # the same validated touch (single_touch_id > 0); the others count as
+      # touch_boundary. any ignores the touch labels. Keep equal to the review YAML.
+      touch_scope: within_touch
+    depends_on: [center_on_receptive_field]
+
+  # Step 6b: Project the contact points at the touch edges (edge projection). The Kinect
+  # frames are 33 ms apart, so a touch's first contact frame already shows the hand
+  # pressed in by some depth: the 1 kHz rows between it and the previous (non-contact)
+  # frame would show no contact. For every contacted forearm vertex of the first and
+  # last contact frame of a touch, the depth is projected back (onset) or forward
+  # (offset) along the hand's measured velocity into that gap, at constant velocity:
+  #   onset   d(t) = d - s * (t_edge - t)     contact starts at t_edge - d / s
+  #   offset  d(t) = d - s * (t - t_edge)     contact ends at t_edge + d / s
+  # with s = the hand's speed along the inward surface normal at the vertex (at an offset,
+  # the withdrawing speed). The projected vertices are appended to the block's
+  # interpolated depth field (parquet schema version 4, column is_edge_projected; rows
+  # is_measured False, signed_depth_mm < 0, touch_id of the touch) and the 1 kHz depth
+  # and area of the gap rows are derived from the projected vertex set (CSV column
+  # contact_points_is_edge_projected marks those rows). Nothing measured is changed;
+  # contact_points_is_interpolated and in_valid_touch of the gap rows stay as they are.
+  # The task rewrites blocks_contact_interpolated/ in place and is idempotent: a block
+  # whose report already records the same options is left alone. It reads the touch
+  # labels' scope from interpolate_contacts_on_forearm.options.touch_scope.
+  project_contact_edges:
+    enabled: true                 # false: the files stay as step 6 wrote them
+    options:
+      force_processing: false
+      # A vertex whose speed along its inward normal is at or below this cannot be
+      # projected (it is not moving into the surface).
+      min_normal_speed_mm_s: 5.0
+      # exclude: unprojectable vertices get no projected rows. midpoint: they start or
+      # end half-way through the gap.
+      unprojectable: exclude
+      # Time-rescale: when more than this share of an edge's projectable vertices would
+      # start before the previous Kinect frame (onset) or end after the next one
+      # (offset), all of that edge's times d/s are multiplied by one factor so the
+      # earliest start (latest end) lands exactly on that frame. 1.0 = never rescale
+      # (those vertices are clamped to the frame instead).
+      rescale_if_clamped_share_above: 0.25
+    depends_on: [interpolate_contacts_on_forearm]
+
+  # Step 7: Aggregate fully-processed blocks into session-level files: the CSV,
+  # the interpolated depth fields (one parquet) and a copy of the forearm PLY.
   aggregate_session:
     enabled: true
     options:
       force_processing: false
-    depends_on: [center_on_receptive_field]
+    depends_on: [project_contact_edges]
+
+  # Step 8: Manual per-block alignment (last stage, manual gate). One constant
+  # shift per neuron x block of ALL camera-derived columns against the nerve
+  # columns (TTL, spikes, firing rate stay put), set in the review window
+  #   python code/scripts/review_manual_alignment.py --dag-config <this file>
+  # which writes <merged root>/<session>/<decisions_dirname>/<block>_manual_alignment.json
+  # (status to_be_defined -> pending_review -> review_completed). This task REFUSES to
+  # run, writing nothing, while any block of the session is not review_completed;
+  # a shift of 0 must be approved too. Reads blocks_contact_interpolated/ (via step 6),
+  # writes blocks_manually_aligned/ and <session>_<aggregate_label>_semicontrolled_aggregated_*
+  # beside the step 7 files, which stay untouched. After editing a decision, the
+  # up-to-date check sees the newer sidecar and rewrites the session.
+  apply_manual_alignment:
+    enabled: true
+    options:
+      force_processing: false
+      decisions_dirname: manual_alignment
+      aggregate_label: manually-aligned
+      max_abs_shift_ms: null        # bound of the shift in whole ms (+/-); null = no bound
+      slider_range_ms: 200          # span of the window's slider only (widens for a larger stored shift)
+      slider_log_linear_ms: 8       # symmetric-log slider: width of the near-linear zone around 0
+      slider_positions: 1000        # slider positions on each side of 0 (>= 1 position per ms of the steepest step)
+      slider_tick_labels_ms: [-200, -50, -20, -5, 0, 5, 20, 50, 200]   # scale printed under the slider
+      shift_step_ms: 1
+      rows_per_ms: 1                # block rows per ms (1 kHz blocks)
+      # Column classification: every block column must match exactly one side,
+      # otherwise the stage fails and names the column.
+      nerve_columns: [time, time_nerve, Nerve_spike, Nerve_freq, Nerve_TTL]
+      required_nerve_columns: [time_nerve]
+      camera_columns:
+        - time_kinect
+        - green_levels
+        - led_on
+        - frame_index
+        - implausible_geometry
+        - implausible_geometry_reasons
+        - trial_on
+        - trial_id
+        - single_touch_id
+        - type_metadata
+        - speed_metadata
+        - force_metadata
+        - in_valid_touch
+      camera_column_prefixes: [contact_, sticker_, hand_]
+      camera_column_suffixes: [_1khz]
+      # Settings of the review window (read by code/scripts/review_manual_alignment.py only).
+      review:
+        reviewer: null              # null: the operating system user name
+        input_dirname: blocks_contact_interpolated
+        csv_glob: "*_merged_data_pca-xyz.csv"
+        initial_view_span_s: 10.0
+        touch_view_halfwidth_s: 0.6
+        # Depth axis: 0 to the highest depth visible in the x range, plus this share as headroom;
+        # default_max_mm when no depth is visible. Rescaled on every zoom, pan and shift.
+        depth_headroom_fraction: 0.10
+        depth_default_max_mm: 5.0
+        # Initial state of the "LED/TTL", "Contact area" and "Hand speed" checkboxes (panels shown or hidden).
+        show_led_ttl_panel: false
+        show_contact_area_panel: false
+        show_hand_speed_panel: false
+        # "6 touches" view: grid of IFF + depth plots, one single touch each; arrows page through the touches.
+        grid_rows: 2
+        grid_columns: 3
+        gesture_column: type_metadata   # block CSV column with each touch's gesture (tap / stroke), shown in the window
+        # Background band per approved single touch (single_touch_id > 0), alternating colours as in the
+        # single-touch review GUI (even-indexed touch, odd-indexed touch); labelled with the touch id.
+        show_single_touch_bands: true
+        single_touch_band_colors: ["#44ff44", "#ff4444"]   # green, red
+        single_touch_band_alpha: 0.12
+        single_touch_band_tail_ms: 33     # band extends this far past the touch's last frame
+        # Launch without --session opens every session with blocks ready; it starts at the first unreviewed
+        # block of the first session listed here that still has one (else the first unreviewed block overall).
+        start_session_order: ["2022-06-14_ST13-01", "2022-06-17_ST16-05"]
+        # Touch without a detectable contact onset (hand stays on the skin): single_touch_segment starts it at
+        # its single-touch segment (first frame of its id); none leaves it out of the delay readings.
+        onset_fallback: single_touch_segment   # single_touch_segment | none
+        # Background shading at launch (the "Shading" button switches it): single_touch = the alternating
+        # bands above; contact_detected = one colour where contact_detected == 1 (read at the block's row rate).
+        band_mode: single_touch
+        contact_band_color: "#b39ddb"
+        contact_band_alpha: 0.25
+        advance_after_approve: true  # after a successful Save / approve, open the next block not yet review_completed
+        default_view: grid6          # view at launch: grid6 (touch grid) or single
+        # Overview tab: neurons in the default order (rows), all read from disk whatever --session says.
+        overview_ready_ttl_s: 300    # re-check "session data updated" (reads a CSV header) at most this often
+        overview:
+          neurons:
+            - {neuron: 1, session: "2022-06-15_ST14-01", label: "14-01", type: SAI}
+            - {neuron: 2, session: "2022-06-17_ST16-05", label: "16-05", type: SAI}
+            - {neuron: 3, session: "2022-06-14_ST13-01", label: "13-01", type: SAII}
+            - {neuron: 4, session: "2022-06-17_ST16-02", label: "16-02", type: SAII}
+            - {neuron: 5, session: "2022-06-22_ST18-04", label: "18-04", type: SAII}
+            - {neuron: 6, session: "2022-06-14_ST13-02", label: "13-02", type: CT}
+            - {neuron: 7, session: "2022-06-17_ST16-03", label: "16-03", type: CT}
+            - {neuron: 8, session: "2022-06-14_ST13-03", label: "13-03", type: HFA}
+            - {neuron: 9, session: "2022-06-15_ST14-02", label: "14-02", type: HFA}
+            - {neuron: 10, session: "2022-06-15_ST14-04", label: "14-04", type: Field}
+            - {neuron: 11, session: "2022-06-22_ST18-01", label: "18-01", type: Field}
+        # Live delay reading: single touches with no spike in quiet_window_s before the
+        # first contact frame; delay to the first spike in spike_window_s; delays outside
+        # valid_delay_ms are dropped as mismatches.
+        quiet_window_s: [-0.3, -0.1]
+        spike_window_s: [-0.1, 0.2]
+        valid_delay_ms: [-120, 150]
+        min_run_frames: 2
+        # CSV column flagging the edge-projected rows; the earliest flagged row before a touch's
+        # first contact frame is its projected contact start (default reading).
+        edge_projected_column: contact_points_is_edge_projected
+        # Suggested shift (never applied): the shift making this quantile of the trial
+        # means of the extrapolated-onset delay non-negative.
+        suggestion_trial_quantile: 0.1
+        suggestion_min_trials: 2
+    depends_on: [aggregate_session]

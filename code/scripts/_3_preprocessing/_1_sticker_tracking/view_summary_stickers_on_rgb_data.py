@@ -9,6 +9,7 @@ from preprocessing.stickers_analysis import (
     ConsolidatedTracksManager,
     ConsolidatedTracksReviewGUI
 )
+import utils.path_tools as path_tools
 
 
 def view_summary_stickers_on_rgb_data(
@@ -55,9 +56,10 @@ def view_summary_stickers_on_rgb_data(
 
 # --- Example Usage ---
 if __name__ == '__main__':
+    data_root = path_tools.get_project_data_root()
     # Replace with the actual paths to your files
-    path_to_csv = Path("F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled/2_processed/kinect/2022-06-15_ST14-01/block-order-07/handstickers/2022-06-15_ST14-01_semicontrolled_block-order07_kinect_handstickers_summary_2d_coordinates.csv")
-    path_to_video = Path("F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect MNG/data/semi-controlled/1_primary/kinect/2022-06-15_ST14-01/block-order-07/2022-06-15_ST14-01_semicontrolled_block-order07_kinect.mp4")
+    path_to_csv = Path(data_root, "2_processed/kinect/2022-06-15_ST14-01/block-order-07/handstickers/2022-06-15_ST14-01_semicontrolled_block-order07_kinect_handstickers_summary_2d_coordinates.csv")
+    path_to_video = Path(data_root, "1_primary/kinect/2022-06-15_ST14-01/block-order-07/2022-06-15_ST14-01_semicontrolled_block-order07_kinect.mp4")
 
     if not path_to_csv.exists() or not path_to_video.exists():
         print("="*60)

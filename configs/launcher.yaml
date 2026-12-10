@@ -66,3 +66,7 @@ categories:
       - name: Kinect [Visualisation]
         script: code/scripts/postprocess_visualization.py
         dag_config: configs/postprocess_visualization_dag.yaml
+
+      - name: Contact Interpolation [Review]
+        script: code/scripts/contact_interpolation_review.py
+        dag_config: configs/contact_interpolation_review_dag.yaml

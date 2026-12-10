@@ -1,21 +1,125 @@
 # A dependency-aware configuration representing a task graph (DAG).
 # 'depends_on' specifies which tasks must be completed before this one can run.
 # Set 'enabled: false' to skip a task and all tasks that depend on it.
+#
+# Single entry point of the merging stage. 'unify_dataset' is the merge step; the
+# parameter 'merge_method' chooses how it merges:
+#   frame_placement (default): places every camera frame on the nerve TTL
+#     (code/src/merging/frame_placement.py) and writes under merged_root_dirname
+#     (3_merged).
+#   legacy: the earlier whole-recording-lag merge (align_and_merge_neural_and_kinect),
+#     writing under legacy_merged_root_dirname (3_merged_legacy); it can never write
+#     into merged_root_dirname.
+# The earlier separate DAG configs/merging_pipeline_frame_placement_dag.yaml is
+# superseded by this file.
 
 parameters:
   # Set to true to run different sessions in parallel, false to run them one by one.
   parallel_execution: false
-  kinect_configs: [valid_configs_ST14-01, valid_configs_ST14-02, 
-      valid_configs_ST14-04, valid_configs_ST15-01, valid_configs_ST16-02, 
-      valid_configs_ST16-03, valid_configs_ST16-05, valid_configs_ST18-01, 
-      valid_configs_ST18-04]
+  # valid_configs_ST15-01 excluded: reclassified as _NOT_ENOUGH_DATA_valid_configs_ST15-01,
+  # so the directory no longer resolves and would abort the pipeline at startup.
+  kinect_configs: [valid_configs_ST13-01, valid_configs_ST13-02, 
+      valid_configs_ST13-03, valid_configs_ST14-01, valid_configs_ST14-02, 
+      valid_configs_ST14-04, valid_configs_ST16-02, valid_configs_ST16-03, 
+      valid_configs_ST16-05, valid_configs_ST18-01, valid_configs_ST18-04]
   # Path to the experimenter-maintained xlsx file that annotates unusable trials.
   # Relative paths are resolved from the project data root.
-  neural_quality_xlsx: "F:/liu-onedrive-nospecial-carac/_Teams/Social touch Kinect
-    MNG/03_metadata/semicontrolled_data-collection_quality-check.xlsx"
+  neural_quality_xlsx: "../../03_metadata/semicontrolled_data-collection_quality-check.xlsx"
+  # Merge method of the 'unify_dataset' task: frame_placement | legacy (see the header).
+  merge_method: frame_placement
+  # Output root of merge_method frame_placement under the project data root: the
+  # default merged dataset. Read once per block by resolve_filenames; every output
+  # (sidecar, merged, filtered) goes below it. The parameters below are used by
+  # frame_placement only.
+  merged_root_dirname: 3_merged
+  # Output root of merge_method legacy (the earlier whole-recording-lag merge), beside
+  # merged_root_dirname. Required for legacy; must differ from merged_root_dirname
+  # (the run raises otherwise).
+  legacy_merged_root_dirname: 3_merged_legacy
+  # Root whose <session>/blocks_merged/ CSVs give the column header (header-only read)
+  # of the frame placement merged CSV: the legacy merge output. Required for
+  # frame_placement; there is no fallback.
+  schema_reference_root_dirname: 3_merged_legacy
+  # P: shared camera frame period, 33.3457 ms (+/- 0.00004), 343.7 ppm above the nominal
+  # 33.3333 ms. Inverse-variance pooled period refitted under the current edge model
+  # (exposure_ms and lit_fraction_exponent below). Replaces 33.3446 ms, which came from
+  # the older edge model (exposure = full frame, no lit-fraction correction).
+  camera_frame_period_ms: 33.3457
+  # E: exposure window used to place an edge inside a partly lit frame (the same
+  # value wherever an edge window is used). Calibration fitted from nerve TTL pulse
+  # durations: 281 pulses with both edges partly lit over 87 blocks, E = 28.4 ms
+  # (95% CI 27.6-29.2, block bootstrap), fitted jointly with lit_fraction_exponent.
+  # Replaces 33.33 ms (nominal frame length, used with an uncorrected lit fraction).
+  exposure_ms: 28.4
+  # g: the measured lit fraction f_meas of a partly lit frame is corrected to the lit
+  # share of the exposure f = f_meas ** g before it is converted to time (same g for
+  # on- and off-edges; on-edge: lit part at the end of the exposure, off-edge: at
+  # the start). Same calibration as exposure_ms: g = 1.595 (95% CI 1.568-1.624).
+  # Distinct from gamma below (display gamma of the green channel).
+  lit_fraction_exponent: 1.595
+  # Display gamma removed before the ROI mean of the green channel.
+  gamma: 2.2
+  # Open interval of an accepted lit fraction f of a transition frame.
+  lit_fraction_bounds: [0.1, 0.9]
+  # Minimum per-edge contrast (on_local - off_local, normalised units).
+  min_edge_contrast: 0.3
+  # K in the glitch rule r > 1 + K (isolated over-bright frame; listed, never removed).
+  glitch_factor: 1.0
+  # Frames inspected on each side of a transition pair for its local levels,
+  # and the minimum number of clean frames required on each side.
+  local_level_frames: 6
+  min_local_level_frames: 3
+  # Maximum |TTL - LED| distance for a pair after coarse placement.
+  pairing_window_ms: 100
+  # Acceptance: a block fails with fewer usable edges than this (0 always fails)
+  # or with residual SD >= max_residual_sd_ms; SD >= warn_residual_sd_ms is a warning.
+  min_usable_edges: 1
+  warn_residual_sd_ms: 5
+  max_residual_sd_ms: 8
+  # A residual-vs-time slope beyond this many standard errors is listed as a
+  # warning (an error in the shared period shows as drift).
+  slope_alert_n_se: 2
+  # Frame-boundary fallback, for a block whose LED switches all fall in the blind gap
+  # between two exposures (so no frame is partly lit and no edge can be placed
+  # sub-frame). When the block has fewer usable sub-frame edges than
+  # boundary_fallback_below_subframe_edges, the offset is fitted instead on boundary
+  # edges: transitions classified 'no partly lit frame' whose both sides hold at least
+  # boundary_min_stable_frames contiguous frames of the same LED state. Such an edge is
+  # timed at the midpoint of the gap between the exposure end of frame j-1 and the
+  # exposure start of frame j, from camera_frame_period_ms and exposure_ms; its
+  # uncertainty is half the gap (P - E) / 2 plus the exposure share of the lit-fraction
+  # margin. A block with enough sub-frame edges is never touched. The fit is judged by
+  # the same residual SD limits as a sub-frame fit and the sidecar records
+  # edge_source = boundary. Stable-frame rule: in 16-02 block 12 the four classifiable
+  # edges of the opening burst (pulses of 2 to 3 frames) leave residuals of 6 to 15 ms,
+  # the six edges after it at most 5 ms (SD 7.7 ms with all ten, 3.1 ms without the
+  # burst). The cause is not established (frame-grid quantisation of a short pulse is plausible); every burst edge has a
+  # stable run of at most 2 frames on one side, every other edge 45 or more, so any value
+  # from 3 to 45 gives the same set. 3 equals min_local_level_frames, the clean frames
+  # a sub-frame edge already needs.
+  boundary_fallback: true
+  boundary_fallback_below_subframe_edges: 1
+  boundary_min_stable_frames: 3
+  # Coarse placement (pairing only) with the existing TTL cross-correlation:
+  # same downsampling and lag-ratio limit as the existing merge; a higher ratio
+  # fails the block (no contact-area fallback, no zero-lag default).
+  coarse_correlation_downsampling: 0.1
+  max_coarse_lag_ratio: 0.30
+  # Merged block CSV (<merged_root_dirname>/<session>/blocks_merged/), same layout
+  # and columns as the existing merge: integer state flags forward-filled between
+  # frame rows, missing leading values set to forward_fill_leading_value.
+  forward_filled_columns: [led_on, contact_detected]
+  forward_fill_leading_value: 0
+  # Unit metadata for the conduction lag (same file as nerve_metadata_csv in
+  # preprocess_pipeline_nerve_auto_dag.yaml), relative to the project data root.
+  # The lag is rounded to the nearest nerve sample (the existing step truncates).
+  nerve_metadata_csv: "1_primary/nerve/semicontrol_unit-name_to_unit-type.csv"
 
 tasks:
   # --- Stage 5: Final data integration ---
+  # Merge step. Runs the method chosen by 'merge_method'. A block whose frame
+  # placement fails acceptance is logged with its reason and gets no merged CSV;
+  # the remaining blocks and sessions continue.
   unify_dataset:
     enabled: true
     options:
@@ -31,3 +135,13 @@ tasks:
       # When false, remove only the individual Not2Use trial rows (original behaviour).
       discard_from_first_not2use: true
     depends_on: [unify_dataset]
+
+  # Applies the exclusion above to the Space-1 per-vertex contact depth field
+  # sidecar: keeps only the frames that survive into the filtered merged CSV and
+  # writes the reduced parquet beside it in blocks_filtered/. Removes rows only:
+  # no coordinate transformation, no value is recomputed.
+  filter_contact_depth_field_by_neural_quality:
+    enabled: true
+    options:
+      force_processing: false
+    depends_on: [filter_by_neural_quality]
